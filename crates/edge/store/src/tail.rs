@@ -662,7 +662,10 @@ impl AgyTailParser {
             Some("user" | "user_message" | "user_input" | "prompt") => {
                 self.parse_agy_user(val, body, ts, &mut events);
             }
-            Some("assistant" | "assistant_message" | "model" | "model_response" | "response") => {
+            Some(
+                "assistant" | "assistant_message" | "model" | "model_response" | "planner_response"
+                | "response",
+            ) => {
                 self.parse_agy_assistant(val, body, ts, &mut events);
             }
             Some("thinking" | "thought" | "reasoning") => {
@@ -1659,5 +1662,18 @@ mod tests {
         );
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn agy_planner_response_extracts_assistant_text_and_usage() {
+        let mut parser = AgyTailParser::new();
+        let line = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-07T14:59:54Z","model":"gemini-4-neon-xhigh","input_tokens":2057,"cache_read_tokens":7251,"output_tokens":23,"content":"Done cleanly."}"#;
+        let events = parser.parse_line(line);
+        assert!(events.iter().any(|ev| {
+            ev.kind
+                == TailEventKind::AssistantText {
+                    text: "Done cleanly.".to_owned(),
+                }
+        }));
     }
 }

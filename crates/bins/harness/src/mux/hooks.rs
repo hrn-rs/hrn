@@ -27,6 +27,10 @@ pub(crate) struct ParsedHookAction {
     pub(crate) passive_subagent_start: Option<PassiveSubagentInfo>,
     pub(crate) passive_subagent_stop: Option<(String, Option<String>)>,
     pub(crate) turn_finished: bool,
+    /// `true` when an Antigravity `Stop` hook explicitly indicated background work/subagents are
+    /// still running (`fullyIdle: false` or omitted proto3 default), so screen-scrape idle
+    /// fallback must stay suspended until `fullyIdle: true` or a new turn begins.
+    pub(crate) agy_busy_stop: bool,
 }
 
 /// Normalize one incoming `claude`, `codex`, `agy`, or `hrn` hook payload into tab state updates.
@@ -225,6 +229,7 @@ fn parse_agy_hook(event: &str, payload: &Value) -> ParsedHookAction {
             if still_busy {
                 act.status = Some(TabStatus::Working);
                 act.turn_finished = false;
+                act.agy_busy_stop = true;
             } else {
                 act.status = Some(TabStatus::Idle);
                 act.turn_finished = true;
@@ -337,6 +342,7 @@ mod tests {
         });
         assert_eq!(busy.status, Some(TabStatus::Working));
         assert!(!busy.turn_finished);
+        assert!(busy.agy_busy_stop);
 
         let idle = parse_hook_event(&HookIngestBody {
             driver: "agy".to_owned(),
@@ -345,6 +351,7 @@ mod tests {
         });
         assert_eq!(idle.status, Some(TabStatus::Idle));
         assert!(idle.turn_finished);
+        assert!(!idle.agy_busy_stop);
         assert_eq!(idle.transcript_path.as_deref(), Some("/tmp/t.jsonl"));
 
         // Proto3 Stop payload omitting `fullyIdle` (default `false`) while `terminationReason`
