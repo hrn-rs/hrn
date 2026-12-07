@@ -61,6 +61,9 @@ const STARTUP_READY_POLL_FALLBACK: Duration = Duration::from_millis(50);
 const STATUS_WATCH_IDLE_POLL: Duration = Duration::from_millis(500);
 const WORKING_IDLE_QUIET_SETTLE: Duration = Duration::from_millis(2500);
 const WORKING_IDLE_MIN_AGE_MS: u64 = 2500;
+const AGY_HOOK_IDLE_FALLBACK_SETTLE: Duration = Duration::from_secs(12);
+const AGY_HOOK_IDLE_FALLBACK_MIN_AGE_MS: u64 = 12_000;
+const TURN_DONE_MAX_CONFIRM_WAIT: Duration = Duration::from_secs(8);
 const GIT_BRANCH_CACHE_TTL: Duration = Duration::from_secs(2);
 
 struct WorkspaceEntry {
@@ -247,6 +250,7 @@ struct TabEntry {
     prompt_count: usize,
     initial_prompt_pending: bool,
     seen_hook: bool,
+    agy_waiting_background: bool,
     pending_turn_done: Option<PendingTurnDone>,
     watchers: HashMap<String, TabWatch>,
     persisted_watch: PersistedWatchRoles,
@@ -1634,6 +1638,7 @@ impl MuxManager {
             prompt_count: 0,
             initial_prompt_pending,
             seen_hook: false,
+            agy_waiting_background: false,
             pending_turn_done: None,
             watchers,
             persisted_watch: PersistedWatchRoles::default(),
@@ -1810,6 +1815,7 @@ impl MuxManager {
                 return Err(HrnError::Io(format!("tab `{tab_id}` has already exited")));
             }
             tab.initial_prompt_pending = false;
+            tab.agy_waiting_background = false;
             tab.pending_turn_done = None;
             if let Some(observer) = notify_observer.as_deref() {
                 register_tab_watch(&mut tab.watchers, &tab_id, observer, true);
@@ -2126,6 +2132,7 @@ impl MuxManager {
                 tab.prompt_count = 0;
                 tab.initial_prompt_pending = false;
                 tab.seen_hook = false;
+                tab.agy_waiting_background = false;
                 tab.pending_turn_done = None;
                 tab.dto.driver = spec.effective_driver;
                 tab.dto.model = spec.effective_model;
@@ -2717,11 +2724,20 @@ impl MuxManager {
             return Err(HrnError::Store(format!("unknown tab `{tab_id}`")));
         };
         tab.seen_hook = true;
+        if tab_driver == AgentDriverKind::Agy {
+            if action.agy_busy_stop {
+                tab.agy_waiting_background = true;
+            } else if action.status.is_some() {
+                tab.agy_waiting_background = false;
+            }
+        }
         let now = now_unix_ms();
         let prev_status = tab.dto.status;
-        let (next_status_opt, turn_finished) =
-            guard_agy_false_idle_hook(tab_driver, tab, action.status, action.turn_finished);
-        if let Some(status) = next_status_opt {
+        // Antigravity runs `Stop` hooks synchronously before its TUI erases the spinner, so do not
+        // reject a `Stop(fullyIdle: true)` based on the in-flight screen; instead, let
+        // `PendingTurnDone` verify the redrawn screen after `turn_done_quiet(Agy)`.
+        let turn_finished = action.turn_finished;
+        if let Some(status) = action.status {
             tab.dto.status = status;
         }
         let next_status = tab.dto.status;
@@ -3597,6 +3613,7 @@ impl MuxManager {
             prompt_count: 0,
             initial_prompt_pending: false,
             seen_hook: false,
+            agy_waiting_background: false,
             pending_turn_done: None,
             watchers: HashMap::new(),
             persisted_watch: PersistedWatchRoles::default(),
@@ -4620,6 +4637,7 @@ fn spawn_pane_exit_watcher(
             };
             let prev_status = tab.dto.status;
             tab.initial_prompt_pending = false;
+            tab.agy_waiting_background = false;
             tab.pending_turn_done = None;
             tab.dto.exit_code = exit.exit_code;
             tab.dto.status = if exit.killed || exit.exit_code.unwrap_or(0) == 0 {
@@ -5260,25 +5278,6 @@ fn resolve_hook_derived_sid(
         .filter(|sid| find_live_session_id_owner(state, tab_driver, sid, Some(tab_id)).is_none())
 }
 
-fn guard_agy_false_idle_hook(
-    tab_driver: AgentDriverKind,
-    tab: &TabEntry,
-    status: Option<TabStatus>,
-    turn_finished: bool,
-) -> (Option<TabStatus>, bool) {
-    if tab_driver == AgentDriverKind::Agy
-        && status == Some(TabStatus::Idle)
-        && tab
-            .backing
-            .as_pty()
-            .is_some_and(|(pane, _)| screen_shows_work(&pane.screen_text()))
-    {
-        (Some(TabStatus::Working), false)
-    } else {
-        (status, turn_finished)
-    }
-}
-
 fn apply_hook_session_metadata(
     tab: &mut TabEntry,
     tab_driver: AgentDriverKind,
@@ -5568,6 +5567,49 @@ const fn turn_done_quiet(driver: AgentDriverKind) -> Duration {
     }
 }
 
+/// Quiet-settle and minimum-age thresholds before the screen-scrape fallback flips `Working -> Idle`.
+/// Hook-active `agy` tabs keep a much longer safety-net window (12s of complete PTY silence with
+/// zero spinner ticks) so normal multi-step turns rely on `Stop`, while a dropped `Stop` hook or
+/// transient `reopen_false_idle` never wedges a finished tab in `Working` forever.
+const fn working_idle_fallback_thresholds(
+    driver: AgentDriverKind,
+    seen_hook: bool,
+) -> (Duration, u64) {
+    if matches!(driver, AgentDriverKind::Agy) && seen_hook {
+        (
+            AGY_HOOK_IDLE_FALLBACK_SETTLE,
+            AGY_HOOK_IDLE_FALLBACK_MIN_AGE_MS,
+        )
+    } else {
+        (WORKING_IDLE_QUIET_SETTLE, WORKING_IDLE_MIN_AGE_MS)
+    }
+}
+
+fn try_settle_pending_turn_done(
+    mgr: &Arc<MuxManager>,
+    tab_id: &str,
+    driver: AgentDriverKind,
+    pane: &PtyPane,
+    pending: PendingTurnDone,
+    last_output_at: Instant,
+) -> bool {
+    let quiet = turn_done_quiet(driver);
+    let idle_elapsed = Duration::from_millis(now_unix_ms().saturating_sub(pending.idle_stamp));
+    let quiet_ready = last_output_at.elapsed() >= quiet && idle_elapsed >= quiet;
+    let max_wait_ready = idle_elapsed >= TURN_DONE_MAX_CONFIRM_WAIT;
+    if !quiet_ready && !max_wait_ready {
+        return false;
+    }
+    let screen = pane.screen_text();
+    if screen_shows_work(&screen) {
+        driver == AgentDriverKind::Agy && reopen_false_idle(mgr, tab_id, pending.idle_stamp)
+    } else if quiet_ready || is_screen_idle_after_work(driver, &screen) {
+        confirm_turn_done(mgr, tab_id, pending.idle_stamp)
+    } else {
+        false
+    }
+}
+
 fn spawn_tab_status_watcher(
     mgr: Arc<MuxManager>,
     tab_id: String,
@@ -5591,33 +5633,30 @@ fn spawn_tab_status_watcher(
                         t.dto.status,
                         t.dto.updated_at_ms,
                         t.seen_hook,
+                        t.agy_waiting_background,
                         t.pending_turn_done,
                     )
                 })
             };
-            let Some((status, updated_at_ms, seen_hook, pending_turn_done)) = state_snap else {
+            let Some((status, updated_at_ms, seen_hook, agy_waiting_bg, pending_turn_done)) =
+                state_snap
+            else {
                 return;
             };
 
             if status == TabStatus::Idle
                 && driver != AgentDriverKind::Shell
                 && let Some(pending) = pending_turn_done
+                && try_settle_pending_turn_done(
+                    &mgr,
+                    &tab_id,
+                    driver,
+                    &pane,
+                    pending,
+                    last_output_at,
+                )
             {
-                let quiet = turn_done_quiet(driver);
-                let idle_elapsed =
-                    Duration::from_millis(now_unix_ms().saturating_sub(pending.idle_stamp));
-                if last_output_at.elapsed() >= quiet && idle_elapsed >= quiet {
-                    let screen = pane.screen_text();
-                    if screen_shows_work(&screen) {
-                        if driver == AgentDriverKind::Agy
-                            && reopen_false_idle(&mgr, &tab_id, pending.idle_stamp)
-                        {
-                            continue;
-                        }
-                    } else if confirm_turn_done(&mgr, &tab_id, pending.idle_stamp) {
-                        continue;
-                    }
-                }
+                continue;
             }
 
             if status == TabStatus::Working {
@@ -5643,16 +5682,15 @@ fn spawn_tab_status_watcher(
                         STATUS_WATCH_IDLE_POLL
                     }
                 }
-                // For hook-active `agy` tabs, never let the 2.5s screen-scrape fallback flip
-                // `Working -> Idle`: `agy` renders `>` continuously even while running subagents
-                // or silent background tools, so its `Stop` hook is authoritative.
                 TabStatus::Working
                     if driver != AgentDriverKind::Shell
-                        && !(driver == AgentDriverKind::Agy && seen_hook) =>
+                        && !(driver == AgentDriverKind::Agy && agy_waiting_bg) =>
                 {
+                    let (quiet_settle, min_age_ms) =
+                        working_idle_fallback_thresholds(driver, seen_hook);
                     let age_ms = now_unix_ms().saturating_sub(updated_at_ms);
-                    if last_output_at.elapsed() >= WORKING_IDLE_QUIET_SETTLE
-                        && age_ms >= WORKING_IDLE_MIN_AGE_MS
+                    if last_output_at.elapsed() >= quiet_settle
+                        && age_ms >= min_age_ms
                         && is_screen_idle_after_work(driver, &pane.screen_text())
                         && transition_tab_to_idle(&mgr, &tab_id, TabStatus::Working)
                     {
@@ -5689,7 +5727,42 @@ fn bottom_non_empty_lines(screen: &str, max_lines: usize) -> Vec<&str> {
     lines
 }
 
-/// A spinner or "interrupt" hint near the bottom of the screen: the agent is mid-turn.
+fn is_box_rule(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.chars().count() >= 4 && trimmed.chars().all(|c| matches!(c, '─' | '━' | '═' | '-'))
+}
+
+/// Extract the live TUI activity region around the bottom input box so normal assistant prose
+/// scrolled above the prompt cannot falsely trigger `screen_shows_work`.
+fn activity_region<'a>(lines: &[&'a str]) -> Vec<&'a str> {
+    let rules: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, line)| is_box_rule(line).then_some(i))
+        .collect();
+    if let [.., upper, lower] = rules.as_slice()
+        && lower.saturating_sub(*upper) <= 4
+    {
+        let mut out = Vec::new();
+        out.extend_from_slice(
+            lines
+                .get(upper.saturating_sub(2)..*upper)
+                .unwrap_or_default(),
+        );
+        out.extend_from_slice(lines.get(lower.saturating_add(1)..).unwrap_or_default());
+        return out;
+    }
+    if let Some(&rule) = rules.last() {
+        return lines
+            .get(rule.saturating_sub(2)..)
+            .unwrap_or(lines)
+            .to_vec();
+    }
+    let start = lines.len().saturating_sub(6);
+    lines.get(start..).unwrap_or(lines).to_vec()
+}
+
+/// A spinner or "interrupt" hint in the live status region: the agent is mid-turn.
 fn line_shows_work(line: &str) -> bool {
     let trimmed = line.trim_start();
     // agy (and other Ink TUIs) prefix the live status line with a braille spinner frame.
@@ -5701,46 +5774,74 @@ fn line_shows_work(line: &str) -> bool {
     {
         return true;
     }
-    let lower = line.to_ascii_lowercase();
-    lower.contains("esc to interrupt")
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("esc to interrupt")
         || lower.contains("ctrl+c to interrupt")
-        || lower.contains("working (")
-        || lower.contains("running…")
-        || lower.contains("thinking…")
-        || lower.contains("compacting…")
-        || lower.contains("generating...")
-        || lower.contains("generating…")
+        || lower.contains("tip: press ctrl+b")
+    {
+        return true;
+    }
+    // Strip leading TUI status glyph (`•`, `✽`, `✳`, `✶`, `✻`, `·`, `▸`) before matching status
+    // prefixes so ordinary assistant prose or markdown bullets (`- Working (turn_done_at_ms=None)`)
+    // never trip the detector.
+    let status_body = lower.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '•' | '✽' | '✳' | '✶' | '✻' | '·' | '▸')
+    });
+    status_body
+        .strip_prefix("working (")
+        .is_some_and(|rest| rest.as_bytes().first().is_some_and(u8::is_ascii_digit))
+        || status_body.starts_with("running…")
+        || status_body.starts_with("running...")
+        || status_body.starts_with("thinking…")
+        || status_body.starts_with("thinking...")
+        || status_body.starts_with("compacting…")
+        || status_body.starts_with("compacting...")
+        || status_body.starts_with("generating...")
+        || status_body.starts_with("generating…")
 }
 
 fn screen_shows_work(screen: &str) -> bool {
-    bottom_non_empty_lines(screen, 10)
+    let bottom = bottom_non_empty_lines(screen, 16);
+    activity_region(&bottom)
         .iter()
         .any(|line| line_shows_work(line))
 }
 
 fn has_active_busy_or_prompt_blocker(lines: &[&str]) -> bool {
-    lines.iter().any(|line| {
-        let lower = line.to_ascii_lowercase();
-        line_shows_work(line)
-            || lower.contains("esc to cancel")
-            || lower.contains("ctrl+c to cancel")
-            || lower.contains("no, exit")
-            || lower.contains("yes, i trust")
-            || lower.contains("do you want to proceed")
-            || lower.contains("allow once")
-            || lower.contains("yes, allow")
-    })
+    let busy = activity_region(lines)
+        .iter()
+        .any(|line| line_shows_work(line));
+    if busy {
+        return true;
+    }
+    let modal_start = lines.len().saturating_sub(12);
+    lines
+        .get(modal_start..)
+        .unwrap_or(lines)
+        .iter()
+        .any(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.contains("esc to cancel")
+                || lower.contains("ctrl+c to cancel")
+                || lower.contains("no, exit")
+                || lower.contains("yes, i trust")
+                || lower.contains("do you want to proceed")
+                || lower.contains("allow once")
+                || lower.contains("yes, allow")
+        })
 }
 
 fn is_screen_idle_after_work(driver: AgentDriverKind, screen: &str) -> bool {
     if driver == AgentDriverKind::Shell {
         return false;
     }
-    let bottom = bottom_non_empty_lines(screen, 12);
+    let bottom = bottom_non_empty_lines(screen, 16);
     if bottom.is_empty() || has_active_busy_or_prompt_blocker(&bottom) {
         return false;
     }
-    let tail_start = bottom.len().saturating_sub(6);
+    // Keep a 10-line tail window so wrapped 2-line AGY status bars on narrow terminals (60-80
+    // cols) never push the empty `>` prompt out of view.
+    let tail_start = bottom.len().saturating_sub(10);
     let tail = bottom.get(tail_start..).unwrap_or(&bottom);
     let has_prompt_prefix = |prefixes: &[&str]| {
         tail.iter().any(|line| {
@@ -5865,6 +5966,71 @@ mod tests {
         assert!(is_screen_idle_after_work(AgentDriverKind::Agy, AGY_DONE));
         assert!(!screen_shows_work(
             "⠀  blank braille is not a spinner\n> \n"
+        ));
+    }
+
+    #[test]
+    fn agy_real_finished_snapshots_are_recognized_as_idle() {
+        // Real anonymized AGY 1.5.25 finished screen (120 cols) with 2-line status + quota bar.
+        let agy_wide = "\
+────────────────────────────────────────────────────────────\n\
+> Reply with just OK\n\
+\n\
+  OK\n\
+\n\
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n\
+Neon (XHigh) │ ctx 1% (9.3k/1.0M) │ call: 8 t/s (22/2.9s) · avg 8 · 0% cache │ sess: 1c · 22 out │ ◎ Opus\n\
+quota: gem 5h 92% (4h21m) · gem 7d 76% (5d15h) · 3p 7d 0% (2d21h)\n";
+        assert!(!screen_shows_work(agy_wide));
+        assert!(is_screen_idle_after_work(AgentDriverKind::Agy, agy_wide));
+
+        // Narrow (60 cols) AGY 1.5.25 finished screen where the 2-line status bar wraps across
+        // 5 rows below the prompt box, pushing `>` past the old 6-line tail window.
+        let agy_narrow = "\
+  Summary complete.\n\
+────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────\n\
+Neon (XHigh) │ ctx 14% (140k/1.0M) │ call: 42 t/s\n\
+(310/7.3s) · avg 39 · 82% cache │ sess: 4c · 1.2k out\n\
+│ ◎ Opus\n\
+quota: gem 5h 88% (3h40m) · gem 7d 72% (5d10h)\n\
+· 3p 7d 12% (2d18h)\n";
+        assert!(!screen_shows_work(agy_narrow));
+        assert!(is_screen_idle_after_work(AgentDriverKind::Agy, agy_narrow));
+
+        // Finished AGY screen whose assistant reply right above the input box discusses stuck
+        // Working/generating states in prose and markdown bullets must NOT trip `screen_shows_work`.
+        let agy_prose = "\
+  Root cause summary:\n\
+  - Working (turn_done_at_ms=None) kept tabs wedged while generating...\n\
+  • Working (still idle at prompt)\n\
+────────────────────────────────────────────────────────────\n\
+>\n\
+────────────────────────────────────────────────────────────\n\
+Neon (XHigh) │ ctx 4% (41k/1.0M) │ ◎ Opus\n\
+quota: gem 5h 91% (4h10m)\n";
+        assert!(!screen_shows_work(agy_prose));
+        assert!(is_screen_idle_after_work(AgentDriverKind::Agy, agy_prose));
+
+        // Real timed Codex busy status and AGY ctrl+b tip still count as active work.
+        assert!(screen_shows_work("• Working (4s)\n› \n"));
+        assert!(!is_screen_idle_after_work(
+            AgentDriverKind::Codex,
+            "• Working (4s)\n› \n"
+        ));
+        let agy_tip_only = "\
+└ Tip: Press ctrl+b to send a long task to the background.\n\
+────────\n\
+>\n\
+────────\n\
+Neon (XHigh) │ ctx 2% │ ◎ Opus\n";
+        assert!(screen_shows_work(agy_tip_only));
+        assert!(!is_screen_idle_after_work(
+            AgentDriverKind::Agy,
+            agy_tip_only
         ));
     }
 
@@ -6401,6 +6567,7 @@ Do you want to proceed?\n\
             prompt_count: 0,
             initial_prompt_pending: false,
             seen_hook: false,
+            agy_waiting_background: false,
             pending_turn_done: None,
             watchers: HashMap::new(),
             persisted_watch: PersistedWatchRoles::default(),
@@ -6521,6 +6688,129 @@ Do you want to proceed?\n\
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn agy_synchronous_stop_and_background_hold_transitions() {
+        let (mgr, base) = make_test_manager("agy-sync-stop", MuxConfigDto::default());
+        let work_dir = base.join("work");
+        let ws = mgr
+            .create_workspace_inner(&CreateWorkspaceRequest {
+                cwd: work_dir.to_string_lossy().into_owned(),
+                name: Some("ecosystem".to_owned()),
+            })
+            .expect("create ws");
+        insert_virtual_tab(
+            &mgr,
+            "tab_1",
+            1,
+            Some(ws.id.clone()),
+            TabRole::Director,
+            AgentDriverKind::Claude,
+            &work_dir,
+        );
+        insert_virtual_tab(
+            &mgr,
+            "tab_2",
+            2,
+            Some(ws.id.clone()),
+            TabRole::Session,
+            AgentDriverKind::Agy,
+            &work_dir,
+        );
+        {
+            let mut guard = lock_unpoisoned(&mgr.state);
+            let tab = guard.tabs.get_mut("tab_2").expect("tab_2");
+            register_tab_watch(&mut tab.watchers, "tab_2", "tab_1", true);
+            tab.dto.status = TabStatus::Working;
+            // Simulate a live PTY tab with an active watcher so `update_pending_turn_done`
+            // arms deferred confirmation just like production AGY tabs.
+            tab.ready_watcher = Some(tokio::spawn(async {}));
+        }
+        let send_hook = |event: &str, payload: serde_json::Value| {
+            mgr.ingest_hook_inner(
+                "tab_2",
+                None,
+                &HookIngestBody {
+                    driver: "agy".to_owned(),
+                    event: event.to_owned(),
+                    payload,
+                },
+            )
+            .expect("ingest agy hook");
+        };
+
+        // 1. Explicit `Stop(fullyIdle: false)` suspends fallback and keeps Working; unknown events keep the hold.
+        send_hook(
+            "Stop",
+            serde_json::json!({ "hookEventName": "Stop", "fullyIdle": false, "continuationActive": true }),
+        );
+        send_hook("UnknownTelemetry", serde_json::json!({}));
+        {
+            let guard = lock_unpoisoned(&mgr.state);
+            let tab = &guard.tabs["tab_2"];
+            assert_eq!(tab.dto.status, TabStatus::Working);
+            assert!(tab.agy_waiting_background);
+            assert!(tab.pending_turn_done.is_none());
+        }
+
+        // 2. `PreInvocation` clears the background hold when a new turn starts.
+        send_hook(
+            "PreInvocation",
+            serde_json::json!({ "lastUserInput": "Check status" }),
+        );
+        assert!(!lock_unpoisoned(&mgr.state).tabs["tab_2"].agy_waiting_background);
+
+        // 3. `Stop(fullyIdle: true)` enters deferred `Idle` + `PendingTurnDone`, then confirms cleanly.
+        send_hook(
+            "Stop",
+            serde_json::json!({
+                "hookEventName": "Stop",
+                "fullyIdle": true,
+                "continuationActive": false,
+                "terminationReason": "NO_TOOL_CALL"
+            }),
+        );
+        let idle_stamp = {
+            let guard = lock_unpoisoned(&mgr.state);
+            let tab = &guard.tabs["tab_2"];
+            assert_eq!(tab.dto.status, TabStatus::Idle);
+            assert!(!tab.agy_waiting_background);
+            let pending = tab.pending_turn_done.expect("deferred turn done");
+            assert!(pending.defer_notify && pending.turn_finished_hook);
+            assert!(guard.tabs["tab_1"].inbox.is_empty());
+            pending.idle_stamp
+        };
+        assert!(confirm_turn_done(&mgr, "tab_2", idle_stamp));
+        {
+            let guard = lock_unpoisoned(&mgr.state);
+            let tab = &guard.tabs["tab_2"];
+            assert_eq!(tab.dto.status, TabStatus::Idle);
+            assert!(tab.dto.turn_done_at_ms.is_some());
+            assert!(tab.pending_turn_done.is_none());
+            assert!(!guard.tabs["tab_1"].inbox.is_empty());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn agy_hook_fallback_uses_conservative_safety_net_thresholds() {
+        assert_eq!(
+            working_idle_fallback_thresholds(AgentDriverKind::Agy, true),
+            (
+                AGY_HOOK_IDLE_FALLBACK_SETTLE,
+                AGY_HOOK_IDLE_FALLBACK_MIN_AGE_MS
+            )
+        );
+        assert_eq!(
+            working_idle_fallback_thresholds(AgentDriverKind::Agy, false),
+            (WORKING_IDLE_QUIET_SETTLE, WORKING_IDLE_MIN_AGE_MS)
+        );
+        assert_eq!(
+            working_idle_fallback_thresholds(AgentDriverKind::Claude, true),
+            (WORKING_IDLE_QUIET_SETTLE, WORKING_IDLE_MIN_AGE_MS)
+        );
     }
 
     #[tokio::test]
