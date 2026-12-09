@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 const CACHE_TTL: Duration = Duration::from_mins(10);
 const CACHE_CAPACITY: usize = 32;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(25);
+/// Hard total wall-clock cap across all redirect hops of a single `web_fetch` call.
+const TOTAL_FETCH_TIMEOUT: Duration = Duration::from_mins(1);
 /// Response bytes kept per fetch; the remainder is discarded and reported.
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
@@ -56,7 +58,15 @@ impl PageFetcher {
             return Ok(text);
         }
         let http = self.http()?;
-        let (resp, final_url) = follow_redirects(&http, url).await?;
+        let (resp, final_url) =
+            tokio::time::timeout(TOTAL_FETCH_TIMEOUT, follow_redirects(&http, url))
+                .await
+                .map_err(|_| {
+                    HrnError::Tool(format!(
+                        "fetch: `{url}` timed out after {}s",
+                        TOTAL_FETCH_TIMEOUT.as_secs()
+                    ))
+                })??;
         if !resp.status.is_success() {
             return Err(HrnError::Tool(format!(
                 "fetch: HTTP {} for `{final_url}`",

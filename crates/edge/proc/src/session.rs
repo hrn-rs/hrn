@@ -26,6 +26,8 @@ use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 
 /// How long a freshly spawned shell may take to answer the handshake.
 const START_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long writing a command script to the shell's stdin pipe may block before giving up.
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long the shell may take to come back after its running command was interrupted.
 const RECOVER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Pause before interrupting again when the shell has not come back yet (a command that spawns
@@ -178,12 +180,21 @@ impl Live {
     }
 
     async fn send(&mut self, script: &str) -> Result<()> {
-        let io_err = |e: io::Error| HrnError::Io(format!("write to `{}`: {e}", self.shell.program));
-        self.stdin
-            .write_all(script.as_bytes())
-            .await
-            .map_err(io_err)?;
-        self.stdin.flush().await.map_err(io_err)
+        let program = self.shell.program.clone();
+        let io_err = |e: io::Error| HrnError::Io(format!("write to `{program}`: {e}"));
+        let fut = async {
+            self.stdin
+                .write_all(script.as_bytes())
+                .await
+                .map_err(io_err)?;
+            self.stdin.flush().await.map_err(io_err)
+        };
+        tokio::time::timeout(SEND_TIMEOUT, fut).await.map_err(|_| {
+            HrnError::Io(format!(
+                "write to `{program}` timed out after {}s",
+                SEND_TIMEOUT.as_secs()
+            ))
+        })?
     }
 
     /// Whether the shell process is still running.
@@ -424,7 +435,8 @@ async fn drive(
     tokio::pin!(work);
     let mut interrupt = None;
     let mut warnings = Vec::new();
-    let deadline = tokio::time::Instant::now() + timeout;
+    let now = tokio::time::Instant::now();
+    let deadline = now.checked_add(timeout).unwrap_or(now);
     // Meaningful once interrupted: when to interrupt again, and when to give up on the shell.
     let (mut next_interrupt, mut give_up) = (deadline, deadline);
     let joined = loop {

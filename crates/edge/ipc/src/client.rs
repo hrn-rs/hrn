@@ -25,6 +25,7 @@ use tokio::net::TcpStream;
 use tokio::sync::Mutex as AsyncMutex;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RESPONSE_BODY: usize = 4 * 1024 * 1024;
 
 /// Streaming SSE subscriber yielding [`DaemonEvent`]s from `GET /v1/sessions/{id}/events`.
@@ -274,8 +275,10 @@ impl IpcClient {
         let cached = self.pool.0.lock().await.take();
         let (mut sender, reused) = if let Some(mut s) = cached
             && !s.is_closed()
-            && s.ready().await.is_ok()
-        {
+            && matches!(
+                tokio::time::timeout(DEFAULT_TIMEOUT, s.ready()).await,
+                Ok(Ok(()))
+            ) {
             (s, true)
         } else {
             (self.open_http1_sender().await?, false)
@@ -302,7 +305,8 @@ impl IpcClient {
         if !resp.status().is_success() {
             return Err(parse_error_response(resp).await);
         }
-        let raw = collect_body(resp.into_body(), MAX_RESPONSE_BODY).await?;
+        let body_timeout = timeout.max(DEFAULT_TIMEOUT);
+        let raw = collect_body(resp.into_body(), MAX_RESPONSE_BODY, body_timeout).await?;
         if !sender.is_closed() {
             *self.pool.0.lock().await = Some(sender);
         }
@@ -330,9 +334,11 @@ impl IpcClient {
             .map_err(|_| HrnError::Io(format!("connect to daemon `{}` timed out", self.addr)))?
             .map_err(|e| HrnError::Io(format!("connect to daemon `{}` failed: {e}", self.addr)))?;
         let _ = stream.set_nodelay(true);
-        let (sender, conn) = http1::handshake(TokioIo::new(stream))
-            .await
-            .map_err(|e| HrnError::Io(format!("daemon HTTP/1 handshake failed: {e}")))?;
+        let (sender, conn) =
+            tokio::time::timeout(DEFAULT_TIMEOUT, http1::handshake(TokioIo::new(stream)))
+                .await
+                .map_err(|_| HrnError::Io("daemon HTTP/1 handshake timed out".to_owned()))?
+                .map_err(|e| HrnError::Io(format!("daemon HTTP/1 handshake failed: {e}")))?;
         tokio::spawn(async move {
             let _ = conn.await;
         });
@@ -360,23 +366,29 @@ impl IpcClient {
     }
 }
 
-async fn collect_body(mut body: Incoming, max_bytes: usize) -> Result<Vec<u8>> {
+async fn collect_body(mut body: Incoming, max_bytes: usize, timeout: Duration) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
-    while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|e| HrnError::Io(format!("read daemon body: {e}")))?;
-        if let Some(chunk) = frame.data_ref() {
-            if buf.len().saturating_add(chunk.len()) > max_bytes {
-                return Err(HrnError::Io("daemon response exceeded size limit".into()));
+    let read = async {
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|e| HrnError::Io(format!("read daemon body: {e}")))?;
+            if let Some(chunk) = frame.data_ref() {
+                if buf.len().saturating_add(chunk.len()) > max_bytes {
+                    return Err(HrnError::Io("daemon response exceeded size limit".into()));
+                }
+                buf.extend_from_slice(chunk);
             }
-            buf.extend_from_slice(chunk);
         }
-    }
+        Ok::<(), HrnError>(())
+    };
+    tokio::time::timeout(timeout, read)
+        .await
+        .map_err(|_| HrnError::Io("daemon response body read timed out".to_owned()))??;
     Ok(buf)
 }
 
 pub(crate) async fn parse_error_response(resp: http::Response<Incoming>) -> HrnError {
     let status = resp.status();
-    let raw = collect_body(resp.into_body(), 64 * 1024)
+    let raw = collect_body(resp.into_body(), 64 * 1024, ERROR_BODY_TIMEOUT)
         .await
         .unwrap_or_default();
     let message = serde_json::from_slice::<ErrorResponse>(&raw).map_or_else(
@@ -394,5 +406,49 @@ pub(crate) async fn parse_error_response(resp: http::Response<Incoming>) -> HrnE
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => HrnError::Auth(message),
         StatusCode::NOT_FOUND => HrnError::Store(message),
         _ => HrnError::Io(message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn request_json_times_out_when_server_stalls_mid_body() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            // Send headers promising 100 bytes, send 1 byte, and stall forever.
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")
+                .await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let client = IpcClient::new(addr, "tok".to_owned(), None).expect("client");
+        // Directly exercise `collect_body` with a short timeout via a raw request so the test
+        // finishes in ~100ms instead of waiting `DEFAULT_TIMEOUT` (15s).
+        let resp = client
+            .send_raw(Method::GET, "/v1/health", Bytes::new())
+            .await
+            .expect("headers received");
+        let err = collect_body(
+            resp.into_body(),
+            MAX_RESPONSE_BODY,
+            Duration::from_millis(100),
+        )
+        .await
+        .expect_err("stalled body must time out");
+        assert!(
+            err.to_string().contains("timed out"),
+            "unexpected error: {err}"
+        );
     }
 }

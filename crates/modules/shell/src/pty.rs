@@ -55,6 +55,7 @@ async fn watch(
 ) -> Result<ToolOutput> {
     let mut rx = handle.subscribe();
     let started = Instant::now();
+    let deadline = started.checked_add(timeout).unwrap_or(started);
     let mut seen = 0usize;
     let mut last_output = started;
     loop {
@@ -66,7 +67,7 @@ async fn watch(
         if info.status != JobStatus::Running {
             return Ok(finished(&handle, &id, info.status));
         }
-        if started.elapsed() >= timeout {
+        if Instant::now() >= deadline {
             handle.request_kill();
             await_status(&mut rx, &handle).await;
             let mut text = text_of(&handle);
@@ -77,7 +78,9 @@ async fn watch(
             );
             return Ok(ToolOutput::err(text));
         }
-        let quiet_at = last_output + settings.pty_idle;
+        let quiet_at = last_output
+            .checked_add(settings.pty_idle)
+            .unwrap_or(deadline);
         tokio::select! {
             biased;
             () = ctx.cancel.cancelled() => {
@@ -86,9 +89,10 @@ async fn watch(
                 return Err(HrnError::Cancelled);
             }
             _ = rx.changed() => {}
-            () = tokio::time::sleep(quiet_at.saturating_duration_since(Instant::now())), if quiet_at < Instant::now() + timeout => {
+            () = tokio::time::sleep_until(deadline) => {}
+            () = tokio::time::sleep_until(quiet_at), if quiet_at < deadline => {
                 if handle.info().total_bytes == seen && handle.info().status == JobStatus::Running {
-                    return Ok(quiet(&ctx, &handle, &id, timeout.saturating_sub(started.elapsed())));
+                    return Ok(quiet(&ctx, &handle, &id, deadline.saturating_duration_since(Instant::now())));
                 }
             }
         }
@@ -98,9 +102,10 @@ async fn watch(
 /// Wait (bounded) until the job's status is no longer running.
 async fn await_status(rx: &mut tokio::sync::watch::Receiver<u64>, handle: &JobHandle) {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while handle.info().status == JobStatus::Running && Instant::now() < deadline {
-        if rx.changed().await.is_err() {
-            break;
+    while handle.info().status == JobStatus::Running {
+        match tokio::time::timeout_at(deadline, rx.changed()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) | Err(_) => break,
         }
     }
 }

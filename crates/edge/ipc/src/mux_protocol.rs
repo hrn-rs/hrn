@@ -7,6 +7,10 @@ use std::fmt;
 use std::str::FromStr;
 use tokio::sync::{broadcast, mpsc};
 
+/// Upper bound on client-supplied wait timeouts (24 hours) so `Instant::now() + Duration`
+/// cannot overflow and abort the daemon, and a forgotten client cannot pin a waiter indefinitely.
+pub const MAX_WAIT_TIMEOUT_SECS: u64 = 24 * 60 * 60;
+
 /// Supported native CLI drivers managed by `hrn-mux` (AI coding agents + plain interactive shell).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

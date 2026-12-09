@@ -292,7 +292,8 @@ where
     let mut readers: Vec<tokio::task::JoinHandle<()>> =
         out_task.into_iter().chain(err_task).collect();
 
-    let deadline = tokio::time::Instant::now() + spec.timeout;
+    let now = tokio::time::Instant::now();
+    let deadline = now.checked_add(spec.timeout).unwrap_or(now);
     let outcome = wait_outcome(&mut child, deadline, cancel).await;
 
     let leader_exited = matches!(outcome, Outcome::Exited(Ok(_)));

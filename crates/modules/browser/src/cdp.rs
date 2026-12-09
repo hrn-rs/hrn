@@ -86,9 +86,23 @@ impl CdpClient {
         let text = serde_json::to_string(&msg)
             .map_err(|e| HrnError::Tool(format!("CDP encode failed: {e}")))?;
 
-        if let Err(err) = self.writer.lock().await.send_text(&text).await {
-            self.pending.lock().await.remove(&id);
-            return Err(err);
+        let send_res = tokio::time::timeout(timeout, async {
+            self.writer.lock().await.send_text(&text).await
+        })
+        .await;
+        match send_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                self.pending.lock().await.remove(&id);
+                return Err(err);
+            }
+            Err(_) => {
+                self.pending.lock().await.remove(&id);
+                return Err(HrnError::Tool(format!(
+                    "CDP `{method}` send timed out after {}s",
+                    timeout.as_secs()
+                )));
+            }
         }
 
         match tokio::time::timeout(timeout, rx).await {

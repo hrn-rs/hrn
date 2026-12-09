@@ -674,7 +674,7 @@ impl McpServerHandler for AgentMcpServer {
                     .get("timeout_secs")
                     .and_then(Value::as_u64)
                     .unwrap_or(300)
-                    .max(1);
+                    .clamp(1, hrn_edge_ipc::MAX_WAIT_TIMEOUT_SECS);
                 let rx_opt = {
                     let mut jobs = self
                         .jobs

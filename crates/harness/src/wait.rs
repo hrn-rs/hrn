@@ -1,7 +1,6 @@
 //! The `wait` tool and reusable multi-agent wait helper [`wait_for_records`].
 
 use crate::agents::{AgentRecord, AgentRegistry, JobStatus};
-use crate::settle::wait_change;
 use hrn_kernel::{
     BoxFuture, CancelFlag, HrnError, Inbox, ProcTable, Result, Tool, ToolApproval, ToolContext,
     ToolEffect, ToolOutput, ToolSpec, format_inbox,
@@ -13,18 +12,36 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
+/// Default wall-clock timeout for the `wait` tool (10 minutes) so an agent never hangs forever
+/// waiting on a wedged background job or subagent.
+const DEFAULT_WAIT_TOOL_TIMEOUT_SECS: u64 = 600;
+/// Maximum configurable timeout for one `wait` tool call (1 hour).
+const MAX_WAIT_TOOL_TIMEOUT_SECS: u64 = 3600;
+
 /// The `wait` description, as data.
 const DESCRIPTION: &str = include_str!("../prompts/tools/wait.md");
 
 /// Blocks the calling agent on its own background work (agents and `bash` jobs).
 pub struct WaitTool {
     procs: Arc<ProcTable>,
+    agents: Option<Arc<AgentRegistry>>,
 }
 
 impl WaitTool {
     /// A `wait` tool over `procs`.
     pub fn new(procs: Arc<ProcTable>) -> Self {
-        Self { procs }
+        Self {
+            procs,
+            agents: None,
+        }
+    }
+
+    /// A `wait` tool backed by `agents` so a defensive default timeout prevents indefinite waits.
+    pub fn with_agents(procs: Arc<ProcTable>, agents: Arc<AgentRegistry>) -> Self {
+        Self {
+            procs,
+            agents: Some(agents),
+        }
     }
 }
 
@@ -33,7 +50,17 @@ impl Tool for WaitTool {
         ToolSpec {
             name: "wait".to_owned(),
             description: DESCRIPTION.to_owned(),
-            parameters: json!({ "type": "object", "properties": {} }),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "timeout_secs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_WAIT_TOOL_TIMEOUT_SECS,
+                        "description": "Maximum seconds to wait before returning control (default 600)."
+                    }
+                }
+            }),
         }
     }
 
@@ -49,12 +76,23 @@ impl Tool for WaitTool {
         "wait for background work".to_owned()
     }
 
-    fn execute(&self, ctx: &ToolContext, _args: Value) -> BoxFuture<Result<ToolOutput>> {
+    fn execute(&self, ctx: &ToolContext, args: Value) -> BoxFuture<Result<ToolOutput>> {
         let procs = Arc::clone(&self.procs);
+        let agents = self.agents.clone();
         let inbox = Arc::clone(&ctx.inbox);
         let owner = ctx.session_id.clone();
         let cancel = ctx.cancel.clone();
+        let timeout_secs = args
+            .get("timeout_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_WAIT_TOOL_TIMEOUT_SECS)
+            .clamp(1, MAX_WAIT_TOOL_TIMEOUT_SECS);
         Box::pin(async move {
+            let timeout_flag = agents.as_ref().map(|reg| {
+                let flag = CancelFlag::new();
+                reg.cancel_after(flag.clone(), Duration::from_secs(timeout_secs));
+                flag
+            });
             let initial_steer = inbox.steer_version(&owner);
             loop {
                 let seen = inbox.version();
@@ -87,12 +125,24 @@ impl Tool for WaitTool {
                         format_inbox(&messages)
                     )));
                 }
-                if !mine.iter().any(|e| e.waitable && e.running) {
+                let running: Vec<&str> = mine
+                    .iter()
+                    .filter(|e| e.waitable && e.running)
+                    .map(|e| e.id.as_str())
+                    .collect();
+                if running.is_empty() {
                     return Ok(ToolOutput::ok(
                         "Nothing to wait for: none of your background work is pending.",
                     ));
                 }
-                if wait_change(&inbox, seen, &cancel).await {
+                if timeout_flag.as_ref().is_some_and(CancelFlag::is_cancelled) {
+                    return Ok(ToolOutput::ok(format!(
+                        "Wait timed out after {timeout_secs}s with background work still running: {}. \
+                         Inspect their status/output or call `wait` again.",
+                        running.join(", ")
+                    )));
+                }
+                if wait_change_or_timeout(&inbox, seen, &cancel, timeout_flag.as_ref()).await {
                     return Err(HrnError::Cancelled);
                 }
             }
@@ -400,5 +450,44 @@ mod tests {
         assert!(matches!(err, HrnError::Cancelled));
 
         slow_guard.discard("test cleanup".to_owned());
+    }
+
+    #[test]
+    fn wait_tool_times_out_cleanly_when_background_work_stalls() {
+        let agents = Arc::new(AgentRegistry::new(Arc::new(TimerSpawn)));
+        let guard = agents
+            .register(new_agent("stuck-worker", "sess-wait"), 4)
+            .expect("register stuck-worker");
+        let procs = Arc::new(ProcTable::new(vec![
+            Arc::clone(&agents) as Arc<dyn hrn_kernel::ProcSource>
+        ]));
+        let tool = WaitTool::with_agents(procs, Arc::clone(&agents));
+        let ctx = ToolContext {
+            session_id: "sess-wait".to_owned(),
+            turn_id: "t".to_owned(),
+            call_id: "c".to_owned(),
+            cwd: std::path::PathBuf::from("."),
+            permission_mode: hrn_kernel::PermissionMode::Yolo,
+            cancel: CancelFlag::new(),
+            events: Arc::new(crate::testutil::VecEvents::default()),
+            ask: None,
+            approval: None,
+            urls: Arc::default(),
+            root_session_id: "sess-wait".to_owned(),
+            inbox: Arc::clone(agents.inbox()),
+            caller: None,
+            todos: Arc::default(),
+            yield_data: Arc::default(),
+            is_subagent: false,
+        };
+        let out = block_on_park(tool.execute(&ctx, json!({ "timeout_secs": 1 })))
+            .expect("wait should return timeout notice, not hang");
+        assert!(
+            out.content.contains("timed out after 1s"),
+            "{}",
+            out.content
+        );
+        assert!(out.content.contains(&guard.record().id), "{}", out.content);
+        guard.discard("test cleanup".to_owned());
     }
 }

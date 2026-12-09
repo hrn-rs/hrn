@@ -12,7 +12,6 @@ use hrn_kernel::{
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 const PROVIDER: &str = "openai-responses";
 /// Prefix on synthetic summary `Msg::read_key` carrying opaque remote-compaction replay items.
@@ -39,7 +38,10 @@ pub(crate) async fn stream(
     let body = Bytes::from(serde_json::to_vec(&payload)?);
     let headers = build_headers(provider, preset, token, req.session_id.as_deref());
 
-    let timeout = Duration::from_secs(provider.timeout_secs.unwrap_or(180));
+    let timeout = crate::common::effective_provider_timeout(
+        provider.timeout_secs,
+        preset.stream_idle_timeout_ms,
+    );
     let mut sse =
         crate::common::post_sse_cancellable(http, &url, &headers, body, timeout, cancel).await?;
     read_stream(&mut sse, model_id, cancel, sink).await

@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 /// Default per-call MCP request timeout in seconds.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
+/// Maximum configurable per-call MCP request timeout in seconds (1 hour).
+pub const MAX_TIMEOUT_SECS: u64 = 3600;
 
 /// Transport configuration for one MCP server.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -227,7 +229,10 @@ fn parse_mcp_json_with_env(
             enabled,
             allow_tools: entry.allow_tools,
             deny_tools: entry.deny_tools,
-            timeout_secs: entry.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS).max(1),
+            timeout_secs: entry
+                .timeout_secs
+                .unwrap_or(DEFAULT_TIMEOUT_SECS)
+                .clamp(1, MAX_TIMEOUT_SECS),
             auto_approve: entry.auto_approve.unwrap_or(true),
             read_only: entry.read_only.unwrap_or(false),
             source: source.to_owned(),

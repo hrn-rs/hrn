@@ -148,14 +148,7 @@ pub(crate) async fn stream(
 }
 
 fn effective_stream_timeout(provider: &ProviderEntry, preset: &ModelPreset) -> Duration {
-    match (
-        provider.timeout_secs,
-        preset.stream_idle_timeout_ms.filter(|&ms| ms > 0),
-    ) {
-        (Some(secs), Some(ms)) => Duration::from_millis(secs.saturating_mul(1000).max(ms)),
-        (None, Some(ms)) => Duration::from_millis(ms),
-        (secs, None) => Duration::from_secs(secs.unwrap_or(180)),
-    }
+    crate::common::effective_provider_timeout(provider.timeout_secs, preset.stream_idle_timeout_ms)
 }
 
 /// Assemble an OpenAI `/chat/completions` SSE stream into a [`LlmResponse`].

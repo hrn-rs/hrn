@@ -17,11 +17,42 @@ pub(crate) enum Layer {
     Xtask,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DepKind {
+    Normal,
+    Dev,
+    Build,
+}
+
+impl DepKind {
+    fn from_cargo(kind: Option<&str>) -> Self {
+        match kind {
+            Some("dev") => Self::Dev,
+            Some("build") => Self::Build,
+            _ => Self::Normal,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Dev => "dev",
+            Self::Build => "build",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Dep {
+    pub(crate) name: String,
+    pub(crate) kind: DepKind,
+}
+
 #[derive(Debug)]
 pub(crate) struct Package {
     pub(crate) name: String,
     pub(crate) layer: Layer,
-    pub(crate) deps: Vec<String>,
+    pub(crate) deps: Vec<Dep>,
 }
 
 #[derive(Deserialize)]
@@ -52,8 +83,10 @@ pub(crate) fn parse_metadata(root: &Path, json: &[u8]) -> Result<Vec<Package>, S
         let deps = raw
             .dependencies
             .into_iter()
-            .filter(|d| d.kind.as_deref().is_none_or(|k| k == "normal"))
-            .map(|d| d.name)
+            .map(|d| Dep {
+                kind: DepKind::from_cargo(d.kind.as_deref()),
+                name: d.name,
+            })
             .collect();
         out.push(Package {
             name: raw.name,
@@ -97,7 +130,7 @@ pub(crate) fn check(packages: &[Package], allow: &BTreeSet<String>, errors: &mut
 
     for pkg in packages {
         for dep in &pkg.deps {
-            if let Some(&dep_layer) = layers.get(dep.as_str()) {
+            if let Some(&dep_layer) = layers.get(dep.name.as_str()) {
                 check_internal_edge(pkg, dep, dep_layer, errors);
             } else {
                 check_external_dep(pkg, dep, allow, errors);
@@ -106,46 +139,158 @@ pub(crate) fn check(packages: &[Package], allow: &BTreeSet<String>, errors: &mut
     }
 }
 
-fn check_internal_edge(pkg: &Package, dep: &str, dep_layer: Layer, errors: &mut Vec<String>) {
+fn check_internal_edge(pkg: &Package, dep: &Dep, dep_layer: Layer, errors: &mut Vec<String>) {
     let allowed = match pkg.layer {
         Layer::Kernel | Layer::Xtask => false,
         Layer::Harness => dep_layer == Layer::Kernel,
         Layer::Edge => matches!(dep_layer, Layer::Kernel | Layer::Edge),
-        Layer::Front => matches!(dep_layer, Layer::Kernel) || dep == "hrn-edge-ipc",
+        Layer::Front => matches!(dep_layer, Layer::Kernel) || dep.name == "hrn-edge-ipc",
         Layer::Module => matches!(dep_layer, Layer::Kernel | Layer::Edge),
-        Layer::Bin => dep_layer != Layer::Xtask && dep_layer != Layer::Bin,
+        Layer::Bin => {
+            dep_layer != Layer::Xtask && (dep_layer != Layer::Bin || dep.kind == DepKind::Dev)
+        }
     };
     if !allowed {
         errors.push(format!(
-            "forbidden internal dependency: `{}` ({:?}) -> `{dep}` ({dep_layer:?})",
-            pkg.name, pkg.layer
+            "forbidden internal {} dependency: `{}` ({:?}) -> `{}` ({dep_layer:?})",
+            dep.kind.label(),
+            pkg.name,
+            pkg.layer,
+            dep.name,
         ));
     }
 }
 
 fn check_external_dep(
     pkg: &Package,
-    dep: &str,
+    dep: &Dep,
     allow: &BTreeSet<String>,
     errors: &mut Vec<String>,
 ) {
-    if !allow.contains(dep) {
+    if !allow.contains(dep.name.as_str()) {
         errors.push(format!(
-            "external dependency `{dep}` in `{}` is not listed in deps.allow",
-            pkg.name
+            "external {} dependency `{}` in `{}` is not listed in deps.allow",
+            dep.kind.label(),
+            dep.name,
+            pkg.name,
         ));
     }
     let ext_ok = match pkg.layer {
-        Layer::Kernel | Layer::Harness => matches!(dep, "serde" | "serde_json"),
+        Layer::Kernel | Layer::Harness => matches!(dep.name.as_str(), "serde" | "serde_json"),
         // Modules reach serde, serde_json and tokio through the kernel and `hrn-edge-rt`
-        // re-exports, so no external dependencies are permitted directly in module crates.
-        Layer::Module => false,
+        // re-exports, so no external normal/build dependencies are permitted directly in module
+        // crates. Only `tokio` is permitted in `[dev-dependencies]` for `#[tokio::test]`.
+        Layer::Module => dep.kind == DepKind::Dev && dep.name == "tokio",
         Layer::Edge | Layer::Front | Layer::Bin | Layer::Xtask => true,
     };
     if !ext_ok {
         errors.push(format!(
-            "external dependency `{dep}` is forbidden in `{}` ({:?})",
-            pkg.name, pkg.layer
+            "external {} dependency `{}` is forbidden in `{}` ({:?})",
+            dep.kind.label(),
+            dep.name,
+            pkg.name,
+            pkg.layer,
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn allow_set(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn pkg(name: &str, layer: Layer, deps: &[(&str, DepKind)]) -> Package {
+        Package {
+            name: name.to_owned(),
+            layer,
+            deps: deps
+                .iter()
+                .map(|(n, kind)| Dep {
+                    name: (*n).to_owned(),
+                    kind: *kind,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn dev_and_build_deps_enforce_allowlist_and_layer_boundaries() {
+        let allow = allow_set(&["tokio", "serde_json"]);
+        let packages = vec![
+            pkg(
+                "hrn-mod-a",
+                Layer::Module,
+                &[
+                    ("tokio", DepKind::Dev),
+                    ("serde_json", DepKind::Dev),
+                    ("sneaky", DepKind::Dev),
+                    ("hrn-mod-b", DepKind::Dev),
+                ],
+            ),
+            pkg("hrn-mod-b", Layer::Module, &[("tokio", DepKind::Normal)]),
+            pkg(
+                "hrn",
+                Layer::Bin,
+                &[("hrn-relay", DepKind::Dev), ("unlisted", DepKind::Build)],
+            ),
+            pkg("hrn-relay", Layer::Bin, &[("hrn", DepKind::Normal)]),
+        ];
+        let mut errors = Vec::new();
+        check(&packages, &allow, &mut errors);
+
+        assert!(
+            errors
+                .iter()
+                .any(|e| e
+                    .contains("external dev dependency `serde_json` is forbidden in `hrn-mod-a`")),
+            "{errors:?}"
+        );
+        assert!(
+            errors.iter().any(
+                |e| e.contains("external dev dependency `sneaky` in `hrn-mod-a` is not listed")
+            ),
+            "{errors:?}"
+        );
+        assert!(
+            errors.iter().any(|e| e.contains(
+                "forbidden internal dev dependency: `hrn-mod-a` (Module) -> `hrn-mod-b`"
+            )),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e
+                    .contains("external normal dependency `tokio` is forbidden in `hrn-mod-b`")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("external build dependency `unlisted` in `hrn` is not listed")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e
+                    .contains("forbidden internal normal dependency: `hrn-relay` (Bin) -> `hrn`")),
+            "{errors:?}"
+        );
+        assert!(
+            !errors
+                .iter()
+                .any(|e| e.contains("`hrn` (Bin) -> `hrn-relay`")),
+            "Bin -> Bin dev-dependency must be permitted: {errors:?}"
+        );
+        assert!(
+            !errors
+                .iter()
+                .any(|e| e.contains("external dev dependency `tokio`")),
+            "Module dev-dependency on tokio for #[tokio::test] must be permitted: {errors:?}"
+        );
     }
 }

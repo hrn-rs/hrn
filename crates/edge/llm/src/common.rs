@@ -9,6 +9,27 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+/// Default provider HTTP/SSE idle timeout in seconds (3 minutes).
+pub(crate) const DEFAULT_PROVIDER_TIMEOUT_SECS: u64 = 180;
+/// Maximum permitted provider HTTP/SSE timeout in seconds (1 hour) to prevent overflow panics.
+pub(crate) const MAX_PROVIDER_TIMEOUT_SECS: u64 = 3600;
+
+/// Compute the bounded request/idle timeout from optional provider `timeout_secs` and per-model
+/// `stream_idle_timeout_ms`, clamped to `[1s, 3600s]`.
+pub(crate) fn effective_provider_timeout(
+    provider_secs: Option<u64>,
+    stream_idle_ms: Option<u64>,
+) -> Duration {
+    let max_ms = MAX_PROVIDER_TIMEOUT_SECS * 1000;
+    let ms = match (provider_secs, stream_idle_ms.filter(|&m| m > 0)) {
+        (Some(secs), Some(idle_ms)) => secs.saturating_mul(1000).max(idle_ms),
+        (None, Some(idle_ms)) => idle_ms,
+        (Some(secs), None) => secs.saturating_mul(1000),
+        (None, None) => DEFAULT_PROVIDER_TIMEOUT_SECS * 1000,
+    };
+    Duration::from_millis(ms.clamp(1000, max_ms))
+}
+
 /// A provider error that is not worth retrying (protocol violation, rejected request).
 pub(crate) fn fatal(message: impl Into<String>) -> HrnError {
     HrnError::Provider {
@@ -298,6 +319,26 @@ pub(crate) mod testutil {
                 .eq_ignore_ascii_case(name)
                 .then_some(value.trim())
         })
+    }
+
+    #[test]
+    fn effective_provider_timeout_clamps_bounds() {
+        assert_eq!(
+            super::effective_provider_timeout(None, None),
+            std::time::Duration::from_mins(3)
+        );
+        assert_eq!(
+            super::effective_provider_timeout(Some(0), None),
+            std::time::Duration::from_secs(1)
+        );
+        assert_eq!(
+            super::effective_provider_timeout(Some(u64::MAX), None),
+            std::time::Duration::from_hours(1)
+        );
+        assert_eq!(
+            super::effective_provider_timeout(None, Some(600_000)),
+            std::time::Duration::from_mins(10)
+        );
     }
 
     /// A complete `connection: close` HTTP response.

@@ -23,6 +23,8 @@ use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 
 /// Periodic keepalive ping sent to the Chrome MV3 service worker so Chrome does not suspend it.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+/// Upper bound on awaiting a reply from the Chrome extension over Native Messaging.
+const EXTENSION_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Discovery file written by `hrn browser-relay serve --stdio` at `<data>/browser-relay.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,9 +133,19 @@ impl RelayHub {
                 "browser relay extension disconnected".to_owned(),
             ));
         }
-        rx.await.map_err(|_| {
-            HrnError::Tool("browser relay extension closed while awaiting reply".to_owned())
-        })?
+        match tokio::time::timeout(EXTENSION_CALL_TIMEOUT, rx).await {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(_)) => Err(HrnError::Tool(
+                "browser relay extension closed while awaiting reply".to_owned(),
+            )),
+            Err(_) => {
+                self.pending.lock().await.remove(&id);
+                Err(HrnError::Tool(format!(
+                    "browser relay extension timed out after {}s",
+                    EXTENSION_CALL_TIMEOUT.as_secs()
+                )))
+            }
+        }
     }
 }
 

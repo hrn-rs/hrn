@@ -32,12 +32,13 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use hrn_edge_ipc::auth::{ct_eq, now_unix_ms};
 use hrn_edge_ipc::{
     AcpBridgeAttachment, AcpBridgeEvent, AcpBridgeRegister, AcpDaemonMessage, AgentDriverKind,
-    ChatTurnEntry, CreateTabRequest, CreateWorkspaceRequest, HookIngestBody, MuxBackend,
-    MuxConfigDto, MuxEvent, MuxEventEnvelope, MuxPtyAttachment, PaneSnapshotDto, PruneTabsResponse,
-    PtyInputRequest, RestartTabFailure, RestartTabRequest, RestartTabsRequest, RestartTabsResponse,
-    SavedWorkspaceDto, SendPromptRequest, SubBatchRequest, SubResultDto, SubSpawnRequest,
-    SubWaitRequest, SubagentPaneDto, SubagentStatus, SubagentTier, TabDto, TabRole, TabStatus,
-    TabTransport, WaitTabsRequest, WaitTabsResponse, WorkspaceDto, generate_token,
+    ChatTurnEntry, CreateTabRequest, CreateWorkspaceRequest, HookIngestBody, MAX_WAIT_TIMEOUT_SECS,
+    MuxBackend, MuxConfigDto, MuxEvent, MuxEventEnvelope, MuxPtyAttachment, PaneSnapshotDto,
+    PruneTabsResponse, PtyInputRequest, RestartTabFailure, RestartTabRequest, RestartTabsRequest,
+    RestartTabsResponse, SavedWorkspaceDto, SendPromptRequest, SubBatchRequest, SubResultDto,
+    SubSpawnRequest, SubWaitRequest, SubagentPaneDto, SubagentStatus, SubagentTier, TabDto,
+    TabRole, TabStatus, TabTransport, WaitTabsRequest, WaitTabsResponse, WorkspaceDto,
+    generate_token,
 };
 use hrn_edge_proc::{ProcessJob, PtyPane, VirtualPane, remove_worktree};
 use hrn_harness::{AgentRuntime, ScopePolicy};
@@ -278,6 +279,7 @@ impl TabEntry {
 struct MuxState {
     next_tab_index: usize,
     next_workspace_index: usize,
+    persist_seq: u64,
     workspaces: HashMap<String, WorkspaceEntry>,
     tabs: HashMap<String, TabEntry>,
     panes: HashMap<String, PaneHandle>,
@@ -292,6 +294,7 @@ impl MuxState {
         Self {
             next_tab_index: 1,
             next_workspace_index: 1,
+            persist_seq: 0,
             workspaces: HashMap::new(),
             tabs: HashMap::new(),
             panes: HashMap::new(),
@@ -301,6 +304,82 @@ impl MuxState {
             recent_closed: Vec::new(),
         }
     }
+}
+
+/// Coalescing, ordered persistence queue for `mux-sessions.json`.
+///
+/// Snapshots are tagged with a strictly monotonic sequence number assigned under `MuxState`'s lock
+/// so an older snapshot can never overwrite a newer one, and disk writes run off the async
+/// executor on Tokio's blocking pool (strictly serialized by `io_lock`).
+struct PersistQueue {
+    pending: Mutex<Option<(u64, PersistedMuxState)>>,
+    last_written_seq: AtomicU64,
+    io_lock: Mutex<()>,
+    flushing: AtomicBool,
+}
+
+impl PersistQueue {
+    fn new() -> Self {
+        Self {
+            pending: Mutex::new(None),
+            last_written_seq: AtomicU64::new(0),
+            io_lock: Mutex::new(()),
+            flushing: AtomicBool::new(false),
+        }
+    }
+
+    fn enqueue(&self, seq: u64, snapshot: PersistedMuxState) {
+        if seq <= self.last_written_seq.load(Ordering::Acquire) {
+            return;
+        }
+        let mut slot = lock_unpoisoned(&self.pending);
+        if slot.as_ref().is_some_and(|(prev, _)| *prev >= seq) {
+            return;
+        }
+        *slot = Some((seq, snapshot));
+    }
+
+    fn drain_blocking(&self, data_dir: &Path) {
+        let _io_guard = lock_unpoisoned(&self.io_lock);
+        loop {
+            let next = lock_unpoisoned(&self.pending).take();
+            let Some((seq, snapshot)) = next else {
+                break;
+            };
+            if seq <= self.last_written_seq.load(Ordering::Acquire) {
+                continue;
+            }
+            if save_persisted_state(data_dir, snapshot).is_ok() {
+                self.last_written_seq.store(seq, Ordering::Release);
+            }
+        }
+    }
+
+    fn drain_loop(&self, data_dir: &Path) {
+        loop {
+            self.drain_blocking(data_dir);
+            self.flushing.store(false, Ordering::Release);
+            let has_more = lock_unpoisoned(&self.pending).is_some();
+            if !has_more
+                || self
+                    .flushing
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+            {
+                return;
+            }
+        }
+    }
+}
+
+/// Compute a monotonic wait deadline while clamping client-supplied timeouts to
+/// [`MAX_WAIT_TIMEOUT_SECS`] and guarding `Instant` addition against overflow panics.
+fn compute_wait_deadline(now: Instant, requested_secs: Option<u64>, default_secs: u64) -> Instant {
+    let clamped_secs = requested_secs
+        .unwrap_or(default_secs)
+        .min(MAX_WAIT_TIMEOUT_SECS);
+    now.checked_add(Duration::from_secs(clamped_secs))
+        .unwrap_or(now)
 }
 
 struct RestartingTabGuard {
@@ -326,6 +405,7 @@ pub(crate) struct MuxManager {
     daemon_addr: Mutex<Option<SocketAddr>>,
     tool_bridge: Mutex<Option<Arc<MuxToolBridge>>>,
     state: Mutex<MuxState>,
+    persist: Arc<PersistQueue>,
     events_tx: broadcast::Sender<MuxEventEnvelope>,
     event_seq: AtomicU64,
     sub_notify: Arc<Notify>,
@@ -376,6 +456,7 @@ impl MuxManager {
             daemon_addr: Mutex::new(None),
             tool_bridge: Mutex::new(None),
             state: Mutex::new(initial_state),
+            persist: Arc::new(PersistQueue::new()),
             events_tx,
             event_seq: AtomicU64::new(1),
             sub_notify: Arc::new(Notify::new()),
@@ -865,44 +946,84 @@ impl MuxManager {
         }
     }
 
-    fn persist_live_sessions(&self) {
+    fn capture_persisted_snapshot(&self) -> Option<(u64, PersistedMuxState)> {
         if self.shutting_down.load(Ordering::Acquire)
             || self.restoring_sessions.load(Ordering::Acquire)
         {
-            return;
+            return None;
         }
         let persist_enabled = lock_unpoisoned(&self.mux_config).persist_sessions;
         if !persist_enabled {
+            return None;
+        }
+        let mut guard = lock_unpoisoned(&self.state);
+        let live_ids: Vec<(usize, String)> = {
+            let mut pairs: Vec<(usize, String)> = guard
+                .tabs
+                .values()
+                .filter(|t| is_entry_alive(t) && !t.backing.is_acp())
+                .map(|t| (t.dto.index, t.dto.id.clone()))
+                .collect();
+            pairs.sort_by_key(|(idx, _)| *idx);
+            pairs
+        };
+        let mut records = Vec::with_capacity(live_ids.len());
+        for (_, tid) in &live_ids {
+            record_tab_history_locked(&mut guard, tid, false);
+            if let Some(record) = build_persisted_record_locked(&guard, tid) {
+                records.push(record);
+            }
+        }
+        guard.persist_seq = guard.persist_seq.saturating_add(1);
+        let seq = guard.persist_seq;
+        let snapshot = PersistedMuxState {
+            tabs: records,
+            last_director: guard.last_director.clone(),
+            last_subdirectors: guard.last_subdirectors.clone(),
+            recent_closed: guard.recent_closed.clone(),
+            ..PersistedMuxState::default()
+        };
+        Some((seq, snapshot))
+    }
+
+    fn persist_live_sessions(&self) {
+        let Some((seq, snapshot)) = self.capture_persisted_snapshot() else {
+            return;
+        };
+        self.persist.enqueue(seq, snapshot);
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.persist.drain_blocking(&self.data_dir);
+            return;
+        };
+        if self
+            .persist
+            .flushing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
             return;
         }
-        let snapshot = {
-            let mut guard = lock_unpoisoned(&self.state);
-            let live_ids: Vec<(usize, String)> = {
-                let mut pairs: Vec<(usize, String)> = guard
-                    .tabs
-                    .values()
-                    .filter(|t| is_entry_alive(t) && !t.backing.is_acp())
-                    .map(|t| (t.dto.index, t.dto.id.clone()))
-                    .collect();
-                pairs.sort_by_key(|(idx, _)| *idx);
-                pairs
-            };
-            let mut records = Vec::with_capacity(live_ids.len());
-            for (_, tid) in &live_ids {
-                record_tab_history_locked(&mut guard, tid, false);
-                if let Some(record) = build_persisted_record_locked(&guard, tid) {
-                    records.push(record);
-                }
-            }
-            PersistedMuxState {
-                tabs: records,
-                last_director: guard.last_director.clone(),
-                last_subdirectors: guard.last_subdirectors.clone(),
-                recent_closed: guard.recent_closed.clone(),
-                ..PersistedMuxState::default()
-            }
-        };
-        let _ = save_persisted_state(&self.data_dir, snapshot);
+        let persist = Arc::clone(&self.persist);
+        let data_dir = self.data_dir.clone();
+        drop(handle.spawn_blocking(move || {
+            persist.drain_loop(&data_dir);
+        }));
+    }
+
+    async fn flush_persisted_sessions(&self) {
+        let persist = Arc::clone(&self.persist);
+        let data_dir = self.data_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            persist.drain_blocking(&data_dir);
+        })
+        .await;
+    }
+
+    async fn persist_live_sessions_flush(&self) {
+        if let Some((seq, snapshot)) = self.capture_persisted_snapshot() {
+            self.persist.enqueue(seq, snapshot);
+        }
+        self.flush_persisted_sessions().await;
     }
 
     fn get_mux_config_inner(&self) -> MuxConfigDto {
@@ -1002,7 +1123,7 @@ impl MuxManager {
     pub(crate) async fn shutdown_all(self: &Arc<Self>) {
         // Persist live tabs BEFORE setting `shutting_down` and tearing down PTYs so `mux-sessions.json`
         // captures the exact live session set and shutdown teardown never clears it.
-        self.persist_live_sessions();
+        self.persist_live_sessions_flush().await;
         self.shutting_down.store(true, Ordering::Release);
         self.dispatcher_cancel.cancel();
         self.inbox_notify.notify_waiters();
@@ -3104,10 +3225,12 @@ impl MuxManager {
         tab_id: String,
         req: SubWaitRequest,
     ) -> Result<Vec<SubagentPaneDto>> {
-        let timeout = Duration::from_secs(req.timeout_secs.unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS));
-        let deadline = Instant::now() + timeout;
+        let deadline =
+            compute_wait_deadline(Instant::now(), req.timeout_secs, DEFAULT_WAIT_TIMEOUT_SECS);
         loop {
             let notified = self.sub_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let (dtos, all_done) = {
                 let guard = lock_unpoisoned(&self.state);
                 let tab = guard
@@ -3141,7 +3264,7 @@ impl MuxManager {
             if remaining.is_zero() {
                 return Ok(dtos);
             }
-            let _ = tokio::time::timeout(remaining, notified).await;
+            let _ = tokio::time::timeout(remaining, notified.as_mut()).await;
         }
     }
 
@@ -3231,8 +3354,11 @@ impl MuxManager {
         if target_ids.is_empty() {
             return Ok(WaitTabsResponse::default());
         }
-        let timeout_secs = req.timeout_secs.unwrap_or(DEFAULT_TAB_WAIT_TIMEOUT_SECS);
-        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        let deadline = compute_wait_deadline(
+            Instant::now(),
+            req.timeout_secs,
+            DEFAULT_TAB_WAIT_TIMEOUT_SECS,
+        );
         loop {
             let notified = self.tab_notify.notified();
             tokio::pin!(notified);
@@ -3283,7 +3409,7 @@ impl MuxManager {
                     tabs,
                 });
             }
-            let _ = tokio::time::timeout(remaining, notified).await;
+            let _ = tokio::time::timeout(remaining, notified.as_mut()).await;
         }
     }
 
@@ -4142,31 +4268,34 @@ impl MuxBackend for MuxBackendHandle {
     }
 
     fn sub_result(&self, tab_id: String, sub_id: String) -> BoxFuture<Result<SubResultDto>> {
-        let res = {
+        let dto_res = {
             let guard = lock_unpoisoned(&self.0.state);
-            let tab = guard
+            guard
                 .tabs
                 .get(&tab_id)
-                .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")));
-            tab.and_then(|t| {
-                let dto = t
-                    .subagents
-                    .get(&sub_id)
-                    .map(|e| e.dto.clone())
-                    .ok_or_else(|| {
-                        HrnError::Store(format!("unknown subagent `{sub_id}` in tab `{tab_id}`"))
-                    })?;
-                let artifact_content = dto
-                    .artifact_path
-                    .as_deref()
-                    .and_then(|p| std::fs::read_to_string(p).ok());
-                Ok(SubResultDto {
-                    subagent: dto,
-                    artifact_content,
+                .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))
+                .and_then(|t| {
+                    t.subagents
+                        .get(&sub_id)
+                        .map(|e| e.dto.clone())
+                        .ok_or_else(|| {
+                            HrnError::Store(format!(
+                                "unknown subagent `{sub_id}` in tab `{tab_id}`"
+                            ))
+                        })
                 })
-            })
         };
-        Box::pin(async move { res })
+        Box::pin(async move {
+            let dto = dto_res?;
+            let artifact_content = match dto.artifact_path.as_deref() {
+                Some(path) => tokio::fs::read_to_string(path).await.ok(),
+                None => None,
+            };
+            Ok(SubResultDto {
+                subagent: dto,
+                artifact_content,
+            })
+        })
     }
 
     fn get_mux_config(&self) -> BoxFuture<Result<MuxConfigDto>> {
@@ -6475,7 +6604,7 @@ Do you want to proceed?\n\
             })
             .await
             .expect("register acp 2 bypassing limits");
-        mgr.persist_live_sessions();
+        mgr.persist_live_sessions_flush().await;
         let saved = load_persisted_sessions(&mgr.data_dir);
         assert!(
             saved.tabs.is_empty(),
@@ -6509,6 +6638,7 @@ Do you want to proceed?\n\
             .await
             .expect("get exited");
         assert_eq!(exited.status, TabStatus::Exited);
+        mgr.flush_persisted_sessions().await;
         let saved_after = load_persisted_sessions(&mgr.data_dir);
         assert!(
             saved_after
@@ -7207,6 +7337,244 @@ default = \"test\"
             std::fs::read_to_string(repo.join("a.txt")).expect("read base"),
             "base\n"
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn unclamped_wait_timeouts_never_panic_on_huge_values() {
+        let now = Instant::now();
+        let clamped = compute_wait_deadline(now, Some(u64::MAX), DEFAULT_WAIT_TIMEOUT_SECS);
+        assert_eq!(
+            clamped.saturating_duration_since(now),
+            Duration::from_secs(MAX_WAIT_TIMEOUT_SECS)
+        );
+        let zero = compute_wait_deadline(now, Some(0), DEFAULT_WAIT_TIMEOUT_SECS);
+        assert_eq!(zero, now);
+
+        let (mgr, base) = make_test_manager("huge-timeout", MuxConfigDto::default());
+        let work_dir = base.join("work");
+        insert_virtual_tab(
+            &mgr,
+            "tab_1",
+            1,
+            None,
+            TabRole::Session,
+            AgentDriverKind::Agy,
+            &work_dir,
+        );
+        {
+            let mut guard = lock_unpoisoned(&mgr.state);
+            guard.tabs.get_mut("tab_1").expect("tab_1").dto.status = TabStatus::Idle;
+        }
+
+        // `sub_wait_inner` with `timeout_secs = Some(u64::MAX)` must not overflow/panic.
+        let subs = mgr
+            .sub_wait_inner(
+                "tab_1".to_owned(),
+                SubWaitRequest {
+                    ids: Vec::new(),
+                    timeout_secs: Some(u64::MAX),
+                },
+            )
+            .await
+            .expect("sub_wait with u64::MAX");
+        assert!(subs.is_empty());
+
+        // `wait_tabs_inner` with `timeout_secs = Some(u64::MAX)` must not overflow/panic.
+        let wait_res = mgr
+            .wait_tabs_inner(
+                None,
+                WaitTabsRequest {
+                    tab_ids: vec!["tab_1".to_owned()],
+                    any: false,
+                    mode: hrn_edge_ipc::WaitTabsMode::Idle,
+                    timeout_secs: Some(u64::MAX),
+                },
+            )
+            .await
+            .expect("wait_tabs with u64::MAX");
+        assert_eq!(wait_res.matched_tab_ids, vec!["tab_1".to_owned()]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn sub_result_reads_artifact_outside_state_mutex() {
+        let (mgr, base) = make_test_manager("sub-result-io", MuxConfigDto::default());
+        let work_dir = base.join("work");
+        insert_virtual_tab(
+            &mgr,
+            "tab_1",
+            1,
+            None,
+            TabRole::Session,
+            AgentDriverKind::Claude,
+            &work_dir,
+        );
+        let artifact = base.join("sub_01.md");
+        std::fs::write(&artifact, "artifact payload\n").expect("write artifact");
+        let mut sub_dto = initial_subagent_dto(InitialSubagentSpec {
+            id: "sub_01".to_owned(),
+            tab_id: "tab_1".to_owned(),
+            pane_id: None,
+            role: "scout".to_owned(),
+            runtime: "hrn".to_owned(),
+            model: None,
+            tier: SubagentTier::TierA,
+            prompt: "inspect",
+        });
+        sub_dto.status = SubagentStatus::Completed;
+        sub_dto.artifact_path = Some(artifact.to_string_lossy().into_owned());
+        mgr.insert_subagent(
+            "tab_1",
+            "sub_01",
+            sub_dto,
+            CancelFlag::new(),
+            None,
+            None,
+            Arc::new(tokio::sync::Mutex::new(None)),
+        )
+        .expect("insert sub");
+
+        let handle = MuxBackendHandle(Arc::clone(&mgr));
+        let fut = handle.sub_result("tab_1".to_owned(), "sub_01".to_owned());
+        // Mutex is already released before the returned future is polled.
+        let guard = lock_unpoisoned(&mgr.state);
+        drop(guard);
+        let res = fut.await.expect("sub_result");
+        assert_eq!(res.artifact_content.as_deref(), Some("artifact payload\n"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn persist_queue_ignores_stale_out_of_order_snapshots() {
+        let base = std::env::temp_dir().join(format!(
+            "hrn-mux-persist-order-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("mkdir");
+
+        let make_state = |title: &str| PersistedMuxState {
+            tabs: vec![PersistedTabRecord {
+                driver: AgentDriverKind::Shell,
+                role: TabRole::Session,
+                cwd: base.to_string_lossy().into_owned(),
+                workspace_id: None,
+                workspace_cwd: None,
+                title: title.to_owned(),
+                model: None,
+                cli_session_id: None,
+                transcript_path: None,
+                cols: 120,
+                rows: 36,
+                watched_by_director: false,
+                watched_by_subdirector: false,
+            }],
+            ..PersistedMuxState::default()
+        };
+
+        let queue = PersistQueue::new();
+        // Out-of-order enqueue: newer seq=2 arrives before stale seq=1.
+        queue.enqueue(2, make_state("newer-2"));
+        queue.enqueue(1, make_state("stale-1"));
+        queue.drain_blocking(&base);
+        assert_eq!(load_persisted_sessions(&base).tabs[0].title, "newer-2");
+
+        // Even after draining seq=2, a delayed seq=2 or seq=1 cannot overwrite disk.
+        queue.enqueue(1, make_state("late-stale-1"));
+        queue.enqueue(2, make_state("late-dup-2"));
+        queue.drain_blocking(&base);
+        assert_eq!(load_persisted_sessions(&base).tabs[0].title, "newer-2");
+
+        // Newer seq=3 advances cleanly.
+        queue.enqueue(3, make_state("newest-3"));
+        queue.drain_blocking(&base);
+        assert_eq!(load_persisted_sessions(&base).tabs[0].title, "newest-3");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sub_wait_inner_never_loses_wakeup_on_concurrent_completion() {
+        let (mgr, base) = make_test_manager("sub-wait-wakeup", MuxConfigDto::default());
+        let work_dir = base.join("work");
+        insert_virtual_tab(
+            &mgr,
+            "tab_1",
+            1,
+            None,
+            TabRole::Session,
+            AgentDriverKind::Claude,
+            &work_dir,
+        );
+
+        // Hammer the exact race window between state inspection and `.await` across 40 rounds;
+        // without `notified.as_mut().enable()` before locking `state`, a concurrent `finish_subagent`
+        // loses the wakeup and stalls until `timeout_secs` (15s).
+        for round in 0..40usize {
+            let sub_id = format!("sub_{round:02}");
+            let sub_dto = initial_subagent_dto(InitialSubagentSpec {
+                id: sub_id.clone(),
+                tab_id: "tab_1".to_owned(),
+                pane_id: None,
+                role: "scout".to_owned(),
+                runtime: "hrn".to_owned(),
+                model: None,
+                tier: SubagentTier::TierA,
+                prompt: "quick",
+            });
+            mgr.insert_subagent(
+                "tab_1",
+                &sub_id,
+                sub_dto,
+                CancelFlag::new(),
+                None,
+                None,
+                Arc::new(tokio::sync::Mutex::new(None)),
+            )
+            .expect("insert sub");
+
+            let mgr_finish = Arc::clone(&mgr);
+            let sub_finish = sub_id.clone();
+            let finisher = tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                mgr_finish.finish_subagent(
+                    "tab_1",
+                    &sub_finish,
+                    None,
+                    LeafOutcome {
+                        status: SubagentStatus::Completed,
+                        summary: Some("ok".to_owned()),
+                        artifact_path: None,
+                        worktree_path: None,
+                        patch_path: None,
+                        branch: None,
+                        error: None,
+                    },
+                );
+            });
+
+            let waited = tokio::time::timeout(
+                Duration::from_secs(3),
+                mgr.sub_wait_inner(
+                    "tab_1".to_owned(),
+                    SubWaitRequest {
+                        ids: vec![sub_id.clone()],
+                        timeout_secs: Some(15),
+                    },
+                ),
+            )
+            .await
+            .expect("sub_wait_inner must wake promptly without lost wakeup")
+            .expect("sub_wait ok");
+            finisher.await.expect("finisher join");
+            assert_eq!(waited.len(), 1);
+            assert_eq!(waited[0].status, SubagentStatus::Completed);
+        }
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 const MAX_SUMMARY_CHARS: usize = 600;
+const TIER_A_HARD_TIMEOUT: Duration = Duration::from_mins(20);
 const TIER_C_STARTUP_SETTLE: Duration = Duration::from_secs(3);
 const TIER_C_HARD_TIMEOUT: Duration = Duration::from_mins(20);
 
@@ -308,8 +309,9 @@ pub(crate) async fn run_tier_a_leaf(input: TierALeafInput) -> LeafOutcome {
 
     let collector = Arc::new(LeafTextCollector::default());
     let full_prompt = compose_leaf_prompt(&input.role, Some(&profile), &input.prompt);
+    let turn_cancel = input.cancel.child();
     let io = TurnIo {
-        cancel: input.cancel.clone(),
+        cancel: turn_cancel.clone(),
         events: Arc::clone(&collector) as Arc<dyn EventSink>,
         approval: Some(Arc::new(LeafApprovalGate {
             read_only: effective_read_only,
@@ -317,9 +319,20 @@ pub(crate) async fn run_tier_a_leaf(input: TierALeafInput) -> LeafOutcome {
         ask: None,
     };
 
-    let turn_res = child_runtime
-        .run_turn(&session.id, &full_prompt, &SessionControl::default(), io)
-        .await;
+    let turn_res = if let Ok(res) = tokio::time::timeout(
+        TIER_A_HARD_TIMEOUT,
+        child_runtime.run_turn(&session.id, &full_prompt, &SessionControl::default(), io),
+    )
+    .await
+    {
+        res
+    } else {
+        turn_cancel.cancel();
+        Err(HrnError::Tool(format!(
+            "Tier A subagent timed out after {}s",
+            TIER_A_HARD_TIMEOUT.as_secs()
+        )))
+    };
     finish_tier_a_leaf(&input, worktree_path, &collector, turn_res).await
 }
 

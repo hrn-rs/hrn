@@ -9,7 +9,6 @@ use hrn_kernel::{
     LlmResponse, Result, Role, ThinkingLevel, Tier, ToolCall, Usage,
 };
 use serde_json::{Value, json};
-use std::time::Duration;
 
 const PROVIDER: &str = "gemini";
 
@@ -51,7 +50,7 @@ pub(crate) async fn stream(
     }
     headers.extend(provider.resolve_env_headers());
 
-    let timeout = Duration::from_secs(provider.timeout_secs.unwrap_or(180));
+    let timeout = crate::common::effective_provider_timeout(provider.timeout_secs, None);
     let mut sse =
         crate::common::post_sse_cancellable(http, &url, &headers, body, timeout, cancel).await?;
     let mut asm = GeminiAssembler::new(model_id.to_owned());

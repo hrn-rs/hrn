@@ -8,7 +8,6 @@ use crate::sub_auth::{SubscriptionAuth, session_uuid};
 use bytes::Bytes;
 use hrn_edge_http::StreamReply;
 use hrn_kernel::{CancelFlag, ChunkSink, LlmRequest, LlmResponse, Result};
-use std::time::Duration;
 
 /// Next to the credentials: the Claude Code version a rejection required.
 const VERSION_FILE: &str = "claude-code-version.txt";
@@ -27,7 +26,7 @@ pub(crate) async fn stream(
     let store = auth.file.with_file_name(VERSION_FILE);
     let mut version = claude_code::resolve_version(std::env::var(VERSION_ENV).ok(), &store);
     let session = session_uuid(req.session_id.as_deref());
-    let timeout = Duration::from_secs(provider.timeout_secs.unwrap_or(180));
+    let timeout = crate::common::effective_provider_timeout(provider.timeout_secs, None);
     let mut version_healed = false;
     loop {
         let shaped = claude_code::encode(

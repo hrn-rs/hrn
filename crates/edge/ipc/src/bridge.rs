@@ -14,9 +14,13 @@ use std::time::Duration;
 const MAX_REQUEST: usize = 8 * 1024 * 1024;
 /// The longest accepted answer header.
 const MAX_HEADER: usize = 64 * 1024;
+/// How long connecting to the loopback tool bridge may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a client may take to send its request line.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long the shim waits for the tool call to be answered (a build can run long).
+/// How long writing a request or reply to the loopback socket may block.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the shim and server wait for one tool call to finish (a build can run long).
 const ANSWER_TIMEOUT: Duration = Duration::from_mins(30);
 
 /// What the bridge answers.
@@ -155,10 +159,14 @@ fn exchange(stream: &TcpStream, served: &Served) {
         }
     }
     // The shim going away (Ctrl-C in the shell, a killed pipeline) cancels the tool call.
+    // Clear the initial 30s request-line read timeout on the disconnect watcher so legitimate
+    // long-running tool calls (e.g. `hrn tool check` running `cargo test`) are not prematurely
+    // cancelled at 30s while the shim is still connected and waiting.
     let cancel = hrn_kernel::CancelFlag::new();
     let watching = cancel.clone();
     match stream.try_clone() {
         Ok(mut waiter) => {
+            let _ = waiter.set_read_timeout(None);
             std::thread::spawn(move || {
                 let mut sink = Vec::new();
                 // EOF or a dead socket: nobody is waiting for the answer any more.
@@ -168,17 +176,28 @@ fn exchange(stream: &TcpStream, served: &Served) {
         }
         Err(_) => return write_reply(stream, &bad_request("connection clone failed")),
     }
-    let reply = match served
-        .rt
-        .block_on(served.bridge.handle(parsed.to_string(), cancel))
-    {
-        Ok(reply) => reply,
-        Err(err) => Reply::err(1, format!("hrn tool: {err}")),
+    let reply = match served.rt.block_on(tokio::time::timeout(
+        ANSWER_TIMEOUT,
+        served.bridge.handle(parsed.to_string(), cancel.clone()),
+    )) {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(err)) => Reply::err(1, format!("hrn tool: {err}")),
+        Err(_) => {
+            cancel.cancel();
+            Reply::err(
+                1,
+                format!(
+                    "hrn tool: call timed out after {}s",
+                    ANSWER_TIMEOUT.as_secs()
+                ),
+            )
+        }
     };
     write_reply(stream, &reply);
 }
 
 fn write_reply(mut stream: &TcpStream, reply: &Reply) {
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
     let header = serde_json::to_vec(&serde_json::json!({
         "code": reply.code, "out": reply.stdout.len(), "err": reply.stderr.len(),
     }))
@@ -198,12 +217,13 @@ fn write_reply(mut stream: &TcpStream, reply: &Reply) {
 ///
 /// When the bridge cannot be reached or answers something that is not the promised shape.
 pub fn call_bridge(addr: SocketAddr, request: &str) -> Result<Reply> {
-    let mut stream = TcpStream::connect(addr).map_err(|e| {
+    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|e| {
         HrnError::Io(format!(
             "connect tool bridge at `{addr}` (the session ended?): {e}"
         ))
     })?;
     stream.set_read_timeout(Some(ANSWER_TIMEOUT))?;
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     stream.write_all(request.as_bytes())?;
     stream.write_all(b"\n")?;
     stream.flush()?;

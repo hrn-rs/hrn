@@ -23,10 +23,21 @@ use tokio_rustls::TlsConnector;
 /// Longest single TCP connect attempt; the next resolved address is tried afterwards so a
 /// black-holed IPv6 route does not stall the whole connect phase.
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(8);
+/// Upper bound on an HTTP/1.1 client handshake after TCP/TLS succeeds.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Floor for an SSE stream's total wall-clock budget (15 minutes).
+const MIN_SSE_TOTAL_TIMEOUT: Duration = Duration::from_mins(15);
+/// Ceiling for an SSE stream's total wall-clock budget (30 minutes).
+const MAX_SSE_TOTAL_TIMEOUT: Duration = Duration::from_mins(30);
 /// Largest error-body excerpt embedded in an error message.
 const ERROR_EXCERPT_CHARS: usize = 2000;
 /// Largest proxy `CONNECT` reply head accepted.
 const MAX_PROXY_HEAD: usize = 8 * 1024;
+
+fn default_sse_total_timeout(idle: Duration) -> Duration {
+    idle.saturating_mul(6)
+        .clamp(MIN_SSE_TOTAL_TIMEOUT, MAX_SSE_TOTAL_TIMEOUT)
+}
 
 fn transport_err(message: String) -> HrnError {
     HrnError::Provider {
@@ -109,6 +120,8 @@ pub struct SseStream {
     pending: VecDeque<SseEvent>,
     eof: bool,
     idle: Duration,
+    started_at: tokio::time::Instant,
+    total_timeout: Duration,
 }
 
 impl SseStream {
@@ -123,11 +136,32 @@ impl SseStream {
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.get(name)?.to_str().ok()
     }
+
+    /// Configured per-event idle timeout for this stream.
+    #[must_use]
+    pub const fn idle_timeout(&self) -> Duration {
+        self.idle
+    }
+
+    /// Override the total wall-clock stream budget (defaults to `clamp(idle * 6, 15m..=30m)`).
+    #[must_use]
+    pub const fn with_total_timeout(mut self, total: Duration) -> Self {
+        self.total_timeout = total;
+        self
+    }
+
     /// Read the next decoded SSE event, or `Ok(None)` at clean EOF.
     ///
-    /// Fails with a retryable error when no body bytes arrive for the idle timeout that was
-    /// given to [`HttpClient::post_sse`] (a stalled connection must not hang a turn forever).
+    /// Fails with a retryable error when no decoded SSE event arrives within `idle` (keepalive
+    /// comment frames like `: ping` cannot reset this timer indefinitely) or when the total stream
+    /// wall-clock budget expires.
     pub async fn next_event(&mut self) -> Result<Option<SseEvent>> {
+        let now = tokio::time::Instant::now();
+        let event_deadline = now.checked_add(self.idle).unwrap_or(now);
+        let stream_deadline = self
+            .started_at
+            .checked_add(self.total_timeout)
+            .unwrap_or(event_deadline);
         loop {
             if let Some(ev) = self.pending.pop_front() {
                 return Ok(Some(ev));
@@ -135,14 +169,14 @@ impl SseStream {
             if self.eof {
                 return Ok(None);
             }
-            let frame = tokio::time::timeout(self.idle, self.body.frame())
+            let effective_deadline = event_deadline.min(stream_deadline);
+            let hit_total = stream_deadline <= event_deadline;
+            if tokio::time::Instant::now() >= effective_deadline {
+                return Err(self.sse_timeout_err(hit_total));
+            }
+            let frame = tokio::time::timeout_at(effective_deadline, self.body.frame())
                 .await
-                .map_err(|_| {
-                    transport_err(format!(
-                        "SSE stream idle for {}s without data",
-                        self.idle.as_secs()
-                    ))
-                })?;
+                .map_err(|_| self.sse_timeout_err(hit_total))?;
             match frame {
                 Some(Ok(frame)) => {
                     if let Some(data) = frame.data_ref() {
@@ -157,6 +191,20 @@ impl SseStream {
                     self.pending.extend(self.parser.finish());
                 }
             }
+        }
+    }
+
+    fn sse_timeout_err(&self, hit_total: bool) -> HrnError {
+        if hit_total {
+            transport_err(format!(
+                "SSE stream exceeded total timeout of {}s",
+                self.total_timeout.as_secs()
+            ))
+        } else {
+            transport_err(format!(
+                "SSE stream idle for {}s without events",
+                self.idle.as_secs()
+            ))
         }
     }
 }
@@ -301,6 +349,8 @@ impl HttpClient {
             pending: VecDeque::new(),
             eof: false,
             idle: timeout,
+            started_at: tokio::time::Instant::now(),
+            total_timeout: default_sse_total_timeout(timeout),
         }))
     }
 
@@ -418,9 +468,21 @@ impl HttpClient {
                 transport_err(format!("DNS for `{host}` returned no addresses"))
             });
         }
+        let connect_deadline = tokio::time::Instant::now()
+            .checked_add(self.connect_timeout)
+            .unwrap_or_else(tokio::time::Instant::now);
         let mut last_err = String::new();
         for addr in addrs {
-            match tokio::time::timeout(ATTEMPT_TIMEOUT, TcpStream::connect(addr)).await {
+            let remaining = connect_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                last_err = format!(
+                    "connect budget ({}s) exhausted",
+                    self.connect_timeout.as_secs()
+                );
+                break;
+            }
+            let attempt = ATTEMPT_TIMEOUT.min(remaining);
+            match tokio::time::timeout(attempt, TcpStream::connect(addr)).await {
                 Ok(Ok(stream)) => return Ok(stream),
                 Ok(Err(e)) => last_err = format!("{addr}: {e}"),
                 Err(_) => last_err = format!("{addr}: timed out"),
@@ -440,8 +502,10 @@ async fn dispatch_http1<IO>(
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut sender, conn) = http1::handshake(io)
+    let handshake_budget = timeout.min(HANDSHAKE_TIMEOUT);
+    let (mut sender, conn) = tokio::time::timeout(handshake_budget, http1::handshake(io))
         .await
+        .map_err(|_| transport_err("HTTP/1 handshake timed out".to_owned()))?
         .map_err(|e| transport_err(format!("HTTP/1 handshake failed: {e}")))?;
     // The connection driver's own failure is reported through `send_request`/the body below, so
     // its result carries no extra information.
@@ -571,4 +635,113 @@ async fn connect_via_proxy(
     tokio::time::timeout(timeout, tunnel)
         .await
         .map_err(|_| transport_err("proxy CONNECT timed out".to_owned()))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_sse_server(
+        write_frames: impl FnOnce(
+            tokio::net::TcpStream,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + 'static,
+    ) -> String {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut req_buf = [0u8; 4096];
+            let _ = sock.read(&mut req_buf).await;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+            if sock.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            write_frames(sock).await;
+        });
+        format!("http://{addr}/stream")
+    }
+
+    async fn write_chunk(sock: &mut tokio::net::TcpStream, payload: &[u8]) -> bool {
+        let chunk = format!("{:x}\r\n", payload.len());
+        sock.write_all(chunk.as_bytes()).await.is_ok()
+            && sock.write_all(payload).await.is_ok()
+            && sock.write_all(b"\r\n").await.is_ok()
+            && sock.flush().await.is_ok()
+    }
+
+    #[tokio::test]
+    async fn sse_keepalive_comments_do_not_reset_event_idle_timeout() {
+        let url = spawn_sse_server(|mut sock| {
+            Box::pin(async move {
+                // Keep sending SSE comment keepalives every 30ms forever without any real data event.
+                for _ in 0..30 {
+                    if !write_chunk(&mut sock, b": ping\n\n").await {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            })
+        })
+        .await;
+
+        let client = HttpClient::new().expect("http client");
+        let mut sse = client
+            .post_sse(&url, &[], Bytes::new(), Duration::from_millis(140))
+            .await
+            .expect("open sse");
+        let err = tokio::time::timeout(Duration::from_secs(2), sse.next_event())
+            .await
+            .expect("must not hang forever on keepalive comments")
+            .expect_err("expected idle timeout");
+        assert!(
+            matches!(err, HrnError::Provider { retryable: true, ref message, .. } if message.contains("idle")),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sse_stream_enforces_total_wall_clock_timeout() {
+        let url = spawn_sse_server(|mut sock| {
+            Box::pin(async move {
+                for i in 0..50 {
+                    let msg = format!("data: {i}\n\n");
+                    if !write_chunk(&mut sock, msg.as_bytes()).await {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+        })
+        .await;
+
+        let client = HttpClient::new().expect("http client");
+        let mut sse = client
+            .post_sse(&url, &[], Bytes::new(), Duration::from_secs(5))
+            .await
+            .expect("open sse")
+            .with_total_timeout(Duration::from_millis(120));
+        let mut seen = 0usize;
+        let err = loop {
+            match sse.next_event().await {
+                Ok(Some(_)) => seen += 1,
+                Ok(None) => panic!("unexpected clean EOF"),
+                Err(e) => break e,
+            }
+        };
+        assert!(
+            seen >= 1,
+            "expected at least one event before total timeout"
+        );
+        assert!(
+            matches!(err, HrnError::Provider { retryable: true, ref message, .. } if message.contains("total timeout")),
+            "unexpected error: {err:?}"
+        );
+    }
 }
