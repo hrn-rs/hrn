@@ -12,5 +12,6 @@ pub(crate) mod statusline;
 pub(crate) mod subagents;
 pub(crate) mod tool_bridge;
 pub(crate) mod tui_client;
+pub(crate) mod turn_hook;
 
 pub(crate) use manager::{MuxBackendHandle, MuxManager};

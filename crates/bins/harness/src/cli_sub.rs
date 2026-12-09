@@ -102,6 +102,12 @@ pub(crate) enum RemoteCommand {
         /// Pairing QR code lifetime in minutes (default 10).
         #[arg(long, default_value_t = 10)]
         ttl_mins: u64,
+        /// Serve on a Unix socket (mode 0660) instead of TCP, for a local reverse proxy.
+        #[arg(long, value_name = "PATH", conflicts_with = "port")]
+        listen_unix: Option<std::path::PathBuf>,
+        /// Write each pairing URL to this file (mode 0600); `SIGUSR1` mints a new code.
+        #[arg(long, value_name = "PATH")]
+        pair_file: Option<std::path::PathBuf>,
     },
 }
 

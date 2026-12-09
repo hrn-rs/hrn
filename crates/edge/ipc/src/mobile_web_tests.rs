@@ -1025,3 +1025,47 @@ async fn mux_pty_websocket_enforces_view_readonly_and_control_rw() {
 
     handle.shutdown().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_socket_serves_pwa_and_requires_pairing() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("hrn-mw-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let path = dir.join("web.sock");
+    std::fs::write(&path, b"").expect("plain file");
+    assert!(
+        MobileWebServer::bind_unix(&path, 0o660, Arc::new(MockMobileBackend::new())).is_err(),
+        "a regular file at the path must not be removed"
+    );
+    std::fs::remove_file(&path).expect("rm");
+
+    let handle = MobileWebServer::bind_unix(&path, 0o660, Arc::new(MockMobileBackend::new()))
+        .expect("bind unix");
+    let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o660);
+
+    let get = |uri: &'static str| {
+        let path = path.clone();
+        async move {
+            let stream = tokio::net::UnixStream::connect(&path)
+                .await
+                .expect("connect");
+            let (mut sender, conn) = client_http1::handshake(TokioIo::new(stream))
+                .await
+                .expect("handshake");
+            tokio::spawn(conn);
+            let req = Request::builder()
+                .uri(uri)
+                .header(header::HOST, "lab.example")
+                .body(Full::new(Bytes::new()))
+                .expect("req");
+            sender.send_request(req).await.expect("send").status()
+        }
+    };
+    assert_eq!(get("/").await, StatusCode::OK);
+    assert_eq!(get("/api/info").await, StatusCode::UNAUTHORIZED);
+
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

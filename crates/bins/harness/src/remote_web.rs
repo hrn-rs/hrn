@@ -28,6 +28,10 @@ pub(crate) struct PairOptions {
     pub(crate) port: Option<u16>,
     pub(crate) public_url: Option<String>,
     pub(crate) ttl_mins: u64,
+    /// Serve on this Unix socket (mode 0660) instead of TCP, for a reverse proxy in front.
+    pub(crate) listen_unix: Option<std::path::PathBuf>,
+    /// Also write each pairing URL to this file (mode 0600); on Unix `SIGUSR1` mints a new one.
+    pub(crate) pair_file: Option<std::path::PathBuf>,
 }
 
 /// Parse `--bind` + optional `--port` override into a [`SocketAddr`].
@@ -190,19 +194,30 @@ fn answer_for_field(field: &Field, raw: &str) -> Answer {
 fn print_pairing_qr(
     handle: &MobileWebHandle,
     role: MobileRole,
-    public_url: Option<&str>,
+    opts: &PairOptions,
     ttl: Duration,
 ) -> Result<()> {
+    let public_url = opts.public_url.as_deref();
     let code = handle.create_pairing(role, ttl)?;
-    let (primary, alts) = build_display_urls(handle.addr(), public_url, &format!("pair={code}"));
+    let (primary, mut alts) =
+        build_display_urls(handle.addr(), public_url, &format!("pair={code}"));
+    if opts.listen_unix.is_some() {
+        alts.clear();
+    }
+    if let Some(path) = &opts.pair_file {
+        write_pair_file(path, &primary)?;
+    }
     let qr = QrMatrix::encode(&primary)?;
     let role_label = match role {
         MobileRole::Control => "control (interactive)",
         MobileRole::View => "view-only (read-only)",
     };
+    let listening = opts.listen_unix.as_ref().map_or_else(
+        || handle.addr().to_string(),
+        |p| format!("unix:{}", p.display()),
+    );
     out(&format!(
-        "\nhrn mobile remote · {role_label} · listening on {}\n{}\n\nURL:  {primary}\n",
-        handle.addr(),
+        "\nhrn mobile remote · {role_label} · listening on {listening}\n{}\n\nURL:  {primary}\n",
         qr.render_ansi_dark_on_light(),
     ));
     for alt in &alts {
@@ -246,58 +261,49 @@ pub(crate) async fn run_pair(
         models,
         Some(run_file_path.to_path_buf()),
     ));
-    let handle = MobileWebServer::bind(listen_addr, backend).await?;
+    let handle = bind_server(listen_addr, opts, backend).await?;
     let ttl = Duration::from_mins(opts.ttl_mins.max(1));
     let mut current_role = opts.role;
-    print_pairing_qr(&handle, current_role, opts.public_url.as_deref(), ttl)?;
+    print_pairing_qr(&handle, current_role, opts, ttl)?;
 
+    let mut rotate = UnixSignal::usr1()?;
+    let mut term = UnixSignal::term()?;
+    let mut stdin_open = true;
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
-            line = lines.next_line() => {
+            () = term.recv() => break,
+            () = rotate.recv() => {
+                if let Err(err) = print_pairing_qr(&handle, current_role, opts, ttl) {
+                    err_line(&format!("error: {err}"));
+                }
+            }
+            line = lines.next_line(), if stdin_open => {
                 match line {
                     Ok(Some(raw)) => match raw.trim().to_ascii_lowercase().as_str() {
                         "q" | "quit" | "exit" => break,
                         "r" | "rotate" => {
-                            if let Err(err) = print_pairing_qr(
-                                &handle,
-                                current_role,
-                                opts.public_url.as_deref(),
-                                ttl,
-                            ) {
+                            if let Err(err) = print_pairing_qr(&handle, current_role, opts, ttl) {
                                 err_line(&format!("error: {err}"));
                             }
                         }
                         "v" | "view" => {
                             current_role = MobileRole::View;
-                            if let Err(err) = print_pairing_qr(
-                                &handle,
-                                current_role,
-                                opts.public_url.as_deref(),
-                                ttl,
-                            ) {
+                            if let Err(err) = print_pairing_qr(&handle, current_role, opts, ttl) {
                                 err_line(&format!("error: {err}"));
                             }
                         }
                         "c" | "control" => {
                             current_role = MobileRole::Control;
-                            if let Err(err) = print_pairing_qr(
-                                &handle,
-                                current_role,
-                                opts.public_url.as_deref(),
-                                ttl,
-                            ) {
+                            if let Err(err) = print_pairing_qr(&handle, current_role, opts, ttl) {
                                 err_line(&format!("error: {err}"));
                             }
                         }
                         "" => {}
                         _ => out("Keys: [r] rotate QR · [v] view-only QR · [c] control QR · [q] stop\n"),
                     },
-                    Ok(None) => {
-                        let _ = tokio::signal::ctrl_c().await;
-                        break;
-                    }
+                    Ok(None) => stdin_open = false,
                     Err(_) => break,
                 }
             }
@@ -309,6 +315,87 @@ pub(crate) async fn run_pair(
     handle.shutdown().await;
     mcp_manager.shutdown().await;
     Ok(())
+}
+
+async fn bind_server(
+    listen_addr: SocketAddr,
+    opts: &PairOptions,
+    backend: Arc<RuntimeMobileBackend>,
+) -> Result<MobileWebHandle> {
+    match &opts.listen_unix {
+        #[cfg(unix)]
+        Some(path) => MobileWebServer::bind_unix(path, 0o660, backend),
+        #[cfg(not(unix))]
+        Some(_) => Err(HrnError::Config(
+            "--listen-unix is only supported on Unix".to_owned(),
+        )),
+        None => MobileWebServer::bind(listen_addr, backend).await,
+    }
+}
+
+fn write_pair_file(path: &Path, url: &str) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut file = opts.open(&tmp)?;
+        std::io::Write::write_all(&mut file, format!("{url}\n").as_bytes())?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// A Unix signal stream that never fires on other platforms.
+struct UnixSignal {
+    #[cfg(unix)]
+    sig: tokio::signal::unix::Signal,
+}
+
+impl UnixSignal {
+    #[cfg(unix)]
+    fn usr1() -> Result<Self> {
+        Self::of(tokio::signal::unix::SignalKind::user_defined1())
+    }
+
+    #[cfg(unix)]
+    fn term() -> Result<Self> {
+        Self::of(tokio::signal::unix::SignalKind::terminate())
+    }
+
+    #[cfg(unix)]
+    fn of(kind: tokio::signal::unix::SignalKind) -> Result<Self> {
+        Ok(Self {
+            sig: tokio::signal::unix::signal(kind)?,
+        })
+    }
+
+    #[cfg(not(unix))]
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "same signature as the Unix constructor"
+    )]
+    fn usr1() -> Result<Self> {
+        Ok(Self {})
+    }
+
+    #[cfg(not(unix))]
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "same signature as the Unix constructor"
+    )]
+    fn term() -> Result<Self> {
+        Ok(Self {})
+    }
+
+    async fn recv(&mut self) {
+        #[cfg(unix)]
+        if self.sig.recv().await.is_some() {
+            return;
+        }
+        std::future::pending::<()>().await;
+    }
 }
 
 #[cfg(test)]
