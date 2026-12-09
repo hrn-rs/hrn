@@ -32,7 +32,7 @@ pub use hook_sink::{parse_hook_payload, post_hook_sync, read_hook_stdin_json};
 pub use mobile_web::{
     MOBILE_MANIFEST_JSON, MOBILE_PWA_HTML, MobileApproveRequest, MobileAskAnswerRequest,
     MobileHostInfo, MobileInfoResponse, MobileWebBackend, MobileWebHandle, MobileWebServer,
-    PairRequest, PairResponse, SessionTranscriptDto,
+    PairRequest, PairResponse, SessionTranscriptDto, TrustedProxyUser,
 };
 pub use mobile_web_auth::{MobileRole, PairingStore, discover_lan_addrs, is_tailscale_ip};
 pub use mux_client::{

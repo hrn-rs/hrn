@@ -1035,12 +1035,12 @@ async fn unix_socket_serves_pwa_and_requires_pairing() {
     let path = dir.join("web.sock");
     std::fs::write(&path, b"").expect("plain file");
     assert!(
-        MobileWebServer::bind_unix(&path, 0o660, Arc::new(MockMobileBackend::new())).is_err(),
+        MobileWebServer::bind_unix(&path, 0o660, Arc::new(MockMobileBackend::new()), None).is_err(),
         "a regular file at the path must not be removed"
     );
     std::fs::remove_file(&path).expect("rm");
 
-    let handle = MobileWebServer::bind_unix(&path, 0o660, Arc::new(MockMobileBackend::new()))
+    let handle = MobileWebServer::bind_unix(&path, 0o660, Arc::new(MockMobileBackend::new()), None)
         .expect("bind unix");
     let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
     assert_eq!(mode, 0o660);
@@ -1068,4 +1068,119 @@ async fn unix_socket_serves_pwa_and_requires_pairing() {
 
     handle.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn trusted_proxy_user_parses_header_and_users() {
+    let ttl = Duration::from_hours(8);
+    let p = TrustedProxyUser::parse("X-Forwarded-User=alice, alice-lab", ttl).expect("parse");
+    assert_eq!(p.header, "X-Forwarded-User");
+    assert_eq!(p.users, vec!["alice".to_owned(), "alice-lab".to_owned()]);
+    assert!(TrustedProxyUser::parse("X-Forwarded-User=", ttl).is_none());
+    assert!(TrustedProxyUser::parse("bad header=alice", ttl).is_none());
+    assert!(TrustedProxyUser::parse("no-equals", ttl).is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn proxy_session_trusts_only_listed_single_header_with_json() {
+    let dir = std::env::temp_dir().join(format!("hrn-mwp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let path = dir.join("web.sock");
+    let proxy = TrustedProxyUser::parse("X-Forwarded-User=alice", Duration::from_hours(8));
+    let handle =
+        MobileWebServer::bind_unix(&path, 0o660, Arc::new(MockMobileBackend::new()), proxy)
+            .expect("bind unix");
+
+    let send = |method: Method, uri: &'static str, headers: Vec<(&'static str, String)>| {
+        let path = path.clone();
+        async move {
+            let stream = tokio::net::UnixStream::connect(&path)
+                .await
+                .expect("connect");
+            let (mut sender, conn) = client_http1::handshake(TokioIo::new(stream))
+                .await
+                .expect("handshake");
+            tokio::spawn(conn);
+            let mut req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(header::HOST, "lab.example");
+            for (k, v) in headers {
+                req = req.header(k, v);
+            }
+            let resp = sender
+                .send_request(req.body(Full::new(Bytes::from_static(b"{}"))).expect("req"))
+                .await
+                .expect("send");
+            let status = resp.status();
+            let body = resp.into_body().collect().await.expect("body").to_bytes();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+    };
+    let json = || ("content-type", "application/json".to_owned());
+
+    let (st, _) = send(Method::POST, "/api/proxy-session", vec![json()]).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let who = |u: &str| ("x-forwarded-user", u.to_owned());
+    let (st, _) = send(
+        Method::POST,
+        "/api/proxy-session",
+        vec![json(), who("mallory")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = send(
+        Method::POST,
+        "/api/proxy-session",
+        vec![json(), who("alice"), who("alice")],
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "duplicate identity headers are refused"
+    );
+    let (st, _) = send(Method::POST, "/api/proxy-session", vec![who("alice")]).await;
+    assert_eq!(st, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    let (st, body) = send(
+        Method::POST,
+        "/api/proxy-session",
+        vec![json(), who("alice")],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pair: PairResponse = serde_json::from_str(&body).expect("pair json");
+    assert_eq!(pair.role, MobileRole::Control);
+    let (st, _) = send(
+        Method::GET,
+        "/api/info",
+        vec![("authorization", format!("Bearer {}", pair.token))],
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn proxy_session_is_off_on_tcp() {
+    let handle = MobileWebServer::bind(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        Arc::new(MockMobileBackend::new()),
+    )
+    .await
+    .expect("bind");
+    let resp = send_http(
+        handle.addr(),
+        Method::POST,
+        "/api/proxy-session",
+        None,
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    handle.shutdown().await;
 }

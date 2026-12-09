@@ -167,9 +167,47 @@ pub trait MobileWebBackend: Send + Sync + 'static {
     }
 }
 
+/// Identity a reverse proxy in front of a Unix-socket server vouches for.
+///
+/// The proxy must strip `header` from client requests and set it only after its own
+/// authentication (Caddy `forward_auth` with `copy_headers`). A request whose header value is in
+/// `users` gets a `control` session from `POST /api/proxy-session` without a pairing code.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustedProxyUser {
+    /// Request header carrying the authenticated user name (e.g. `X-Forwarded-User`).
+    pub header: String,
+    /// User names allowed to get a control session.
+    pub users: Vec<String>,
+    /// Lifetime of sessions minted this way.
+    pub session_ttl: Duration,
+}
+
+impl TrustedProxyUser {
+    /// Parse `HEADER=user[,user...]`.
+    pub fn parse(spec: &str, session_ttl: Duration) -> Option<Self> {
+        let (header, users) = spec.split_once('=')?;
+        let header = header.trim();
+        let users: Vec<String> = users
+            .split(',')
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if http::HeaderName::from_bytes(header.as_bytes()).is_err() || users.is_empty() {
+            return None;
+        }
+        Some(Self {
+            header: header.to_owned(),
+            users,
+            session_ttl,
+        })
+    }
+}
+
 struct ServerState {
     backend: Arc<dyn MobileWebBackend>,
     store: PairingStore,
+    proxy_user: Option<TrustedProxyUser>,
     pair_failures: Mutex<VecDeque<Instant>>,
     shutdown_rx: watch::Receiver<bool>,
 }
@@ -264,17 +302,20 @@ impl MobileWebServer {
     ) -> Result<MobileWebHandle> {
         let listener = TcpListener::bind(listen_addr).await?;
         let addr = listener.local_addr()?;
-        Ok(Self::spawn(Listener::Tcp(listener), addr, backend))
+        Ok(Self::spawn(Listener::Tcp(listener), addr, backend, None))
     }
 
     /// Bind and start serving on a Unix domain socket at `path` with permission `mode`, for a
     /// local reverse proxy (Caddy) in front. A stale socket file at `path` is replaced. Must be
     /// called inside a Tokio runtime.
+    ///
+    /// With `proxy_user`, the proxy's authenticated identity replaces pairing for listed users.
     #[cfg(unix)]
     pub fn bind_unix(
         path: &std::path::Path,
         mode: u32,
         backend: Arc<dyn MobileWebBackend>,
+        proxy_user: Option<TrustedProxyUser>,
     ) -> Result<MobileWebHandle> {
         use std::os::unix::fs::{FileTypeExt, PermissionsExt};
         if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
@@ -283,18 +324,27 @@ impl MobileWebServer {
         let listener = UnixListener::bind(path)?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
         let addr = SocketAddr::from(([127, 0, 0, 1], 0));
-        Ok(Self::spawn(Listener::Unix(listener), addr, backend))
+        Ok(Self::spawn(
+            Listener::Unix(listener),
+            addr,
+            backend,
+            proxy_user,
+        ))
     }
 
     fn spawn(
         listener: Listener,
         addr: SocketAddr,
         backend: Arc<dyn MobileWebBackend>,
+        proxy_user: Option<TrustedProxyUser>,
     ) -> MobileWebHandle {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let state = Arc::new(ServerState {
             backend,
-            store: PairingStore::new(),
+            store: proxy_user.as_ref().map_or_else(PairingStore::new, |p| {
+                PairingStore::with_session_ttl(p.session_ttl)
+            }),
+            proxy_user,
             pair_failures: Mutex::new(VecDeque::new()),
             shutdown_rx: shutdown_rx.clone(),
         });
@@ -375,6 +425,7 @@ async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Resp
         (&Method::GET, []) => html_response(),
         (&Method::GET, ["manifest.json"]) => manifest_response(),
         (&Method::POST, ["api", "pair"]) => handle_pair(&state, req).await,
+        (&Method::POST, ["api", "proxy-session"]) => handle_proxy_session(&state, &req),
         _ => route_authenticated(&state, &method, segs.as_slice(), req).await,
     }
 }
@@ -397,6 +448,47 @@ async fn handle_pair(state: &ServerState, req: Request<Incoming>) -> Response<Re
             PROFILE,
             StatusCode::UNAUTHORIZED,
             "invalid or expired pairing code",
+        );
+    };
+    let host = state.backend.host_info();
+    json_ok(PROFILE, StatusCode::OK, &PairResponse { token, role, host })
+}
+
+fn handle_proxy_session(state: &ServerState, req: &Request<Incoming>) -> Response<RespBody> {
+    let Some(proxy) = state.proxy_user.as_ref() else {
+        return json_error(PROFILE, StatusCode::NOT_FOUND, "not found");
+    };
+    // JSON content type forces a CORS preflight, so another site cannot mint a session.
+    let is_json = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("application/json"));
+    if !is_json {
+        return json_error(
+            PROFILE,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "expected application/json",
+        );
+    }
+    let mut values = req.headers().get_all(proxy.header.as_str()).iter();
+    let user = match (values.next(), values.next()) {
+        (Some(v), None) => v.to_str().ok().map(str::trim),
+        _ => None,
+    };
+    if !user.is_some_and(|u| proxy.users.iter().any(|allowed| allowed == u)) {
+        return json_error(PROFILE, StatusCode::FORBIDDEN, "proxy identity not allowed");
+    }
+    let minted = state
+        .store
+        .create_pairing(MobileRole::Control, Duration::from_secs(5))
+        .ok()
+        .and_then(|code| state.store.redeem_pairing(&code));
+    let Some((token, role)) = minted else {
+        return json_error(
+            PROFILE,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many active sessions",
         );
     };
     let host = state.backend.host_info();
