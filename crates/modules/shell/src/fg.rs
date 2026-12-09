@@ -175,9 +175,15 @@ pub(crate) async fn foreground(call: Foreground<'_>) -> Result<ToolOutput> {
     let mut result = None;
     while result.is_none() {
         let done = handoff.done.notified();
+        tokio::pin!(done);
+        done.as_mut().enable();
+        if let Some(outcome) = handoff.lock().outcome.take() {
+            result = Some(Ok(outcome));
+            break;
+        }
         tokio::select! {
             biased;
-            () = done => {
+            () = done.as_mut() => {
                 result = handoff.lock().outcome.take().map(Ok);
             }
             () = tokio::time::sleep(threshold.unwrap_or(Duration::MAX)), if threshold.is_some() => {

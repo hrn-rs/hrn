@@ -162,7 +162,13 @@ impl StdioMcpTransport {
             ))
         })?;
         let notif = JsonRpcNotification::new("notifications/initialized", None);
-        write_json_line(&mut child.stdin, &notif, &self.spec.server_name).await?;
+        write_json_line(
+            &mut child.stdin,
+            &notif,
+            &self.spec.server_name,
+            self.spec.timeout,
+        )
+        .await?;
         *slot = Some(child);
         Ok(init)
     }
@@ -210,8 +216,15 @@ impl StdioMcpTransport {
         if cancel.is_cancelled() {
             return Err(HrnError::Cancelled);
         }
-        write_json_line(&mut child.stdin, req, &self.spec.server_name).await?;
-        let deadline = tokio::time::Instant::now() + self.spec.timeout;
+        write_json_line(
+            &mut child.stdin,
+            req,
+            &self.spec.server_name,
+            self.spec.timeout,
+        )
+        .await?;
+        let now = tokio::time::Instant::now();
+        let deadline = now.checked_add(self.spec.timeout).unwrap_or(now);
         let expected_id = &req.id;
         let mut buf = Vec::new();
 
@@ -342,18 +355,27 @@ async fn write_json_line<T: serde::Serialize>(
     stdin: &mut ChildStdin,
     payload: &T,
     server_name: &str,
+    timeout: Duration,
 ) -> Result {
     let mut encoded = serde_json::to_string(payload)
         .map_err(|e| HrnError::Internal(format!("MCP `{server_name}`: encode JSON-RPC: {e}")))?;
     encoded.push('\n');
-    stdin
-        .write_all(encoded.as_bytes())
-        .await
-        .map_err(|e| HrnError::Io(format!("MCP `{server_name}`: write stdin: {e}")))?;
-    stdin
-        .flush()
-        .await
-        .map_err(|e| HrnError::Io(format!("MCP `{server_name}`: flush stdin: {e}")))?;
+    let write = async {
+        stdin
+            .write_all(encoded.as_bytes())
+            .await
+            .map_err(|e| HrnError::Io(format!("MCP `{server_name}`: write stdin: {e}")))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|e| HrnError::Io(format!("MCP `{server_name}`: flush stdin: {e}")))
+    };
+    tokio::time::timeout(timeout, write).await.map_err(|_| {
+        HrnError::Io(format!(
+            "MCP `{server_name}`: stdin write timed out after {}s",
+            timeout.as_secs()
+        ))
+    })??;
     Ok(())
 }
 

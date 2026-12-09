@@ -48,7 +48,7 @@ pub(crate) async fn compact_remote(
     guard::check_outbound_url(&url)?;
     let payload = encode_compact_payload(&preset.id, messages, instructions)?;
     let body = Bytes::from(serde_json::to_vec(&payload)?);
-    let timeout = Duration::from_secs(prov.timeout_secs.unwrap_or(180));
+    let timeout = crate::common::effective_provider_timeout(prov.timeout_secs, None);
 
     let resp = if prov.auth_mode == AuthMode::Chatgpt {
         post_chatgpt_compact(router, prov, &preset.id, &url, body, timeout, cancel).await?

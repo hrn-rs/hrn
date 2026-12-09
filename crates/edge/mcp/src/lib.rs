@@ -28,7 +28,8 @@ mod toolset;
 pub use cache::{Lookup, McpCache};
 pub use client::{McpClient, McpHandle, McpToolAdapter};
 pub use config::{
-    DEFAULT_TIMEOUT_SECS, McpServerConfig, McpTransport, discover_mcp_configs, parse_mcp_json,
+    DEFAULT_TIMEOUT_SECS, MAX_TIMEOUT_SECS, McpServerConfig, McpTransport, discover_mcp_configs,
+    parse_mcp_json,
 };
 pub use manager::{McpManager, McpServerStatus};
 pub use protocol::{

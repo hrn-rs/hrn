@@ -371,7 +371,10 @@ fn assemble_runtime(
         base = base.with_hook(hook);
     }
     // `task` needs a runtime to spawn children from, so it joins the registry afterwards.
-    tools.register(Arc::new(WaitTool::new(Arc::clone(base.procs()))));
+    tools.register(Arc::new(WaitTool::with_agents(
+        Arc::clone(base.procs()),
+        Arc::clone(base.agents()),
+    )));
     tools.register(Arc::new(SubagentTool::new(base.clone())));
     let runtime = base.with_tools(tools);
     Ok(runtime)

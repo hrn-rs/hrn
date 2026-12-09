@@ -15,7 +15,6 @@ use hrn_edge_http::StreamReply;
 use hrn_edge_oauth::{kimi_fingerprint_headers, load_or_create_kimi_device_id};
 use hrn_kernel::{CancelFlag, ChunkSink, LlmRequest, LlmResponse, Result};
 use std::path::Path;
-use std::time::Duration;
 
 /// Resolve effective Kimi Code wire format (`Openai` vs `Anthropic`).
 #[must_use]
@@ -71,7 +70,10 @@ pub(crate) async fn stream(
     let url = endpoint_url(provider.effective_base_url(), format);
     let auth_dir = auth.file.parent().unwrap_or_else(|| Path::new("."));
     let device_id = load_or_create_kimi_device_id(auth_dir).await?;
-    let timeout = Duration::from_secs(provider.timeout_secs.unwrap_or(180));
+    let timeout = crate::common::effective_provider_timeout(
+        provider.timeout_secs,
+        preset.stream_idle_timeout_ms,
+    );
     let payload = match format {
         KimiApiFormat::Anthropic => encode_request_for_host(
             model_id,

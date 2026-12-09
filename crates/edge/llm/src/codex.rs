@@ -13,7 +13,6 @@ use hrn_kernel::{CancelFlag, ChunkSink, HrnError, LlmRequest, LlmResponse, Resul
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
 
 const MAX_TURN_STATES: usize = 256;
 static TURN_STATES: LazyLock<Mutex<HashMap<(String, String), String>>> =
@@ -75,7 +74,7 @@ pub(crate) async fn stream(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let body = Bytes::from(encode_body(model_id, req)?);
-    let timeout = Duration::from_secs(provider.timeout_secs.unwrap_or(180));
+    let timeout = crate::common::effective_provider_timeout(provider.timeout_secs, None);
     loop {
         let mut headers = account_headers(&auth.cred)?;
         headers.extend([

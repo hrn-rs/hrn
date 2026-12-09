@@ -12,7 +12,6 @@ use hrn_kernel::{
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 /// `anthropic-version` header value.
 pub(crate) const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -117,7 +116,7 @@ pub(crate) async fn stream(
     }
     headers.extend(provider.resolve_env_headers());
 
-    let timeout = Duration::from_secs(provider.timeout_secs.unwrap_or(180));
+    let timeout = crate::common::effective_provider_timeout(provider.timeout_secs, None);
     let mut sse =
         crate::common::post_sse_cancellable(http, &url, &headers, body, timeout, cancel).await?;
     read_stream(&mut sse, model_id, false, cancel, sink).await
@@ -134,12 +133,25 @@ pub(crate) async fn read_stream(
 ) -> Result<LlmResponse> {
     let mut asm = AnthropicAssembler::new(model_id.to_owned());
     asm.strip_tool_prefix = strip_tool_prefix;
+    let idle = sse.idle_timeout();
+    let mut last_progress = tokio::time::Instant::now();
     while let Some(ev) = next_event(sse, cancel).await? {
         let data = ev.data.trim();
         if data.is_empty() {
             continue;
         }
-        asm.handle_data(data, sink).await?;
+        if asm.handle_data(data, sink).await? {
+            last_progress = tokio::time::Instant::now();
+        } else if last_progress.elapsed() >= idle {
+            return Err(HrnError::Provider {
+                message: format!(
+                    "{PROVIDER} stream received only keepalive pings for {}s",
+                    idle.as_secs()
+                ),
+                retryable: true,
+                retry_after_secs: None,
+            });
+        }
         if asm.stopped {
             break;
         }
@@ -211,10 +223,13 @@ impl AnthropicAssembler {
         }
     }
 
-    async fn handle_data(&mut self, data: &str, sink: &dyn ChunkSink) -> Result {
+    /// Process one Anthropic SSE JSON event. Returns `false` for pure keepalive `ping` events so
+    /// the caller can detect ping-only stalled streams.
+    async fn handle_data(&mut self, data: &str, sink: &dyn ChunkSink) -> Result<bool> {
         let val = parse_event(PROVIDER, data)?;
         let index = val.get("index").and_then(Value::as_u64).unwrap_or(0);
-        match str_field(&val, "type") {
+        let event_type = str_field(&val, "type");
+        match event_type {
             "message_start" => {
                 if let Some(u) = val.get("message").and_then(|m| m.get("usage"))
                     && let Ok(parsed) = serde_json::from_value::<UsageFields>(u.clone())
@@ -245,10 +260,11 @@ impl AnthropicAssembler {
             }
             "message_stop" => self.stopped = true,
             "error" => return Err(api_error(&val)),
-            // `ping`, `content_block_stop` and future event types carry nothing we need.
+            "ping" => return Ok(false),
+            // `content_block_stop` and future event types carry nothing we need.
             _ => {}
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn start_block(&mut self, index: u64, block: &Value, sink: &dyn ChunkSink) {
@@ -504,5 +520,53 @@ mod tests {
         let resp = asm.finish().expect("response");
         let decoded: Vec<&str> = resp.tool_calls.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(decoded, names);
+    }
+
+    #[tokio::test]
+    async fn ping_only_anthropic_stream_times_out_instead_of_hanging() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+            if sock.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            let ping = b"event: ping\ndata: {\"type\":\"ping\"}\n\n";
+            let frame = format!("{:x}\r\n{}\r\n", ping.len(), String::from_utf8_lossy(ping));
+            for _ in 0..40 {
+                if sock.write_all(frame.as_bytes()).await.is_err() || sock.flush().await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        });
+
+        let http = HttpClient::new().expect("http");
+        let mut sse = http
+            .post_sse(
+                &format!("http://{addr}/v1/messages"),
+                &[],
+                Bytes::new(),
+                Duration::from_millis(120),
+            )
+            .await
+            .expect("open sse");
+        let sink = VecSink::default();
+        let err = read_stream(&mut sse, "claude-x", false, &CancelFlag::new(), &sink)
+            .await
+            .expect_err("ping-only stream must fail with retryable timeout");
+        assert!(
+            matches!(err, HrnError::Provider { retryable: true, ref message, .. } if message.contains("ping")),
+            "unexpected error: {err:?}"
+        );
     }
 }

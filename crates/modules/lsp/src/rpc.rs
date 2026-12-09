@@ -20,6 +20,8 @@ const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HEADER_LINES: usize = 64;
 /// Maximum bytes permitted in a single LSP header line.
 const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+/// Upper bound on writing one LSP JSON-RPC notification frame to stdin.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One LSP diagnostic cached from `textDocument/publishDiagnostics`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -184,7 +186,7 @@ impl LspClient {
             "method": method,
             "params": params,
         });
-        if let Err(err) = write_frame(&self.writer, &payload).await {
+        if let Err(err) = write_frame(&self.writer, &payload, timeout).await {
             self.pending.lock().await.remove(&id);
             return Err(err);
         }
@@ -214,7 +216,7 @@ impl LspClient {
             "method": method,
             "params": params,
         });
-        write_frame(&self.writer, &payload).await
+        write_frame(&self.writer, &payload, WRITE_TIMEOUT).await
     }
 
     /// Current diagnostic publication sequence number for a URI.
@@ -236,9 +238,12 @@ impl LspClient {
         timeout: Duration,
     ) -> Vec<DiagnosticItem> {
         let key = canonical_uri_key(uri);
-        let deadline = tokio::time::Instant::now() + timeout;
+        let now = tokio::time::Instant::now();
+        let deadline = now.checked_add(timeout).unwrap_or(now);
         loop {
             let notified = self.diag_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
                 let map = self.diagnostics.lock().await;
                 if let Some(entry) = map.get(&key)
@@ -251,7 +256,7 @@ impl LspClient {
             if now >= deadline || self.is_closed() {
                 break;
             }
-            if tokio::time::timeout(deadline - now, notified)
+            if tokio::time::timeout(deadline - now, notified.as_mut())
                 .await
                 .is_err()
             {
@@ -290,24 +295,30 @@ impl Drop for LspClient {
 async fn write_frame(
     writer: &Arc<Mutex<Box<dyn AsyncWrite + Unpin + Send>>>,
     payload: &Value,
+    timeout: Duration,
 ) -> Result<()> {
     let body = serde_json::to_vec(payload)
         .map_err(|e| HrnError::Tool(format!("LSP JSON encode error: {e}")))?;
     let header = format!("Content-Length: {}\r\n\r\n", body.len());
-    let mut guard = writer.lock().await;
-    guard
-        .write_all(header.as_bytes())
+    let send = async {
+        let mut guard = writer.lock().await;
+        guard
+            .write_all(header.as_bytes())
+            .await
+            .map_err(|e| HrnError::Tool(format!("LSP write header failed: {e}")))?;
+        guard
+            .write_all(&body)
+            .await
+            .map_err(|e| HrnError::Tool(format!("LSP write body failed: {e}")))?;
+        guard
+            .flush()
+            .await
+            .map_err(|e| HrnError::Tool(format!("LSP flush failed: {e}")))?;
+        Ok::<(), HrnError>(())
+    };
+    tokio::time::timeout(timeout, send)
         .await
-        .map_err(|e| HrnError::Tool(format!("LSP write header failed: {e}")))?;
-    guard
-        .write_all(&body)
-        .await
-        .map_err(|e| HrnError::Tool(format!("LSP write body failed: {e}")))?;
-    guard
-        .flush()
-        .await
-        .map_err(|e| HrnError::Tool(format!("LSP flush failed: {e}")))?;
-    Ok(())
+        .map_err(|_| HrnError::Tool(format!("LSP write timed out after {}s", timeout.as_secs())))?
 }
 
 async fn read_bounded_line<R: AsyncRead + Unpin>(
@@ -455,7 +466,7 @@ async fn reader_loop(
                     "id": id_val,
                     "result": result,
                 });
-                let _ = write_frame(&writer, &reply).await;
+                let _ = write_frame(&writer, &reply, WRITE_TIMEOUT).await;
             }
             // Server notification.
             (Some("textDocument/publishDiagnostics"), None) => {

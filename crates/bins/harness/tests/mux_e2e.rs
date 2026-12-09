@@ -2314,7 +2314,7 @@ async fn live_codex_windows_auto_discovery_launch_and_restore() -> Result<(), St
     let env = E2eEnv::live_profile("codex")?;
     let cwd_str = env.work_dir.to_string_lossy().into_owned();
 
-    // Explicitly no `HRN_CODEX_BIN` — proves Windows native `vendor/<triple>/bin/codex.exe` discovery.
+    // Explicitly no `HRN_CODEX_BIN` - proves Windows native `vendor/<triple>/bin/codex.exe` discovery.
     let raw = env.run_hrn_ok(&[
         "mux", "new", "--driver", "codex", "--cwd", &cwd_str, "--json",
     ])?;

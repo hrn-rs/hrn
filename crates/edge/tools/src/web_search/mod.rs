@@ -20,6 +20,10 @@ use std::time::Duration;
 pub const DEFAULT_RESULTS: usize = 10;
 /// Most results one search may ask for.
 pub const MAX_RESULTS: usize = 20;
+/// Maximum per-backend search timeout in seconds.
+const MAX_BACKEND_TIMEOUT_SECS: u64 = 120;
+/// Maximum total wall-clock search budget across all failover backends in seconds.
+const MAX_CHAIN_TIMEOUT_SECS: u64 = 120;
 const SNIPPET_CHARS: usize = 240;
 
 /// One search backend: a row of `backends.toml`.
@@ -135,7 +139,7 @@ impl WebSearchConfig {
         }
         Ok(Self {
             chain,
-            timeout_secs,
+            timeout_secs: timeout_secs.clamp(1, MAX_BACKEND_TIMEOUT_SECS),
             ddg_interval,
             keys,
             endpoints,
@@ -358,7 +362,17 @@ pub async fn search_web(
         limit: limit.clamp(1, MAX_RESULTS),
         recency: recency.and_then(Recency::parse),
     };
-    run_chain(http, cfg, &q).await
+    let total_secs = cfg
+        .timeout_secs
+        .saturating_mul(3)
+        .clamp(20, MAX_CHAIN_TIMEOUT_SECS);
+    tokio::time::timeout(Duration::from_secs(total_secs), run_chain(http, cfg, &q))
+        .await
+        .map_err(|_| {
+            HrnError::Tool(format!(
+                "web_search timed out after {total_secs}s across failover backends"
+            ))
+        })?
 }
 
 #[cfg(test)]

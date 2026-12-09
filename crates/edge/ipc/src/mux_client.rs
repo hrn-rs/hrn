@@ -5,11 +5,11 @@ use crate::auth::ct_eq;
 use crate::client::{IpcClient, parse_error_response};
 use crate::mux_protocol::{
     AcpBridgeEvent, AcpBridgeRegister, AcpDaemonMessage, CreateTabRequest, CreateWorkspaceRequest,
-    MuxConfigDto, MuxEventEnvelope, PaneSnapshotDto, PruneTabsResponse, PtyInputRequest,
-    PtyResizeRequest, PtyWsControl, RenameTabRequest, RenameWorkspaceRequest, RestartTabRequest,
-    RestartTabsRequest, RestartTabsResponse, SendPromptRequest, SubBatchRequest, SubResultDto,
-    SubSpawnRequest, SubWaitRequest, SubagentPaneDto, TabDto, WaitTabsRequest, WaitTabsResponse,
-    WorkspaceDto,
+    MAX_WAIT_TIMEOUT_SECS, MuxConfigDto, MuxEventEnvelope, PaneSnapshotDto, PruneTabsResponse,
+    PtyInputRequest, PtyResizeRequest, PtyWsControl, RenameTabRequest, RenameWorkspaceRequest,
+    RestartTabRequest, RestartTabsRequest, RestartTabsResponse, SendPromptRequest, SubBatchRequest,
+    SubResultDto, SubSpawnRequest, SubWaitRequest, SubagentPaneDto, TabDto, WaitTabsRequest,
+    WaitTabsResponse, WorkspaceDto,
 };
 use crate::protocol::OkResponse;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -27,6 +27,16 @@ use tokio::net::TcpStream;
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RESTART_TIMEOUT: Duration = Duration::from_mins(1);
 const MAX_WS_HEAD_BYTES: usize = 32 * 1024;
+const WAIT_HTTP_GRACE_SECS: u64 = 15;
+
+const fn wait_http_timeout(requested_secs: Option<u64>, default_secs: u64) -> Duration {
+    let clamped = match requested_secs {
+        Some(secs) if secs > MAX_WAIT_TIMEOUT_SECS => MAX_WAIT_TIMEOUT_SECS,
+        Some(secs) => secs,
+        None => default_secs,
+    };
+    Duration::from_secs(clamped.saturating_add(WAIT_HTTP_GRACE_SECS))
+}
 
 /// Streaming SSE subscriber yielding [`MuxEventEnvelope`]s from `GET /v1/mux/events`.
 pub struct MuxEventStream {
@@ -335,7 +345,7 @@ impl IpcClient {
         workspace_id: &str,
         req: &WaitTabsRequest,
     ) -> Result<WaitTabsResponse> {
-        let timeout = Duration::from_secs(req.timeout_secs.unwrap_or(300).saturating_add(15));
+        let timeout = wait_http_timeout(req.timeout_secs, 300);
         self.request_json_with_timeout(
             Method::POST,
             &format!("/v1/ws/{workspace_id}/tabs/wait"),
@@ -491,7 +501,7 @@ impl IpcClient {
 
     /// Wait for one or more tabs across the daemon (`POST /v1/mux/tabs/wait`).
     pub async fn wait_tabs(&self, req: &WaitTabsRequest) -> Result<WaitTabsResponse> {
-        let timeout = Duration::from_secs(req.timeout_secs.unwrap_or(300).saturating_add(15));
+        let timeout = wait_http_timeout(req.timeout_secs, 300);
         self.request_json_with_timeout(Method::POST, "/v1/mux/tabs/wait", Some(req), timeout)
             .await
     }
@@ -684,7 +694,7 @@ impl IpcClient {
         req: &SubBatchRequest,
     ) -> Result<Vec<SubagentPaneDto>> {
         if req.wait {
-            let timeout = Duration::from_secs(req.timeout_secs.unwrap_or(600).saturating_add(15));
+            let timeout = wait_http_timeout(req.timeout_secs, 600);
             self.request_json_with_timeout(
                 Method::POST,
                 &format!("/v1/tabs/{tab_id}/sub/batch"),
@@ -708,7 +718,7 @@ impl IpcClient {
         tab_id: &str,
         req: &SubWaitRequest,
     ) -> Result<Vec<SubagentPaneDto>> {
-        let timeout = Duration::from_secs(req.timeout_secs.unwrap_or(600).saturating_add(15));
+        let timeout = wait_http_timeout(req.timeout_secs, 600);
         self.request_json_with_timeout(
             Method::POST,
             &format!("/v1/tabs/{tab_id}/sub/wait"),

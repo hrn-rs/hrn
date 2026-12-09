@@ -450,7 +450,10 @@ pub(super) fn lower_mcp(m: McpServerFile) -> Result<McpServerConfig> {
         enabled: m.enabled.unwrap_or(true),
         allow_tools: m.allow_tools,
         deny_tools: m.deny_tools,
-        timeout_secs: m.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS).max(1),
+        timeout_secs: m
+            .timeout_secs
+            .unwrap_or(DEFAULT_TIMEOUT_SECS)
+            .clamp(1, hrn_edge_mcp::MAX_TIMEOUT_SECS),
         auto_approve: m.auto_approve.unwrap_or(true),
         read_only: m.read_only,
         source: "config.toml".to_owned(),

@@ -104,7 +104,10 @@ pub(crate) fn filter_child_tools(
             profile.clone(),
         );
         child_tools.register(Arc::new(nested));
-        child_tools.register(Arc::new(WaitTool::new(Arc::clone(runtime.procs()))));
+        child_tools.register(Arc::new(WaitTool::with_agents(
+            Arc::clone(runtime.procs()),
+            Arc::clone(runtime.agents()),
+        )));
     }
     child_tools
 }

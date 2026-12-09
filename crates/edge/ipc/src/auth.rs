@@ -7,11 +7,14 @@ use hrn_kernel::{HrnError, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::fs;
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+static SECRET_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Persistent cryptographic identity of a local `hrn` daemon, pinned by remote clients.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -127,29 +130,53 @@ pub fn now_unix_ms() -> u64 {
 }
 
 fn write_secret_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
     let data = serde_json::to_vec_pretty(value)?;
+    let seq = SECRET_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
-        "{}.{}.tmp",
+        "{}.{}.{seq}.tmp",
         path.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("hrn-secret"),
         std::process::id()
     );
     let tmp_path = path.with_file_name(tmp_name);
-    fs::write(&tmp_path, &data)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    if let Err(err) = write_private_temp_file(&tmp_path, &data) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
     }
+    #[cfg(not(unix))]
     if path.exists() {
         let _ = fs::remove_file(path);
     }
-    fs::rename(&tmp_path, path)?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     Ok(())
+}
+
+fn write_private_temp_file(tmp_path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(tmp_path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Defense-in-depth on the open descriptor before writing a single secret byte.
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(data)?;
+    file.sync_all()
 }
 
 /// Encode raw bytes as lowercase hex.
@@ -226,9 +253,51 @@ mod tests {
         };
         write_run_file(&run_path, &rf).expect("write");
         assert_eq!(read_run_file(&run_path).expect("read"), rf);
-        remove_run_file_if_owned(&run_path, 999);
-        assert!(run_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let key_mode = fs::metadata(&key_path)
+                .expect("key meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            let run_mode = fs::metadata(&run_path)
+                .expect("run meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(key_mode, 0o600, "host-key.json must be mode 0600");
+            assert_eq!(run_mode, 0o600, "run.json must be mode 0600");
+        }
+
+        // Replacing an existing run.json updates it cleanly without leaving temp files behind.
+        let rf2 = RunFile {
+            pid: 99,
+            token: generate_token().expect("tok2"),
+            ..rf.clone()
+        };
+        write_run_file(&run_path, &rf2).expect("overwrite");
+        assert_eq!(read_run_file(&run_path).expect("read2"), rf2);
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .expect("readdir")
+            .filter_map(std::result::Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "stale tmp files left: {leftovers:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let run_mode = fs::metadata(&run_path)
+                .expect("run meta2")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(run_mode, 0o600, "replaced run.json must remain mode 0600");
+        }
+
         remove_run_file_if_owned(&run_path, 42);
+        assert!(run_path.exists());
+        remove_run_file_if_owned(&run_path, 99);
         assert!(!run_path.exists());
         let _ = fs::remove_dir_all(&dir);
     }
