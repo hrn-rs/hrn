@@ -6,7 +6,8 @@
 <meta name="theme-color" content="#0b0e14">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<link rel="manifest" href="/manifest.json">
+<link rel="manifest" href="/manifest.json" crossorigin="use-credentials">
+<link rel="icon" href="data:,">
 <title>hrn remote</title>
 <style>
 :root{
@@ -303,6 +304,11 @@ details.card-det>summary::-webkit-details-marker{display:none}
 }
 .sub-item.active{border-color:var(--accent);background:var(--accent-bg)}
 select.field-in{appearance:auto}
+@media (max-width:440px){
+  .topbar #rolePill{display:none}
+  .topbar #statusPill{padding:4px 8px}
+  .topbar .mode-btn{padding-left:10px;padding-right:10px}
+}
 </style>
 </head>
 <body>
@@ -449,6 +455,8 @@ const state = {
   muxTabs: [],
   muxSseAbort: null,
   muxSseDelay: 1000,
+  ptyDelay: 1000,
+  ptyRetryTimer: null,
   activeView: "session", // "session" | "mux_tab" | "mux_sub"
   activeTabId: null,
   activeSubId: null,
@@ -1388,6 +1396,10 @@ async function apiJson(method, path, body) {
   if (resp.status === 401) {
     sessionStorage.removeItem(TOKEN_KEY);
     state.token = null;
+    if (!state.proxyRetry && await tryProxySession()) {
+      state.proxyRetry = true;
+      try { return await apiJson(method, path, body); } finally { state.proxyRetry = false; }
+    }
     showPairScreen("Session expired or revoked — pair again.");
     throw new Error("Unauthorized");
   }
@@ -1396,6 +1408,28 @@ async function apiJson(method, path, body) {
   try { parsed = text ? JSON.parse(text) : null; } catch (_) {}
   if (!resp.ok) throw new Error((parsed && parsed.error) || ("HTTP " + resp.status));
   return parsed;
+}
+
+// Behind an authenticating proxy (Mandate forward_auth) the server can vouch for the
+// signed-in user and hand out a session without a pairing code.
+async function tryProxySession() {
+  try {
+    const resp = await fetch("/api/proxy-session", {
+      method: "POST", cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    if (!resp.ok) return false;
+    const data = await resp.json();
+    if (!data.token) return false;
+    state.token = data.token;
+    state.role = data.role || "view";
+    state.host = data.host || null;
+    sessionStorage.setItem(TOKEN_KEY, data.token);
+    return true;
+  } catch (_) {
+    return false;
+  }
 }
 
 async function pairWithCode(code) {
@@ -1627,6 +1661,10 @@ async function openMuxSse() {
       headers: { Authorization: "Bearer " + state.token, Accept: "text/event-stream" },
       cache: "no-store", signal: ctrl.signal,
     });
+    if (resp.status === 401 && await tryProxySession()) {
+      state.muxSseDelay = 250;
+      throw new Error("token refreshed");
+    }
     if (!resp.ok || !resp.body) throw new Error("Mux SSE HTTP " + resp.status);
     state.muxSseDelay = 1000;
     if (state.activeView !== "session") { state.connected = true; updateHeader(); }
@@ -1782,18 +1820,41 @@ function appendAnsiChunk(chunk) {
         if (j >= s.length) { state.ansiEsc = s.slice(i); break; }
         const params = s.slice(i + 2, j);
         const cmd = s[j];
+        const n1 = Math.max(1, parseInt(params.replace(/^\?/, ""), 10) || 1);
+        // rows of the visible screen sit at the end of the scrollback buffer
+        const screenTop = () => Math.max(0, state.ansiLines.length - (state.ptyRows || 24));
         if (cmd === "m") applySgrParams(params);
         else if (cmd === "J" && (params === "2" || params === "3")) { state.ansiLines = [[]]; state.ansiRow = 0; state.ansiCol = 0; }
+        else if (cmd === "J" && (params === "" || params === "0")) {
+          ensureAnsiLine(state.ansiRow);
+          state.ansiLines[state.ansiRow] = state.ansiLines[state.ansiRow].slice(0, state.ansiCol);
+          state.ansiLines.length = state.ansiRow + 1;
+        }
         else if (cmd === "H" || cmd === "f") {
           const pts = params.split(";");
           const rr = Math.max(0, (parseInt(pts[0], 10) || 1) - 1);
           const cc = Math.max(0, (parseInt(pts[1], 10) || 1) - 1);
-          state.ansiRow = Math.min(rr, 200);
+          state.ansiRow = screenTop() + Math.min(rr, 200);
           state.ansiCol = cc;
           ensureAnsiLine(state.ansiRow);
         } else if (cmd === "K") {
           ensureAnsiLine(state.ansiRow);
-          state.ansiLines[state.ansiRow] = state.ansiLines[state.ansiRow].slice(0, state.ansiCol);
+          const line = state.ansiLines[state.ansiRow];
+          if (params === "2") state.ansiLines[state.ansiRow] = [];
+          else if (params === "1") for (let k = 0; k <= state.ansiCol && k < line.length; k++) line[k] = { ch: " ", fg: null, bg: null, bold: false, dim: false };
+          else state.ansiLines[state.ansiRow] = line.slice(0, state.ansiCol);
+        } else if (cmd === "C") state.ansiCol += n1;
+        else if (cmd === "D") state.ansiCol = Math.max(0, state.ansiCol - n1);
+        else if (cmd === "G" || cmd === "`") state.ansiCol = n1 - 1;
+        else if (cmd === "A") state.ansiRow = Math.max(screenTop(), state.ansiRow - n1);
+        else if (cmd === "B") { state.ansiRow += n1; ensureAnsiLine(state.ansiRow); }
+        else if (cmd === "E") { state.ansiRow += n1; state.ansiCol = 0; ensureAnsiLine(state.ansiRow); }
+        else if (cmd === "F") { state.ansiRow = Math.max(screenTop(), state.ansiRow - n1); state.ansiCol = 0; }
+        else if (cmd === "d") { state.ansiRow = screenTop() + n1 - 1; ensureAnsiLine(state.ansiRow); }
+        else if (cmd === "X") {
+          ensureAnsiLine(state.ansiRow);
+          const line = state.ansiLines[state.ansiRow];
+          for (let k = state.ansiCol; k < state.ansiCol + n1 && k < line.length; k++) line[k] = { ch: " ", fg: null, bg: null, bold: false, dim: false };
         }
         i = j + 1;
         continue;
@@ -1863,6 +1924,7 @@ function renderTermScreen() {
 }
 
 function closePtyWs() {
+  if (state.ptyRetryTimer) { clearTimeout(state.ptyRetryTimer); state.ptyRetryTimer = null; }
   if (state.ptyWs) {
     try { state.ptyWs.close(); } catch (_) {}
     state.ptyWs = null;
@@ -1874,6 +1936,7 @@ function sendPtyResize() {
   if (!state.ptyWs || state.ptyWs.readyState !== WebSocket.OPEN || state.role !== "control") return;
   const cols = Math.max(40, Math.min(200, Math.floor((termScreen.clientWidth - 24) / 7.6) || 80));
   const rows = Math.max(12, Math.min(80, Math.floor((termScreen.clientHeight - 20) / 18) || 28));
+  state.ptyRows = rows;
   try { state.ptyWs.send(JSON.stringify({ type: "resize", cols, rows })); } catch (_) {}
 }
 
@@ -1896,6 +1959,7 @@ function openPtyWs(paneId) {
   ws.binaryType = "arraybuffer";
   state.ptyWs = ws;
   ws.addEventListener("open", () => {
+    state.ptyDelay = 1000;
     state.connected = true;
     updateHeader();
     sendPtyResize();
@@ -1911,10 +1975,48 @@ function openPtyWs(paneId) {
   ws.addEventListener("close", () => {
     if (state.ptyWs === ws) {
       state.ptyWs = null;
-      appendAnsiChunk("\r\n[PTY stream closed]\r\n");
+      schedulePtyReconnect(paneId);
     }
   });
 }
+
+// Phones drop sockets when the tab sleeps or the network flips; reconnect quietly.
+function schedulePtyReconnect(paneId) {
+  if (state.ptyRetryTimer) return;
+  const wait = state.ptyDelay;
+  state.ptyDelay = Math.min(state.ptyDelay * 2, 8000);
+  state.ptyRetryTimer = setTimeout(async () => {
+    state.ptyRetryTimer = null;
+    if (!isTerminalView() || activePaneIdForView() !== paneId) return;
+    if (document.visibilityState === "hidden" || !navigator.onLine) return;
+    // a 401 here re-mints the session behind the proxy before the socket retries
+    try { await apiJson("GET", "/api/info"); } catch (_) { if (!state.token) return; }
+    state.ptyPaneId = null;
+    openPtyWs(paneId);
+  }, wait);
+}
+
+function resumeLiveStreams() {
+  if (!state.token || state.transport !== "direct") return;
+  if (isTerminalView()) {
+    const pane = activePaneIdForView();
+    if (!state.ptyWs || state.ptyWs.readyState > WebSocket.OPEN) {
+      state.ptyDelay = 1000;
+      if (state.ptyRetryTimer) { clearTimeout(state.ptyRetryTimer); state.ptyRetryTimer = null; }
+      state.ptyPaneId = null;
+      openPtyWs(pane);
+    }
+  }
+  if (state.muxAvailable) {
+    state.muxSseDelay = 1000;
+    openMuxSse();
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") resumeLiveStreams();
+});
+window.addEventListener("online", resumeLiveStreams);
 
 async function selectSession(sessionId) {
   if (state.sseAbort) { state.sseAbort.abort(); state.sseAbort = null; }
@@ -2312,6 +2414,9 @@ async function boot() {
   const saved = sessionStorage.getItem(TOKEN_KEY);
   if (saved) {
     state.token = saved;
+    try { await startDirectApp(); return; } catch (_) {}
+  }
+  if (await tryProxySession()) {
     try { await startDirectApp(); return; } catch (_) {}
   }
   showPairScreen("");

@@ -32,6 +32,11 @@ pub(crate) struct PairOptions {
     pub(crate) listen_unix: Option<std::path::PathBuf>,
     /// Also write each pairing URL to this file (mode 0600); on Unix `SIGUSR1` mints a new one.
     pub(crate) pair_file: Option<std::path::PathBuf>,
+    /// `HEADER=user[,user]` vouched for by the reverse proxy (Unix socket only).
+    #[cfg_attr(not(unix), expect(dead_code, reason = "read only with --listen-unix"))]
+    pub(crate) trust_user_header: Option<String>,
+    #[cfg_attr(not(unix), expect(dead_code, reason = "read only with --listen-unix"))]
+    pub(crate) proxy_session_mins: u64,
 }
 
 /// Parse `--bind` + optional `--port` override into a [`SocketAddr`].
@@ -324,7 +329,23 @@ async fn bind_server(
 ) -> Result<MobileWebHandle> {
     match &opts.listen_unix {
         #[cfg(unix)]
-        Some(path) => MobileWebServer::bind_unix(path, 0o660, backend),
+        Some(path) => {
+            let proxy_user = match &opts.trust_user_header {
+                Some(spec) => Some(
+                    hrn_edge_ipc::TrustedProxyUser::parse(
+                        spec,
+                        Duration::from_mins(opts.proxy_session_mins.max(1)),
+                    )
+                    .ok_or_else(|| {
+                        HrnError::Config(format!(
+                            "invalid --trust-user-header `{spec}`, expected HEADER=user[,user]"
+                        ))
+                    })?,
+                ),
+                None => None,
+            };
+            MobileWebServer::bind_unix(path, 0o660, backend, proxy_user)
+        }
         #[cfg(not(unix))]
         Some(_) => Err(HrnError::Config(
             "--listen-unix is only supported on Unix".to_owned(),

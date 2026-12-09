@@ -631,7 +631,17 @@ fn build_shell_spec() -> (String, Vec<String>, Vec<CleanupGuard>) {
 /// Resolve the currently running `hrn` executable path.
 pub(crate) fn resolve_hrn_binary() -> Result<PathBuf> {
     std::env::current_exe()
+        .map(strip_deleted_suffix)
         .map_err(|e| HrnError::Io(format!("failed to resolve current `hrn` executable: {e}")))
+}
+
+/// Linux reports `<path> (deleted)` once the binary was replaced under a running daemon;
+/// hooks spawned later must run the new file at the same path.
+fn strip_deleted_suffix(exe: PathBuf) -> PathBuf {
+    match exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(live) if Path::new(live).is_file() => PathBuf::from(live),
+        _ => exe,
+    }
 }
 
 /// Resolve the `claude` CLI binary (`HRN_CLAUDE_BIN` override or `PATH`).
@@ -1968,5 +1978,19 @@ mod tests {
         assert!(agy_has_user_statusline_in(&cwd, Some(&home)));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn deleted_suffix_is_stripped_only_when_the_live_file_exists() {
+        let dir = std::env::temp_dir().join(format!("hrn-del-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let live = dir.join("hrn");
+        std::fs::write(&live, b"x").expect("write");
+        let deleted = PathBuf::from(format!("{} (deleted)", live.display()));
+        assert_eq!(strip_deleted_suffix(deleted), live);
+        let gone = PathBuf::from(format!("{} (deleted)", dir.join("nope").display()));
+        assert_eq!(strip_deleted_suffix(gone.clone()), gone);
+        assert_eq!(strip_deleted_suffix(live.clone()), live);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

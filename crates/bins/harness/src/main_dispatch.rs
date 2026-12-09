@@ -139,6 +139,8 @@ pub(crate) async fn dispatch_remote(overlays: &[PathBuf], command: RemoteCommand
             ttl_mins,
             listen_unix,
             pair_file,
+            trust_user_header,
+            proxy_session_mins,
         } => {
             let (cfg, ..) = wiring::load_config_with_discovery(overlays).await?;
             let role = if view {
@@ -158,6 +160,8 @@ pub(crate) async fn dispatch_remote(overlays: &[PathBuf], command: RemoteCommand
                     ttl_mins,
                     listen_unix,
                     pair_file,
+                    trust_user_header,
+                    proxy_session_mins,
                 },
             )
             .await?;

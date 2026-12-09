@@ -108,6 +108,13 @@ pub(crate) enum RemoteCommand {
         /// Write each pairing URL to this file (mode 0600); `SIGUSR1` mints a new code.
         #[arg(long, value_name = "PATH")]
         pair_file: Option<std::path::PathBuf>,
+        /// With `--listen-unix`: trust `HEADER=user[,user]` set by the authenticating proxy and
+        /// give those users a control session without pairing.
+        #[arg(long, value_name = "HEADER=USERS", requires = "listen_unix")]
+        trust_user_header: Option<String>,
+        /// Lifetime in minutes of sessions minted from the trusted proxy header.
+        #[arg(long, default_value_t = 480)]
+        proxy_session_mins: u64,
     },
 }
 
