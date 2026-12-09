@@ -91,14 +91,21 @@ pub(crate) struct MuxToolBridge {
 }
 
 impl MuxToolBridge {
-    /// Bind the loopback `hrn tool` bridge listener on `127.0.0.1:0`.
+    /// Bind the loopback `hrn tool` bridge listener on `127.0.0.1:0`, or on the fixed port in
+    /// `HRN_TOOL_BRIDGE_PORT` when a firewall only lets known loopback ports through.
     pub(crate) fn start(runtime: AgentRuntime) -> Result<Self> {
         let bindings: BindingMap = Arc::new(Mutex::new(HashMap::new()));
         let handler = Arc::new(MuxBridgeHandler {
             bindings: Arc::clone(&bindings),
         });
-        let server =
-            BridgeServer::start_per_request_auth(SocketAddr::from(([127, 0, 0, 1], 0)), handler)?;
+        let port = std::env::var("HRN_TOOL_BRIDGE_PORT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .unwrap_or(0);
+        let server = BridgeServer::start_per_request_auth(
+            SocketAddr::from(([127, 0, 0, 1], port)),
+            handler,
+        )?;
         Ok(Self {
             runtime,
             server,

@@ -208,6 +208,9 @@ pub(crate) async fn run_daemon(
     mux.set_daemon_addr(bound);
     mux.restore_saved_workspaces();
     mux.ensure_notification_dispatcher();
+    let turn_hook_task = std::env::var_os(crate::mux::turn_hook::TURN_DONE_CMD_ENV)
+        .filter(|v| !v.is_empty())
+        .map(|cmd| crate::mux::turn_hook::spawn_turn_done_hook(mux.subscribe_events(), cmd.into()));
     let mut shutdown_rx = handle.subscribe_shutdown();
     let pid = std::process::id();
     write_run_file(
@@ -250,6 +253,9 @@ pub(crate) async fn run_daemon(
     }
     autostart_task.abort();
     mcp_task.abort();
+    if let Some(task) = turn_hook_task {
+        task.abort();
+    }
     mux.shutdown_all().await;
     handle.shutdown().await;
     if let Some(mcp_manager) = mcp_slot.lock().await.take() {

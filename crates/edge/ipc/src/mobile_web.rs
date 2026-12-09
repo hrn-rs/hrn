@@ -32,7 +32,9 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::UnixListener;
 use tokio::sync::{Semaphore, broadcast, watch};
 
 /// Single-file Mobile Pocket Supervision PWA HTML, also reusable by `hrn-relay` on `GET /r/<room>`.
@@ -234,8 +236,9 @@ impl MobileWebHandle {
 }
 
 /// Serve one accepted mobile-web TCP connection with HTTP/1.1 + HTTP Upgrade (WebSocket) support.
-pub(crate) async fn serve_http1_with_upgrades<F, Fut>(stream: TcpStream, handler: F)
+pub(crate) async fn serve_http1_with_upgrades<S, F, Fut>(stream: S, handler: F)
 where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     F: Fn(Request<Incoming>) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Response<RespBody>> + Send + 'static,
 {
@@ -261,6 +264,33 @@ impl MobileWebServer {
     ) -> Result<MobileWebHandle> {
         let listener = TcpListener::bind(listen_addr).await?;
         let addr = listener.local_addr()?;
+        Ok(Self::spawn(Listener::Tcp(listener), addr, backend))
+    }
+
+    /// Bind and start serving on a Unix domain socket at `path` with permission `mode`, for a
+    /// local reverse proxy (Caddy) in front. A stale socket file at `path` is replaced. Must be
+    /// called inside a Tokio runtime.
+    #[cfg(unix)]
+    pub fn bind_unix(
+        path: &std::path::Path,
+        mode: u32,
+        backend: Arc<dyn MobileWebBackend>,
+    ) -> Result<MobileWebHandle> {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket()) {
+            std::fs::remove_file(path)?;
+        }
+        let listener = UnixListener::bind(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+        let addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        Ok(Self::spawn(Listener::Unix(listener), addr, backend))
+    }
+
+    fn spawn(
+        listener: Listener,
+        addr: SocketAddr,
+        backend: Arc<dyn MobileWebBackend>,
+    ) -> MobileWebHandle {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let state = Arc::new(ServerState {
             backend,
@@ -280,33 +310,59 @@ impl MobileWebServer {
                         }
                     }
                     accepted = listener.accept() => {
-                        let Ok((stream, _peer)) = accepted else {
+                        let Ok(conn) = accepted else {
                             break;
                         };
                         let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
-                            drop(stream);
+                            drop(conn);
                             continue;
                         };
                         let st = Arc::clone(&task_state);
                         tokio::spawn(async move {
                             let _permit = permit;
-                            serve_http1_with_upgrades(stream, move |req| {
+                            let handler = move |req| {
                                 let st = Arc::clone(&st);
                                 async move { handle_request(st, req).await }
-                            })
-                            .await;
+                            };
+                            match conn {
+                                Conn::Tcp(stream) => serve_http1_with_upgrades(stream, handler).await,
+                                #[cfg(unix)]
+                                Conn::Unix(stream) => serve_http1_with_upgrades(stream, handler).await,
+                            }
                         });
                     }
                 }
             }
         });
 
-        Ok(MobileWebHandle {
+        MobileWebHandle {
             addr,
             state,
             shutdown_tx,
             task,
-        })
+        }
+    }
+}
+
+enum Listener {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix(UnixListener),
+}
+
+enum Conn {
+    Tcp(tokio::net::TcpStream),
+    #[cfg(unix)]
+    Unix(tokio::net::UnixStream),
+}
+
+impl Listener {
+    async fn accept(&self) -> std::io::Result<Conn> {
+        match self {
+            Self::Tcp(l) => l.accept().await.map(|(s, _)| Conn::Tcp(s)),
+            #[cfg(unix)]
+            Self::Unix(l) => l.accept().await.map(|(s, _)| Conn::Unix(s)),
+        }
     }
 }
 

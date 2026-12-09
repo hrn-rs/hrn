@@ -984,6 +984,10 @@ impl MuxManager {
         Ok(format!("http://{addr}"))
     }
 
+    pub(crate) fn subscribe_events(&self) -> broadcast::Receiver<MuxEventEnvelope> {
+        self.events_tx.subscribe()
+    }
+
     fn emit(&self, event: MuxEvent) {
         let seq = self.event_seq.fetch_add(1, Ordering::Relaxed);
         let _ = self.events_tx.send(MuxEventEnvelope {
