@@ -2,6 +2,8 @@
 //! worker environment helpers, and process/watchdog supervision.
 
 pub mod acp_client;
+pub mod agy;
+pub mod claude;
 pub mod codex;
 pub mod env;
 pub mod hrn_acp;
@@ -13,6 +15,14 @@ pub use acp_client::{
     AcpCapabilities, AcpClientEvent, AcpSessionClient, AcpSpawnSpec, AcpWorkerEvent,
     AcpWorkerProcess, extract_model_from_session_result, extract_prompt_text,
     extract_session_id_param, inject_agy_system_prompt, parse_initialize_caps,
+};
+pub use agy::{
+    AgyAcpLaunchConfig, AgyAcpSession, agy_caps_from_initialize, build_agy_acp_args,
+    build_agy_session_new_params,
+};
+pub use claude::{
+    ClaudeStreamJsonLaunchConfig, ClaudeStreamJsonSession, build_claude_stream_json_args,
+    claude_caps,
 };
 pub use codex::{
     CodexAppServerLaunchConfig, CodexAppServerSession, build_codex_app_server_args,

@@ -659,6 +659,28 @@ impl MuxBackend for MockMuxBackend {
             .collect();
         Box::pin(async move { Ok(hrn_edge_ipc::TabEventsAttachment { replay, live_rx }) })
     }
+
+    fn switch_tab_transport(
+        &self,
+        tab_id: String,
+        req: hrn_edge_ipc::SwitchTransportRequest,
+    ) -> BoxFuture<Result<TabDto>> {
+        let mut guard = self.tabs.lock().unwrap();
+        let res = match guard.iter_mut().find(|t| t.id == tab_id) {
+            None => Err(HrnError::Store(format!("unknown tab `{tab_id}`"))),
+            Some(tab) => {
+                if tab.status == TabStatus::Working && !req.force {
+                    Err(HrnError::Config(format!(
+                        "conflict: tab `{tab_id}` is working"
+                    )))
+                } else {
+                    tab.transport = req.transport;
+                    Ok(tab.clone())
+                }
+            }
+        };
+        Box::pin(async move { res })
+    }
 }
 
 #[tokio::test]
@@ -1171,6 +1193,49 @@ async fn tab_events_sse_replay_dedup_and_ephemeral_deltas() {
         .expect("decode seq=3")
         .expect("stream open");
     assert_eq!(live_durable.seq, 3);
+
+    // Verify `POST /v1/mux/tabs/tab_1/switch-transport` returns 409 Conflict when Working + !force,
+    // and succeeds when force=true.
+    {
+        let mut tabs = mux.tabs.lock().unwrap();
+        if let Some(t) = tabs.iter_mut().find(|t| t.id == "tab_1") {
+            t.status = TabStatus::Working;
+        }
+    }
+    let conflict = client
+        .switch_tab_transport(
+            "tab_1",
+            &hrn_edge_ipc::SwitchTransportRequest {
+                transport: hrn_edge_ipc::TabTransport::Structured {
+                    protocol: hrn_edge_ipc::StructuredProtocol::ClaudeStreamJson,
+                },
+                force: false,
+            },
+        )
+        .await
+        .expect_err("Working without force must return HTTP 409");
+    assert!(
+        conflict.to_string().contains("409"),
+        "expected HTTP 409 Conflict, got: {conflict}"
+    );
+    let switched = client
+        .switch_tab_transport(
+            "tab_1",
+            &hrn_edge_ipc::SwitchTransportRequest {
+                transport: hrn_edge_ipc::TabTransport::Structured {
+                    protocol: hrn_edge_ipc::StructuredProtocol::ClaudeStreamJson,
+                },
+                force: true,
+            },
+        )
+        .await
+        .expect("force switch succeeds");
+    assert_eq!(
+        switched.transport,
+        hrn_edge_ipc::TabTransport::Structured {
+            protocol: hrn_edge_ipc::StructuredProtocol::ClaudeStreamJson,
+        }
+    );
 
     handle.shutdown().await;
 }

@@ -1,11 +1,12 @@
 //! Structured protocol tab runtime and backend factory (`HrnAcp`, `CodexAppServer`, and
 //! W4 backends `ClaudeStreamJson` / `AgyAcp`).
 
-use crate::drivers::resolve_native_codex_binary;
+use crate::drivers::{resolve_agy_binary, resolve_claude_binary, resolve_native_codex_binary};
 use crate::host::MuxHost;
 use hrn_agents::{
-    AgentSession, AgentSessionUpdate, CodexAppServerLaunchConfig, CodexAppServerSession,
-    HrnAcpLaunchConfig, HrnAcpSession,
+    AgentSession, AgentSessionUpdate, AgyAcpLaunchConfig, AgyAcpSession,
+    ClaudeStreamJsonLaunchConfig, ClaudeStreamJsonSession, CodexAppServerLaunchConfig,
+    CodexAppServerSession, HrnAcpLaunchConfig, HrnAcpSession,
 };
 use hrn_edge_ipc::{
     AgentDriverKind, StructuredProtocol, TabAttention, TabEvent, TabEventEnvelope, TabStatus,
@@ -246,45 +247,98 @@ pub(crate) async fn spawn_structured_session(
             .await?;
             Ok((sess as Arc<dyn AgentSession>, rx))
         }
-        StructuredProtocol::ClaudeStreamJson => Err(HrnError::Config(
-            "claude_stream_json structured backend lands in W4".to_owned(),
-        )),
-        StructuredProtocol::AgyAcp => Err(HrnError::Config(
-            "agy_acp structured backend lands in W4".to_owned(),
-        )),
+        StructuredProtocol::ClaudeStreamJson => {
+            let (claude_exe, leading_args) = resolve_claude_for_stream_json();
+            let (sess, rx) = ClaudeStreamJsonSession::spawn(
+                spec.worker_id,
+                ClaudeStreamJsonLaunchConfig {
+                    claude_exe,
+                    leading_args,
+                    cwd: spec.cwd.to_path_buf(),
+                    model: spec.model.map(str::to_owned),
+                    append_system_prompt: spec.system_prompt.map(str::to_owned),
+                    resume_session_id: spec.resume_session_id.map(str::to_owned),
+                    extra_env: spec.extra_env,
+                },
+                job,
+            )
+            .await?;
+            Ok((sess as Arc<dyn AgentSession>, rx))
+        }
+        StructuredProtocol::AgyAcp => {
+            let (agy_exe, leading_args) = resolve_agy_for_acp()?;
+            let (sess, rx) = AgyAcpSession::spawn(
+                spec.worker_id,
+                AgyAcpLaunchConfig {
+                    agy_exe,
+                    leading_args,
+                    cwd: spec.cwd.to_path_buf(),
+                    system_prompt: spec.system_prompt.map(str::to_owned),
+                    resume_session_id: spec.resume_session_id.map(str::to_owned),
+                    extra_env: spec.extra_env,
+                },
+                job,
+            )
+            .await?;
+            Ok((sess as Arc<dyn AgentSession>, rx))
+        }
         StructuredProtocol::Unknown => Err(HrnError::Config(
             "unknown structured transport protocol".to_owned(),
         )),
     }
 }
 
+/// Expected [`StructuredProtocol`] for a given [`AgentDriverKind`], if structured mode is supported.
+#[must_use]
+pub(crate) const fn structured_protocol_for_driver(
+    driver: AgentDriverKind,
+) -> Option<StructuredProtocol> {
+    match driver {
+        AgentDriverKind::Hrn => Some(StructuredProtocol::HrnAcp),
+        AgentDriverKind::Codex => Some(StructuredProtocol::CodexAppServer),
+        AgentDriverKind::Claude => Some(StructuredProtocol::ClaudeStreamJson),
+        AgentDriverKind::Agy => Some(StructuredProtocol::AgyAcp),
+        AgentDriverKind::Shell => None,
+    }
+}
+
+fn wrap_windows_cmd_shim(path: &Path) -> (PathBuf, Vec<String>) {
+    let clean = strip_windows_extended_prefix(path);
+    #[cfg(windows)]
+    if clean
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+    {
+        return (
+            PathBuf::from("cmd.exe"),
+            vec!["/C".to_owned(), clean.to_string_lossy().into_owned()],
+        );
+    }
+    (clean, Vec::new())
+}
+
 /// Resolve native `codex.exe` first, falling back to the npm shim on `PATH` when the vendored
 /// directory layout changes between upstream releases.
 pub(crate) fn resolve_codex_for_app_server() -> Result<(PathBuf, Vec<String>)> {
     if let Ok(native) = resolve_native_codex_binary() {
-        return Ok((
-            strip_windows_extended_prefix(Path::new(&native)),
-            Vec::new(),
-        ));
+        return Ok(wrap_windows_cmd_shim(Path::new(&native)));
     }
     if let Some(shim) = resolve_on_path("codex") {
-        let clean = strip_windows_extended_prefix(&shim);
-        #[cfg(windows)]
-        if clean
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
-        {
-            return Ok((
-                PathBuf::from("cmd.exe"),
-                vec!["/C".to_owned(), clean.to_string_lossy().into_owned()],
-            ));
-        }
-        return Ok((clean, Vec::new()));
+        return Ok(wrap_windows_cmd_shim(&shim));
     }
     Err(HrnError::Config(
         "could not locate `codex` binary on PATH or npm vendor directory".to_owned(),
     ))
+}
+
+fn resolve_claude_for_stream_json() -> (PathBuf, Vec<String>) {
+    wrap_windows_cmd_shim(Path::new(&resolve_claude_binary()))
+}
+
+fn resolve_agy_for_acp() -> Result<(PathBuf, Vec<String>)> {
+    let raw = resolve_agy_binary()?;
+    Ok(wrap_windows_cmd_shim(Path::new(&raw)))
 }
 
 pub(crate) fn strip_windows_extended_prefix(path: &Path) -> PathBuf {
