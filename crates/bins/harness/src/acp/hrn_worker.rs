@@ -16,10 +16,6 @@
 //! - Disables `hrn` LSP `format_on_write` and `edit.auto_repair` in ACP mode so it never fights
 //!   the host IDE's `format_on_save` or rewrites buffers behind Zed's back.
 
-use crate::acp::jsonrpc::{
-    RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS, RPC_METHOD_NOT_FOUND, RpcMessage, acp_stderr_log,
-    read_ndjson_line, spawn_ndjson_writer,
-};
 use crate::cli::AcpWorkerArgs;
 use crate::commands::format_utc;
 use crate::config::Config;
@@ -27,6 +23,10 @@ use crate::session_hub::lock_unpoisoned;
 use crate::wiring::{
     Background, build_runtime_with_mcp, build_runtime_with_tools, load_config_with_discovery,
     open_store,
+};
+use hrn_agents::{
+    RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS, RPC_METHOD_NOT_FOUND, RpcMessage, acp_stderr_log,
+    read_ndjson_line, spawn_ndjson_writer,
 };
 use hrn_edge_llm::resolve_alias;
 use hrn_edge_mcp::{McpManager, McpToolSet};

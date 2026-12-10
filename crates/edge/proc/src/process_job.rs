@@ -174,6 +174,26 @@ impl ProcessJob {
         }
     }
 
+    /// Number of currently active processes inside this job object, when available from the OS.
+    pub fn active_process_count(&self) -> Option<u32> {
+        #[cfg(windows)]
+        {
+            let guard = self
+                .job
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .as_ref()?
+                .query_basic_and_io_accounting_info()
+                .ok()
+                .map(|info| info.active_processes)
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
     /// Terminate every process tree contained in this job. Calling this more than once is a no-op.
     ///
     /// # Errors
@@ -236,6 +256,30 @@ impl ProcessJob {
 impl Drop for ProcessJob {
     fn drop(&mut self) {
         let _ = self.terminate();
+    }
+}
+
+/// Query the current working-set / private RSS bytes of a running `tokio::process::Child`,
+/// without spawning external tools or enumerating the OS process list.
+pub fn query_child_rss_bytes(child: &tokio::process::Child) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        let raw = child.raw_handle()?;
+        let counters = win32job::utils::get_process_memory_info(raw as isize).ok()?;
+        let bytes = counters.working_set_size.max(counters.private_usage);
+        u64::try_from(bytes).ok()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let pid = child.id()?;
+        let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+        let resident_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+        Some(resident_pages.saturating_mul(4096))
+    }
+    #[cfg(all(not(windows), not(target_os = "linux")))]
+    {
+        let _ = child;
+        None
     }
 }
 

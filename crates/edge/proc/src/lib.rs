@@ -47,7 +47,7 @@ pub use jobs::{
     Adopted, JobChunk, JobFeed, JobHandle, JobInfo, JobManager, JobSpec, JobStatus, terminal_input,
 };
 pub use pool::ShellPool;
-pub use process_job::ProcessJob;
+pub use process_job::{ProcessJob, query_child_rss_bytes};
 pub use process_wrap::tokio::ChildWrapper;
 pub use pty_pane::{PtyExitStatus, PtyPane, PtyPaneConfig};
 pub use session::{ShellCall, ShellResult, ShellSession};
