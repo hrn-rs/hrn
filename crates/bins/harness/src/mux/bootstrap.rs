@@ -10,7 +10,8 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use hrn_edge_ipc::{
     AgentDriverKind, CreateTabRequest, CreateWorkspaceRequest, IpcClient, MuxConfigDto,
     MuxStartupView, RestartTabRequest, RestartTabsRequest, RestartTabsResponse, SendPromptRequest,
-    TabDto, TabRole, TabStatus, WaitTabsMode, WaitTabsRequest, WaitTabsResponse, WorkspaceDto,
+    StructuredProtocol, TabDto, TabRole, TabStatus, TabTransport, WaitTabsMode, WaitTabsRequest,
+    WaitTabsResponse, WorkspaceDto,
 };
 use hrn_kernel::{HrnError, Result};
 use std::io::IsTerminal as _;
@@ -529,6 +530,7 @@ async fn run_new_session_subcommand(client: &IpcClient, args: MuxNewArgs) -> Res
             initial_prompt: args.prompt,
             notify_tab_id: observer,
             role: TabRole::Session,
+            transport: args.transport,
         },
     )
     .await?;
@@ -554,6 +556,7 @@ async fn run_send_subcommand(
     let req = SendPromptRequest {
         prompt,
         notify_tab_id,
+        client_msg_id: None,
     };
     match workspace_id {
         Some(ws) => {
@@ -591,6 +594,7 @@ async fn run_ws_new_session_subcommand(
         .cwd
         .map_or_else(String::new, |path| path.to_string_lossy().into_owned());
     let notify_tab_id = resolve_cli_notify_tab_id(args.notify, args.no_notify, false);
+    let transport = parse_cli_transport(args.transport.as_deref(), driver)?;
     let tab = client
         .ws_create_tab(
             workspace_id,
@@ -608,6 +612,7 @@ async fn run_ws_new_session_subcommand(
                 notify_tab_id,
                 resume_session_id: args.resume,
                 fresh: false,
+                transport,
             },
         )
         .await?;
@@ -1179,6 +1184,7 @@ struct SpawnTabArgs<'a> {
     initial_prompt: Option<String>,
     notify_tab_id: Option<String>,
     role: TabRole,
+    transport: Option<String>,
 }
 
 struct OrchestratorLaunchArgs {
@@ -1395,6 +1401,7 @@ async fn spawn_orchestrator_tab(client: &IpcClient, args: OrchestratorLaunchArgs
             initial_prompt: args.prompt,
             notify_tab_id: None,
             role: args.role,
+            transport: None,
         },
     )
     .await?;
@@ -1414,6 +1421,7 @@ async fn spawn_tab(client: &IpcClient, args: SpawnTabArgs<'_>) -> Result<TabDto>
         Some(path) => path,
         None => std::env::current_dir()?,
     };
+    let transport = parse_cli_transport(args.transport.as_deref(), driver)?;
     client
         .create_tab(&CreateTabRequest {
             driver,
@@ -1429,8 +1437,36 @@ async fn spawn_tab(client: &IpcClient, args: SpawnTabArgs<'_>) -> Result<TabDto>
             notify_tab_id: args.notify_tab_id,
             resume_session_id: args.resume_session_id,
             fresh: args.fresh,
+            transport,
         })
         .await
+}
+
+fn parse_cli_transport(raw: Option<&str>, driver: AgentDriverKind) -> Result<Option<TabTransport>> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match val.to_ascii_lowercase().as_str() {
+        "auto" => Ok(None),
+        "pty" | "conpty" => Ok(Some(TabTransport::Pty)),
+        "structured" => {
+            let protocol = match driver {
+                AgentDriverKind::Hrn => StructuredProtocol::HrnAcp,
+                AgentDriverKind::Codex => StructuredProtocol::CodexAppServer,
+                AgentDriverKind::Claude => StructuredProtocol::ClaudeStreamJson,
+                AgentDriverKind::Agy => StructuredProtocol::AgyAcp,
+                AgentDriverKind::Shell => {
+                    return Err(HrnError::Config(
+                        "shell tabs only support `pty` transport".to_owned(),
+                    ));
+                }
+            };
+            Ok(Some(TabTransport::Structured { protocol }))
+        }
+        other => Err(HrnError::Config(format!(
+            "unknown --transport `{other}` (expected `auto`, `pty`, or `structured`)"
+        ))),
+    }
 }
 
 fn print_workspaces(workspaces: &[WorkspaceDto], tabs: &[TabDto], json: bool) -> Result<()> {
@@ -1620,6 +1656,10 @@ mod tests {
             exit_code: None,
             turn_done_at_ms: None,
             chat_history: Vec::new(),
+            capabilities: None,
+            last_seq: 0,
+            pending_approvals: 0,
+            attention: hrn_edge_ipc::TabAttention::None,
             subagents: Vec::new(),
         }
     }

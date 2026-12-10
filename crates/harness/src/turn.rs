@@ -446,6 +446,11 @@ impl AgentRuntime {
                 prefix,
             );
         }
+        let cw = self
+            .llm
+            .capabilities(Some(&response.model_used))
+            .context_window;
+        let context_window = (cw > 0).then_some(cw);
         emit(
             &io.events,
             AgentEvent::LlmCall {
@@ -454,6 +459,7 @@ impl AgentRuntime {
                 duration_ms: millis(finished - started),
                 finish_reason: response.finish_reason,
                 usage: response.usage,
+                context_window,
             },
         )
         .await;

@@ -127,6 +127,7 @@ impl MobileWebBackend for MockMobileBackend {
                 pending_approvals: vec![ApprovalRequest {
                     id: "apr-1".to_owned(),
                     session_id: sid.clone(),
+                    call_id: Some("apr-1".to_owned()),
                     tool_name: "bash".to_owned(),
                     summary: "cargo test".to_owned(),
                     diff: None,
@@ -134,6 +135,7 @@ impl MobileWebBackend for MockMobileBackend {
                     targets: Vec::new(),
                     choices: Vec::new(),
                     tier: None,
+                    expires_at_ms: None,
                 }],
                 pending_asks: vec![AskRequest {
                     id: "ask-1".to_owned(),
@@ -669,6 +671,10 @@ impl MockMuxBackend {
                 text: "Ready".to_owned(),
                 timestamp_ms: 1,
             }],
+            capabilities: None,
+            last_seq: 0,
+            pending_approvals: 0,
+            attention: crate::TabAttention::None,
             subagents: Vec::new(),
         };
         Self {
@@ -731,6 +737,10 @@ impl MuxBackend for MockMuxBackend {
             exit_code: None,
             turn_done_at_ms: None,
             chat_history: Vec::new(),
+            capabilities: None,
+            last_seq: 0,
+            pending_approvals: 0,
+            attention: crate::TabAttention::None,
             subagents: Vec::new(),
         };
         st.tabs.push(tab.clone());

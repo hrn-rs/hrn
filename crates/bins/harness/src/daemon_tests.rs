@@ -18,6 +18,7 @@ fn req(id: &str, reason: Option<&str>, choices: Vec<ApprovalGrantScope>) -> Appr
     ApprovalRequest {
         id: id.to_owned(),
         session_id: "s1".to_owned(),
+        call_id: Some(id.to_owned()),
         tool_name: "bash".to_owned(),
         summary: "echo hi".to_owned(),
         diff: None,
@@ -25,6 +26,7 @@ fn req(id: &str, reason: Option<&str>, choices: Vec<ApprovalGrantScope>) -> Appr
         targets: Vec::new(),
         choices,
         tier: Some(hrn_kernel::ToolTier::Exec),
+        expires_at_ms: None,
     }
 }
 

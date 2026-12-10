@@ -52,6 +52,7 @@ fn approval(id: &str) -> ApprovalRequest {
     ApprovalRequest {
         id: id.into(),
         session_id: "s".into(),
+        call_id: Some(id.into()),
         tool_name: "bash".into(),
         summary: "ls".into(),
         diff: None,
@@ -59,6 +60,7 @@ fn approval(id: &str) -> ApprovalRequest {
         targets: Vec::new(),
         choices: Vec::new(),
         tier: None,
+        expires_at_ms: None,
     }
 }
 
@@ -167,7 +169,7 @@ async fn remote_live_hub_syncs_approvals_both_ways() {
     let ev2 = sse.recv().await.unwrap();
     assert!(matches!(
         ev2.event,
-        AgentEvent::ApprovalResolved { id, approved: true } if id == "call-a"
+        AgentEvent::ApprovalResolved { id, decision, .. } if id == "call-a" && decision.is_approved()
     ));
     // Late desktop answer is a harmless no-op.
     desktop_a.answer(ApprovalDecision::Deny);
@@ -181,7 +183,7 @@ async fn remote_live_hub_syncs_approvals_both_ways() {
     let ev3 = sse.recv().await.unwrap();
     assert!(matches!(
         ev3.event,
-        AgentEvent::ApprovalResolved { id, approved: false } if id == "call-b"
+        AgentEvent::ApprovalResolved { id, decision, .. } if id == "call-b" && !decision.is_approved()
     ));
     assert!(
         hub.resolve_approval_from_remote("call-b", true, false)

@@ -158,6 +158,7 @@ fn is_parallel_safe(env: &BatchEnv<'_>, mode: PermissionMode, call: &ToolCall) -
 /// Run one call with `ToolStart`/`ToolDone` framing. The bool is `true` when it was cancelled.
 async fn execute_one(env: &BatchEnv<'_>, call: &ToolCall) -> (ToolOutput, bool) {
     let started_ms = env.trace.as_ref().map(|t| t.clock.now_ms());
+    let wall_start = std::time::Instant::now();
     // `emit` returns `false` once the subscriber is gone; the turn must keep running regardless,
     // so the flag is intentionally not acted upon.
     let _ = env
@@ -173,6 +174,7 @@ async fn execute_one(env: &BatchEnv<'_>, call: &ToolCall) -> (ToolOutput, bool) 
         Err(HrnError::Cancelled) => (ToolOutput::err("cancelled before the tool finished"), true),
         Err(err) => (ToolOutput::err(err.to_string()), false),
     };
+    let duration_ms = u64::try_from(wall_start.elapsed().as_millis()).ok();
     if let (Some(trace), Some(started)) = (&env.trace, started_ms) {
         crate::trace::record_tool_span(
             trace.store,
@@ -192,6 +194,8 @@ async fn execute_one(env: &BatchEnv<'_>, call: &ToolCall) -> (ToolOutput, bool) 
             name: call.name.clone(),
             output: output.content.clone(),
             is_error: output.is_error,
+            duration_ms,
+            exit_code: None,
             diff: output.diff.clone(),
             images: output.images.clone(),
         })
@@ -411,7 +415,8 @@ async fn gate_call(
                 .events
                 .emit(AgentEvent::ApprovalResolved {
                     id: call.id.clone(),
-                    approved: false,
+                    decision: ApprovalDecision::Deny,
+                    resolved_by: Some("policy".to_owned()),
                 })
                 .await;
             Ok(GateOutcome::Refused(Box::new(ToolOutput::err(reason))))
@@ -490,6 +495,7 @@ async fn confirm(
     let request = ApprovalRequest {
         id: call.id.clone(),
         session_id: env.session_id.clone(),
+        call_id: Some(call.id.clone()),
         tool_name: call.name.clone(),
         summary: summary.clone(),
         diff: None,
@@ -497,6 +503,7 @@ async fn confirm(
         targets: params.targets.clone(),
         choices: params.choices,
         tier: Some(params.tier),
+        expires_at_ms: None,
     };
     // Subscriber disconnects (`false`) are irrelevant here; the gate itself decides.
     let _ = env
@@ -514,12 +521,13 @@ async fn confirm(
         })
         .await;
     let decision = gate.await_decision(request, env.cancel.clone()).await;
-    let approved = decision.as_ref().is_ok_and(ApprovalDecision::is_approved);
+    let resolved_decision = decision.as_ref().cloned().unwrap_or(ApprovalDecision::Deny);
     let _ = env
         .events
         .emit(AgentEvent::ApprovalResolved {
             id: call.id.clone(),
-            approved,
+            decision: resolved_decision,
+            resolved_by: Some("user".to_owned()),
         })
         .await;
     let _ = env

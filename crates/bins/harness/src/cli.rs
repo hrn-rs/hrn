@@ -516,6 +516,17 @@ pub(crate) struct AcpArgs {
     pub(crate) worker_bin: Option<PathBuf>,
 }
 
+/// MCP server ownership mode for `hrn acp-worker`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum AcpMcpMode {
+    /// Start configured MCP servers inside this worker process (default for standalone IDE ACP).
+    #[default]
+    Local,
+    /// Proxy daemon-owned MCP tools strictly through per-tab `HRN_TOOL_SOCK` without spawning
+    /// duplicate stdio MCP servers.
+    Daemon,
+}
+
 /// Arguments of hidden `hrn acp-worker`.
 #[derive(Debug, Args)]
 pub(crate) struct AcpWorkerArgs {
@@ -525,6 +536,9 @@ pub(crate) struct AcpWorkerArgs {
     /// Optional text appended to the session system prompt (e.g. L1 `hrn sub` instructions).
     #[arg(long)]
     pub(crate) append_system_prompt: Option<String>,
+    /// MCP server ownership mode (`local` spawns MCP locally; `daemon` proxies via `HRN_TOOL_SOCK`).
+    #[arg(long, value_enum, default_value_t = AcpMcpMode::Local)]
+    pub(crate) mcp: AcpMcpMode,
 }
 
 /// Output of `hrn exec`.

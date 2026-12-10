@@ -33,7 +33,7 @@ pub use caller::ToolCaller;
 pub use dag::{
     AgentEvent, AgentStatus, ApprovalRequest, AskRequest, DEFAULT_PHASE, DagNode, DagPayload,
     ExitReason, NodeId, PendingToolCall, PermissionMode, SessionCommand, SessionId, SessionMeta,
-    TodoItem, TodoPhase, TodoStatus, TurnId,
+    TodoItem, TodoPhase, TodoStatus, TurnId, turn_error_code,
 };
 pub use effect::{GoalOp, RewindTo, SessionEffect};
 pub use error::{CancelFlag, Cancelled, HrnError, Result};

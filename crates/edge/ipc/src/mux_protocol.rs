@@ -711,6 +711,37 @@ pub struct SubagentPaneDto {
     pub error: Option<String>,
 }
 
+/// Structured wire protocol backing a daemon-managed [`TabTransport::Structured`] tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StructuredProtocol {
+    /// Native `hrn acp-worker --mcp=daemon` over stdio JSON-RPC (ACP v1 + `_hrn/*` extensions).
+    HrnAcp,
+    /// OpenAI `codex app-server --stdio` over JSON-RPC 2.0 v2.
+    CodexAppServer,
+    /// Anthropic `claude -p --input-format stream-json --output-format stream-json` control loop.
+    ClaudeStreamJson,
+    /// Antigravity `agy acp --stdio` over ACP v1 JSON-RPC.
+    AgyAcp,
+    /// Forward-compatible catch-all for newer structured protocols emitted by a newer daemon.
+    #[serde(other)]
+    Unknown,
+}
+
+impl StructuredProtocol {
+    /// Canonical lowercase identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HrnAcp => "hrn_acp",
+            Self::CodexAppServer => "codex_app_server",
+            Self::ClaudeStreamJson => "claude_stream_json",
+            Self::AgyAcp => "agy_acp",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// Backing transport mechanism of a top-level `hrn-mux` tab.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -723,6 +754,11 @@ pub enum TabTransport {
         /// Human-readable host client label (e.g. `"zed"`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client: Option<String>,
+    },
+    /// Daemon-managed structured protocol child (ACP, Codex app-server, Claude stream-json).
+    Structured {
+        /// Structured protocol implementation driving this tab.
+        protocol: StructuredProtocol,
     },
     /// Forward-compatible catch-all for newer transport variants emitted by a newer daemon.
     #[serde(other)]
@@ -742,11 +778,17 @@ impl TabTransport {
         matches!(self, Self::Acp { .. })
     }
 
+    /// Returns `true` when this tab is backed by a daemon-managed structured protocol backend.
+    #[must_use]
+    pub const fn is_structured(&self) -> bool {
+        matches!(self, Self::Structured { .. })
+    }
+
     /// Short uppercase host client tag for badges (e.g. `"ZED"` or `"ACP"`).
     #[must_use]
     pub fn client_badge(&self) -> Option<String> {
         match self {
-            Self::Pty | Self::Unknown => None,
+            Self::Pty | Self::Structured { .. } | Self::Unknown => None,
             Self::Acp { client } => {
                 let raw = client
                     .as_deref()
@@ -757,6 +799,479 @@ impl TabTransport {
             }
         }
     }
+}
+
+/// Dynamic runtime capabilities reported by a tab's active backend.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "wire capability flags advertised on TabDto per architecture spec"
+)]
+pub struct BackendCaps {
+    /// Tab emits typed [`TabEvent`]s over `GET /v1/mux/tabs/{id}/events`.
+    #[serde(default)]
+    pub structured: bool,
+    /// Backend streams incremental thinking/reasoning deltas.
+    #[serde(default)]
+    pub streaming_thinking: bool,
+    /// Backend supports interactive tool approval prompts (`POST /v1/mux/tabs/{id}/approve`).
+    #[serde(default)]
+    pub tool_approvals: bool,
+    /// Backend supports conversation forking (`fork`).
+    #[serde(default)]
+    pub fork: bool,
+    /// Backend supports rewinding/rolling back turns (`rewind`).
+    #[serde(default)]
+    pub rewind: bool,
+    /// Backend supports explicit context compaction (`compact`).
+    #[serde(default)]
+    pub compact: bool,
+    /// Backend supports structured `ask` forms (`POST /v1/mux/tabs/{id}/ask`).
+    #[serde(default)]
+    pub ask_form: bool,
+    /// Backend accepts image attachments in prompts.
+    #[serde(default)]
+    pub images: bool,
+    /// Tab supports live transport switching (`POST /v1/mux/tabs/{id}/switch-transport`).
+    #[serde(default)]
+    pub switch_to_pty: bool,
+}
+
+/// Stable reference to a large tool output, diff, or stderr ring spilled to the tab artifact store.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactRef {
+    /// Artifact identifier within the owning tab's artifact directory.
+    pub id: String,
+    /// Total uncompressed byte length of the stored artifact.
+    pub bytes: u64,
+    /// MIME type (e.g. `"text/plain"`, `"text/x-diff"`).
+    pub mime: String,
+}
+
+/// Lifecycle state of a file diff emitted by a structured agent backend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffState {
+    /// Diff is proposed / awaiting approval.
+    Proposed,
+    /// Diff has been applied to disk.
+    Applied,
+    /// Diff was rejected or rolled back.
+    Rejected,
+}
+
+/// Severity of a backend diagnostic message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticSeverity {
+    /// Informational lifecycle note.
+    Info,
+    /// Non-fatal warning (e.g. RSS threshold, fallback, idle stall).
+    Warning,
+    /// Fatal or action-required error.
+    Error,
+}
+
+/// Summary attention state surfaced on [`TabDto`] so inboxes work without opening per-tab SSE.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabAttention {
+    /// No user intervention needed.
+    #[default]
+    None,
+    /// At least one tool approval prompt is waiting for user decision.
+    Approval,
+    /// A structured `ask` form is waiting for user input.
+    Ask,
+    /// Last turn or transport encountered an error.
+    Error,
+    /// Active turn stream went silent past the idle watchdog threshold.
+    Stalled,
+}
+
+impl TabAttention {
+    /// Returns `true` when no attention badge is active.
+    #[must_use]
+    pub const fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires `&T` signature"
+)]
+const fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires `&T` signature"
+)]
+const fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+/// Typed per-tab event stream emitted by structured backends (`GET /v1/mux/tabs/{id}/events`).
+///
+/// Ephemeral live deltas (`ThinkingDelta`, `TextDelta`, `ToolDelta`) travel only over the live
+/// per-tab broadcast channel (`seq == 0`); all other events are durably appended to
+/// `tab_events.sqlite` before broadcast with monotonic per-tab `seq >= 1`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TabEvent {
+    /// A new turn started with user input (carries `client_msg_id` for optimistic echo matching).
+    TurnStart {
+        /// Turn identifier.
+        turn_id: String,
+        /// User prompt text.
+        user_text: String,
+        /// Optional client-supplied idempotency / optimistic-echo identifier.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_msg_id: Option<String>,
+    },
+    /// Ephemeral live reasoning delta (never persisted to `tab_events.sqlite`).
+    ThinkingDelta {
+        /// Incremental reasoning chunk.
+        delta: String,
+        /// Optional ephemeral block correlation identifier.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block_id: Option<String>,
+    },
+    /// Ephemeral live assistant text delta (never persisted to `tab_events.sqlite`).
+    TextDelta {
+        /// Incremental assistant text chunk.
+        delta: String,
+        /// Optional ephemeral block correlation identifier.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block_id: Option<String>,
+    },
+    /// Persisted finalized assistant prose/thinking block assembled from deltas.
+    AssistantMessage {
+        /// Final assistant visible text for this block.
+        text: String,
+        /// Optional finalized reasoning/thinking text accompanying this block.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thinking: Option<String>,
+    },
+    /// Tool execution started.
+    ToolStart {
+        /// Tool call identifier.
+        call_id: String,
+        /// Tool name.
+        name: String,
+        /// JSON-encoded tool arguments (or summary).
+        arguments: String,
+    },
+    /// Ephemeral live tool output chunk (never persisted to `tab_events.sqlite`).
+    ToolDelta {
+        /// Tool call identifier.
+        call_id: String,
+        /// Incremental output chunk.
+        delta: String,
+        /// Optional ephemeral block correlation identifier.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block_id: Option<String>,
+    },
+    /// Tool execution finished.
+    ToolDone {
+        /// Tool call identifier.
+        call_id: String,
+        /// Tool name.
+        name: String,
+        /// Tool output (truncated preview when `artifact` is present).
+        output: String,
+        /// Whether tool execution failed.
+        is_error: bool,
+        /// Measured execution duration in milliseconds, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        /// Process exit code for command tools, when available.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        /// Artifact reference when full output exceeded the inline spill threshold.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        artifact: Option<ArtifactRef>,
+    },
+    /// Proposed, applied, or rejected unified diff keyed by `(call_id, path)`.
+    FileDiff {
+        /// Tool call identifier producing this diff.
+        call_id: String,
+        /// Workspace-relative or absolute file path.
+        path: String,
+        /// Unified diff text (truncated preview when `artifact` is present).
+        unified_diff: String,
+        /// Lifecycle state of this diff.
+        state: DiffState,
+        /// Artifact reference when full diff exceeded the inline spill threshold.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        artifact: Option<ArtifactRef>,
+    },
+    /// Backend requested interactive user approval before executing a tool.
+    ApprovalRequested {
+        /// Canonical approval request payload.
+        request: hrn_kernel::ApprovalRequest,
+    },
+    /// Pending approval prompt was resolved.
+    ApprovalResolved {
+        /// Approval prompt identifier.
+        id: String,
+        /// Full approval decision.
+        decision: hrn_kernel::ApprovalDecision,
+        /// Optional actor label (`"user"`, `"policy"`, `"timeout"`, `"cancel"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_by: Option<String>,
+    },
+    /// Backend requested structured user answers via `ask`.
+    AskRequested {
+        /// Canonical structured form payload.
+        request: hrn_kernel::AskRequest,
+    },
+    /// Pending `ask` form was resolved.
+    AskResolved {
+        /// Ask prompt identifier.
+        id: String,
+        /// Whether answers were submitted (`true`) or prompt was cancelled/timed out (`false`).
+        answered: bool,
+        /// Optional actor label (`"user"`, `"timeout"`, `"cancel"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_by: Option<String>,
+    },
+    /// Agent plan / todo checklist updated (unified across `hrn`, ACP `plan`, and Codex `turn/plan/updated`).
+    TodosUpdated {
+        /// Ordered todo phases.
+        phases: Vec<hrn_kernel::TodoPhase>,
+    },
+    /// Child subagent lifecycle update linked to this tab.
+    SubagentActivity {
+        /// Subagent identifier.
+        sub_id: String,
+        /// Subagent role name.
+        role: String,
+        /// Current subagent status.
+        status: SubagentStatus,
+        /// Execution tier (`TierA`, `TierB`, or `TierC`), when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tier: Option<SubagentTier>,
+        /// Parent tool call identifier that spawned this subagent, if any.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_call_id: Option<String>,
+        /// Concise progress or final summary.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
+    /// LLM call telemetry / token accounting update.
+    LlmCall {
+        /// Model used.
+        model: String,
+        /// Time to first token in milliseconds, when measured.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        first_token_ms: Option<u64>,
+        /// Total LLM call duration in milliseconds.
+        duration_ms: u64,
+        /// Stop reason.
+        finish_reason: hrn_kernel::FinishReason,
+        /// Token usage counters.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<hrn_kernel::Usage>,
+        /// Effective model context window size in tokens, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_window: Option<u64>,
+    },
+    /// Active turn completed cleanly.
+    TurnDone {
+        /// Turn identifier.
+        turn_id: String,
+        /// Model used for the turn, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        /// Final assistant message text.
+        text: String,
+        /// Accumulated turn usage, when available.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<hrn_kernel::Usage>,
+        /// Effective model context window size in tokens, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_window: Option<u64>,
+    },
+    /// Active turn failed with a canonical error code (`hrn_kernel::turn_error_code::*`).
+    TurnError {
+        /// Turn identifier.
+        turn_id: String,
+        /// Canonical machine-readable error code.
+        code: String,
+        /// Human-readable error message.
+        message: String,
+    },
+    /// Backend diagnostic notice (including batched stderr ring artifacts or watchdog alerts).
+    Diagnostic {
+        /// Severity level.
+        severity: DiagnosticSeverity,
+        /// Concise diagnostic message.
+        message: String,
+        /// Optional artifact holding batched stderr or verbose diagnostic output.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        artifact: Option<ArtifactRef>,
+    },
+    /// Tab switched live between transports (e.g. `Structured <-> Pty`).
+    TransportSwitched {
+        /// Previous transport.
+        from: TabTransport,
+        /// New transport.
+        to: TabTransport,
+        /// New monotonically incremented transport generation.
+        generation: u64,
+    },
+    /// Forward-compatible catch-all for newer event variants emitted by a newer daemon.
+    #[serde(other)]
+    Unknown,
+}
+
+impl TabEvent {
+    /// Returns `true` for high-frequency live delta variants that bypass `tab_events.sqlite`.
+    #[must_use]
+    pub const fn is_ephemeral(&self) -> bool {
+        matches!(
+            self,
+            Self::ThinkingDelta { .. } | Self::TextDelta { .. } | Self::ToolDelta { .. }
+        )
+    }
+
+    /// Stable low-cardinality event kind tag stored in `tab_events.sqlite`.
+    #[must_use]
+    pub const fn kind_tag(&self) -> &'static str {
+        match self {
+            Self::TurnStart { .. } => "turn_start",
+            Self::ThinkingDelta { .. } => "thinking_delta",
+            Self::TextDelta { .. } => "text_delta",
+            Self::AssistantMessage { .. } => "assistant_message",
+            Self::ToolStart { .. } => "tool_start",
+            Self::ToolDelta { .. } => "tool_delta",
+            Self::ToolDone { .. } => "tool_done",
+            Self::FileDiff { .. } => "file_diff",
+            Self::ApprovalRequested { .. } => "approval_requested",
+            Self::ApprovalResolved { .. } => "approval_resolved",
+            Self::AskRequested { .. } => "ask_requested",
+            Self::AskResolved { .. } => "ask_resolved",
+            Self::TodosUpdated { .. } => "todos_updated",
+            Self::SubagentActivity { .. } => "subagent_activity",
+            Self::LlmCall { .. } => "llm_call",
+            Self::TurnDone { .. } => "turn_done",
+            Self::TurnError { .. } => "turn_error",
+            Self::Diagnostic { .. } => "diagnostic",
+            Self::TransportSwitched { .. } => "transport_switched",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Sequenced envelope emitted on `GET /v1/mux/tabs/{id}/events?after_seq=N`.
+///
+/// `seq` is strictly monotonic per `tab_id` across all `generation`s for persistent events
+/// (`seq >= 1`), and `0` for ephemeral live-only deltas (`ThinkingDelta`, `TextDelta`, `ToolDelta`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabEventEnvelope {
+    /// Owning tab identifier.
+    pub tab_id: String,
+    /// Per-tab monotonic sequence number (`>= 1` persisted, `0` ephemeral live delta).
+    pub seq: u64,
+    /// Transport generation counter incremented on live transport switch.
+    pub generation: u64,
+    /// Unix epoch timestamp in milliseconds.
+    pub timestamp_ms: u64,
+    /// Optional owning turn identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    /// Optional step identifier within the turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    /// Optional child subagent identifier if emitted by a subagent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_id: Option<String>,
+    /// Typed event payload.
+    pub event: TabEvent,
+}
+
+/// Replay backlog + live subscription returned by [`MuxBackend::subscribe_tab_events`].
+pub struct TabEventsAttachment {
+    /// Persisted events with `seq > after_seq` loaded from `tab_events.sqlite`.
+    pub replay: Vec<TabEventEnvelope>,
+    /// Live broadcast stream for this tab only.
+    pub live_rx: broadcast::Receiver<TabEventEnvelope>,
+}
+
+/// Request body for `POST /v1/mux/tabs/{id}/approve`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabApproveRequest {
+    /// Approval prompt identifier from [`TabEvent::ApprovalRequested`].
+    pub id: String,
+    /// Full user approval decision.
+    pub decision: hrn_kernel::ApprovalDecision,
+}
+
+/// Request body for `POST /v1/mux/tabs/{id}/ask`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabAskAnswerRequest {
+    /// Ask prompt identifier from [`TabEvent::AskRequested`].
+    pub id: String,
+    /// Submitted answers payload (`None` cancels/dismisses the prompt).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<serde_json::Value>,
+}
+
+/// Session control command kind sent to `POST /v1/mux/tabs/{id}/command`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum TabSessionActionKind {
+    /// Fork the conversation from an optional node/turn identifier.
+    Fork {
+        /// Optional ancestor node or turn identifier.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_id: Option<String>,
+        /// Optional branch label.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    /// Rewind/rollback the conversation by `turns` or to `target_id`.
+    Rewind {
+        /// Optional target node/turn identifier.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_id: Option<String>,
+        /// Optional number of turns to roll back (default 1 when `target_id` is omitted).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turns: Option<u32>,
+    },
+    /// Trigger explicit context compaction.
+    Compact,
+    /// Change the active model for this tab's structured session.
+    SetModel {
+        /// Target model alias or ID.
+        model: String,
+    },
+    /// Change the active permission mode for this tab's structured session.
+    SetMode {
+        /// Target permission mode (`plan`, `auto`, `yolo`, ...).
+        mode: String,
+    },
+}
+
+/// Request body for `POST /v1/mux/tabs/{id}/command`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabSessionActionRequest {
+    /// Session action to execute.
+    #[serde(flatten)]
+    pub kind: TabSessionActionKind,
+}
+
+/// Request body for `POST /v1/mux/tabs/{id}/switch-transport`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwitchTransportRequest {
+    /// Desired target transport (`Pty` or `Structured { protocol }`).
+    pub transport: TabTransport,
+    /// When `true`, cancels an active turn instead of returning `409 Conflict` if `Working`.
+    #[serde(default)]
+    pub force: bool,
 }
 
 /// Wire snapshot of a top-level `hrn-mux` tab and its flat leaf subagents.
@@ -800,9 +1315,22 @@ pub struct TabDto {
     /// Latest assistant message or status note extracted from hooks/transcripts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_message: Option<String>,
-    /// Structured chat history entries for Mobile PWA `Chat` view.
-    #[serde(default)]
+    /// Structured chat history entries for Mobile PWA `Chat` view (omitted when empty, e.g. on
+    /// `Structured` tabs whose history lives in `tab_events.sqlite`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chat_history: Vec<ChatTurnEntry>,
+    /// Dynamic capabilities of this tab's active backend (`None` on legacy PTY tabs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<BackendCaps>,
+    /// Latest persisted event sequence number in `tab_events.sqlite` (`0` if none).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub last_seq: u64,
+    /// Number of currently unanswered approval prompts on this tab.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub pending_approvals: usize,
+    /// Summary attention state so UI inboxes work without opening per-tab event streams.
+    #[serde(default, skip_serializing_if = "TabAttention::is_none")]
+    pub attention: TabAttention,
     /// Current PTY column count.
     pub cols: u16,
     /// Current PTY row count.
@@ -885,6 +1413,10 @@ pub struct CreateTabRequest {
     /// Start a clean session instead of auto-resuming saved Director/Sub-director history.
     #[serde(default)]
     pub fresh: bool,
+    /// Optional explicit backing transport (`Pty` or `Structured { protocol }`). When omitted, the
+    /// daemon selects the driver's configured default transport.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<TabTransport>,
 }
 
 impl CreateTabRequest {
@@ -907,6 +1439,9 @@ pub struct SendPromptRequest {
     /// Optional orchestrator tab ID to wake once this prompted turn finishes or the tab stops.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_tab_id: Option<String>,
+    /// Optional client-supplied idempotency / optimistic-echo correlation identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_msg_id: Option<String>,
 }
 
 /// Request body for `POST /v1/mux/panes/{pane_id}/input`.
@@ -1613,6 +2148,66 @@ pub trait MuxBackend: Send + Sync + 'static {
     ) -> BoxFuture<Result<()>> {
         Box::pin(async { Ok(()) })
     }
+    /// Subscribe to a tab's typed event stream (`GET /v1/mux/tabs/{id}/events?after_seq=N`).
+    fn subscribe_tab_events(
+        &self,
+        _tab_id: String,
+        _after_seq: u64,
+    ) -> BoxFuture<Result<TabEventsAttachment>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Config(
+                "structured tab events are not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Resolve a pending tool approval prompt on a structured tab.
+    fn approve_tab(&self, _tab_id: String, _req: TabApproveRequest) -> BoxFuture<Result<()>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Config(
+                "structured tab approvals are not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Resolve a pending `ask` form prompt on a structured tab.
+    fn answer_tab_ask(&self, _tab_id: String, _req: TabAskAnswerRequest) -> BoxFuture<Result<()>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Config(
+                "structured tab ask forms are not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Cancel/interrupt the active turn on a structured tab.
+    fn cancel_tab(&self, _tab_id: String) -> BoxFuture<Result<()>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Config(
+                "structured tab cancel is not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Execute a structured session action (`fork`, `rewind`, `compact`, `set_model`, `set_mode`).
+    fn tab_session_action(
+        &self,
+        _tab_id: String,
+        _req: TabSessionActionRequest,
+    ) -> BoxFuture<Result<serde_json::Value>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Config(
+                "structured tab actions are not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Live-switch a tab between transports (`Structured <-> Pty`).
+    fn switch_tab_transport(
+        &self,
+        _tab_id: String,
+        _req: SwitchTransportRequest,
+    ) -> BoxFuture<Result<TabDto>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Config(
+                "live transport switching is not supported by this backend".to_owned(),
+            ))
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1637,6 +2232,10 @@ mod tests {
             transcript_path: None,
             last_message: None,
             chat_history: Vec::new(),
+            capabilities: None,
+            last_seq: 0,
+            pending_approvals: 0,
+            attention: TabAttention::None,
             cols: 120,
             rows: 36,
             created_at_ms: 1,
@@ -1648,10 +2247,15 @@ mod tests {
     }
 
     #[test]
-    fn tab_transport_wire_format_is_backward_compatible_for_pty_and_tagged_for_acp() {
+    fn tab_transport_wire_format_is_backward_compatible_for_pty_and_tagged_for_acp_and_structured()
+    {
         let pty_tab = sample_tab(TabTransport::Pty);
         let pty_val = serde_json::to_value(&pty_tab).expect("serialize pty tab");
         assert!(pty_val.get("transport").is_none());
+        assert!(pty_val.get("chat_history").is_none());
+        assert!(pty_val.get("last_seq").is_none());
+        assert!(pty_val.get("pending_approvals").is_none());
+        assert!(pty_val.get("attention").is_none());
         assert_eq!(pty_tab.display_badge(), "AGY");
 
         let decoded_pty: TabDto = serde_json::from_value(pty_val).expect("deserialize pty tab");
@@ -1672,17 +2276,55 @@ mod tests {
                 client: Some("zed".to_owned())
             }
         );
+
+        let struct_tab = sample_tab(TabTransport::Structured {
+            protocol: StructuredProtocol::CodexAppServer,
+        });
+        let struct_val = serde_json::to_value(&struct_tab).expect("serialize structured tab");
+        assert_eq!(struct_val["transport"]["kind"], "structured");
+        assert_eq!(struct_val["transport"]["protocol"], "codex_app_server");
+        let decoded_struct: TabDto =
+            serde_json::from_value(struct_val).expect("deserialize structured tab");
+        assert_eq!(
+            decoded_struct.transport,
+            TabTransport::Structured {
+                protocol: StructuredProtocol::CodexAppServer
+            }
+        );
     }
 
     #[test]
-    fn forward_compat_unknown_transport_and_mux_event_deserialize_cleanly() {
+    fn forward_compat_unknown_transport_tab_event_and_mux_event_deserialize_cleanly() {
         let mut future_tab = serde_json::to_value(sample_tab(TabTransport::Pty)).expect("json");
         future_tab["transport"] = serde_json::json!({
-            "kind": "structured",
-            "protocol": "codex_app_server"
+            "kind": "quantum_tunnel",
+            "protocol": "v99"
         });
         let decoded_tab: TabDto = serde_json::from_value(future_tab).expect("decode future tab");
         assert_eq!(decoded_tab.transport, TabTransport::Unknown);
+
+        let future_proto: TabTransport = serde_json::from_value(serde_json::json!({
+            "kind": "structured",
+            "protocol": "future_proto_v9"
+        }))
+        .expect("decode future structured protocol");
+        assert_eq!(
+            future_proto,
+            TabTransport::Structured {
+                protocol: StructuredProtocol::Unknown
+            }
+        );
+
+        let future_tab_ev: TabEventEnvelope = serde_json::from_value(serde_json::json!({
+            "tab_id": "tab_1",
+            "seq": 5,
+            "generation": 1,
+            "timestamp_ms": 1000,
+            "turn_id": "turn_1",
+            "event": { "type": "future_widget_event", "foo": 1 }
+        }))
+        .expect("decode future tab event");
+        assert_eq!(future_tab_ev.event, TabEvent::Unknown);
 
         let future_event = serde_json::json!({
             "seq": 99,

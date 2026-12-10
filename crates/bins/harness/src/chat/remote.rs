@@ -121,7 +121,8 @@ impl RemoteLiveHub {
         if let Some(ok) = approved {
             let ev = AgentEvent::ApprovalResolved {
                 id: call_id.to_owned(),
-                approved: ok,
+                decision: hrn_kernel::ApprovalDecision::from_bool(ok),
+                resolved_by: Some("user".to_owned()),
             };
             self.publish(&sid, ev.clone());
             self.broadcast_to_collab(&ev);
@@ -136,7 +137,7 @@ impl RemoteLiveHub {
         approved: bool,
         always: bool,
     ) -> Result<()> {
-        let Some((request, accepted)) = self
+        let Some((request, decision)) = self
             .prompts
             .resolve_approval_mobile(call_id, approved, always)
         else {
@@ -149,7 +150,8 @@ impl RemoteLiveHub {
         };
         let ev = AgentEvent::ApprovalResolved {
             id: call_id.to_owned(),
-            approved: accepted,
+            decision,
+            resolved_by: Some("mobile".to_owned()),
         };
         self.publish(&sid, ev.clone());
         self.broadcast_to_collab(&ev);

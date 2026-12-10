@@ -49,10 +49,7 @@ impl ConsoleSink {
     fn handle_json(&self, event: &AgentEvent) {
         if matches!(
             event,
-            AgentEvent::ApprovalResolved {
-                approved: false,
-                ..
-            }
+            AgentEvent::ApprovalResolved { decision, .. } if !decision.is_approved()
         ) {
             self.refused.fetch_add(1, Ordering::Relaxed);
         }
@@ -98,8 +95,8 @@ impl ConsoleSink {
                     short(&request.summary, 140)
                 ));
             }
-            AgentEvent::ApprovalResolved { approved, .. } => {
-                if approved {
+            AgentEvent::ApprovalResolved { decision, .. } => {
+                if decision.is_approved() {
                     err_line("  approved");
                 } else {
                     self.refused.fetch_add(1, Ordering::Relaxed);

@@ -111,20 +111,19 @@ impl PendingPrompts {
     }
 
     /// Resolve a pending approval using mobile `(approved, always)` semantics, returning the
-    /// removed [`ApprovalRequest`] and effective boolean acceptance.
+    /// removed [`ApprovalRequest`] and effective [`ApprovalDecision`].
     pub(crate) fn resolve_approval_mobile(
         &self,
         call_id: &str,
         approved: bool,
         always: bool,
-    ) -> Option<(ApprovalRequest, bool)> {
+    ) -> Option<(ApprovalRequest, ApprovalDecision)> {
         let (req, reply) = self.take_approval(call_id)?;
         let decision = approval_decision_from_mobile(&req, approved, always);
-        let accepted = decision.is_approved();
         if let Some(tx) = lock_unpoisoned(&reply).take() {
-            let _ = tx.send(decision);
+            let _ = tx.send(decision.clone());
         }
-        Some((req, accepted))
+        Some((req, decision))
     }
 
     /// Register a pending `ask` form prompt with a first-responder-wins reply slot.
@@ -446,7 +445,7 @@ impl SessionHub {
     /// [`AgentEvent::ApprovalResolved`].
     pub(crate) fn approve_mobile(&self, session_id: &str, req: MobileApproveRequest) -> Result<()> {
         let chan = self.channel(session_id);
-        let Some((_, accepted)) =
+        let Some((_, decision)) =
             chan.prompts
                 .resolve_approval_mobile(&req.call_id, req.approved, req.always)
         else {
@@ -459,7 +458,8 @@ impl SessionHub {
             session_id,
             AgentEvent::ApprovalResolved {
                 id: req.call_id,
-                approved: accepted,
+                decision,
+                resolved_by: Some("mobile".to_owned()),
             },
         );
         Ok(())
@@ -477,6 +477,14 @@ impl SessionHub {
             .resolve_ask_answers(&req.id, &req.answers)
             .is_some()
         {
+            chan.publish(
+                session_id,
+                AgentEvent::AskResolved {
+                    id: req.id.clone(),
+                    answered: true,
+                    resolved_by: Some("mobile".to_owned()),
+                },
+            );
             Ok(())
         } else {
             Err(HrnError::Tool(format!(
@@ -538,6 +546,7 @@ mod tests {
         ApprovalRequest {
             id: id.to_owned(),
             session_id: "s1".to_owned(),
+            call_id: Some(id.to_owned()),
             tool_name: "bash".to_owned(),
             summary: "cargo test".to_owned(),
             diff: None,
@@ -545,6 +554,7 @@ mod tests {
             targets: Vec::new(),
             choices: vec![ApprovalGrantScope::Once, ApprovalGrantScope::ToolSession],
             tier: None,
+            expires_at_ms: None,
         }
     }
 
@@ -601,7 +611,7 @@ mod tests {
         let ev2 = rx.recv().await.expect("ev2");
         assert!(matches!(
             ev2.event,
-            AgentEvent::ApprovalResolved { approved: true, .. }
+            AgentEvent::ApprovalResolved { ref decision, .. } if decision.is_approved()
         ));
         assert_eq!(
             pending_apr.await.expect("decision"),

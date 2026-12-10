@@ -165,6 +165,114 @@ fn build_tab_tool_registry(full: &ToolRegistry, read_only: bool) -> ToolRegistry
     reg
 }
 
+/// Build the narrowed MCP-only registry for `hrn acp-worker --mcp=daemon` over `HRN_TOOL_SOCK`.
+///
+/// Built strictly on top of [`build_tab_tool_registry`]:
+/// - Read-only tabs (`read_only == true`) only see read-only `mcp__*` tools (mutating MCP tools
+///   are never listed or callable).
+/// - Write-capable tabs (`read_only == false`) see all `mcp__*` tools (never built-in `edit`,
+///   `write`, or `bash`), with approval executed once inside the ACP worker before dialing.
+fn build_tab_mcp_registry(full: &ToolRegistry, read_only: bool) -> ToolRegistry {
+    let tab_reg = build_tab_tool_registry(full, read_only);
+    let mut mcp = ToolRegistry::new();
+    for name in tab_reg.names() {
+        if name.starts_with("mcp__")
+            && let Some(tool) = tab_reg.get(&name)
+        {
+            mcp.register(tool);
+        }
+    }
+    if !read_only {
+        for name in full.names() {
+            if name.starts_with("mcp__")
+                && mcp.get(&name).is_none()
+                && let Some(tool) = full.get(&name)
+            {
+                mcp.register(tool);
+            }
+        }
+    }
+    mcp
+}
+
+async fn handle_mcp_proxy_request(
+    current: AgentRuntime,
+    cid: &str,
+    default_cwd: PathBuf,
+    read_only: bool,
+    mode: &str,
+    line: &Value,
+    cancel: CancelFlag,
+) -> Reply {
+    let mcp_reg = build_tab_mcp_registry(current.tools(), read_only);
+    if mode == "mcp_list" {
+        let mut items: Vec<Value> = mcp_reg
+            .specs()
+            .into_iter()
+            .filter_map(|spec| {
+                let tool = mcp_reg.get(&spec.name)?;
+                Some(serde_json::json!({
+                    "name": spec.name,
+                    "description": spec.description,
+                    "parameters": spec.parameters,
+                    "mutating": !matches!(tool.effect(), ToolEffect::ReadOnly),
+                }))
+            })
+            .collect();
+        items.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        return match serde_json::to_vec(&items) {
+            Ok(stdout) => Reply {
+                code: 0,
+                stdout,
+                stderr: Vec::new(),
+            },
+            Err(err) => Reply::err(1, format!("serialize mcp_list: {err}\n")),
+        };
+    }
+
+    let name = line.get("tool").and_then(Value::as_str).unwrap_or("");
+    if !name.starts_with("mcp__") || mcp_reg.get(name).is_none() {
+        return Reply::err(
+            2,
+            format!("hrn mcp proxy: `{name}` is not permitted for this tab\n"),
+        );
+    }
+    let args = line
+        .get("args")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let call_cwd = line
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or(default_cwd);
+    let perm = if read_only {
+        PermissionMode::Plan
+    } else {
+        PermissionMode::Yolo
+    };
+    let runtime = current.with_tools(mcp_reg);
+    let session_id = format!("mux-mcp-{cid}");
+    let output = runtime
+        .call_tool_gated(&session_id, &call_cwd, perm, name, args, cancel)
+        .await
+        .unwrap_or_else(|err| ToolOutput::err(err.to_string()));
+    let payload = serde_json::json!({
+        "content": output.content,
+        "is_error": output.is_error,
+        "notice": output.notice,
+    });
+    match serde_json::to_vec(&payload) {
+        Ok(stdout) => Reply {
+            code: u8::from(output.is_error),
+            stdout,
+            stderr: Vec::new(),
+        },
+        Err(err) => Reply::err(1, format!("serialize mcp_call output: {err}\n")),
+    }
+}
+
 /// `read` wrapper that delegates web URLs to the registered `read` tool and reads local files /
 /// internal URLs with `hashline_anchors = false`.
 struct PlainReadTool {
@@ -311,12 +419,18 @@ async fn answer_request(
         return Reply::err(2, "hrn tool: missing or invalid token\n");
     };
     // Read the latest shared `AgentRuntime` so tabs created before async MCP warmup still observe
-    // warmed-up MCP tools on subsequent `hrn tool` calls.
+    // warmed-up MCP tools on subsequent `hrn tool` and `--mcp=daemon` proxy calls.
+    let current = shared_runtime
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(mode) = line.get("mode").and_then(Value::as_str)
+        && matches!(mode, "mcp_list" | "mcp_call")
+    {
+        return handle_mcp_proxy_request(current, &cid, default_cwd, read_only, mode, line, cancel)
+            .await;
+    }
     let runtime = {
-        let current = shared_runtime
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
         let tools = build_tab_tool_registry(current.tools(), read_only);
         current.with_tools(tools)
     };
@@ -677,6 +791,95 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&after.stdout)
         );
+
+        rt.shutdown_background();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_proxy_mode_enforces_per_tab_read_only_scope_and_blocks_non_mcp_tools() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let dir = std::env::temp_dir().join(format!("hrn-tool-bridge-p02-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let mut tools = make_runtime().tools().clone();
+        tools.register(Arc::new(StubTool {
+            name: "mcp__docs__read",
+            effect: ToolEffect::ReadOnly,
+            reply: "ro-doc",
+        }));
+        tools.register(Arc::new(StubTool {
+            name: "mcp__gh__create_issue",
+            effect: ToolEffect::Mutating,
+            reply: "created-issue",
+        }));
+        let shared = Arc::new(RwLock::new(make_runtime().with_tools(tools)));
+        let bridge =
+            rt.block_on(async { MuxToolBridge::start(Arc::clone(&shared)).expect("bridge") });
+        let rw = bridge
+            .publish_tab("tab_rw", dir.clone(), false)
+            .expect("publish rw");
+        let ro = bridge
+            .publish_tab("tab_ro", dir.clone(), true)
+            .expect("publish ro");
+
+        let call_raw = |sock: &str, mut body: Value| -> Reply {
+            let parts: Vec<&str> = sock.splitn(3, ':').collect();
+            let [port, tok, cid] = parts.as_slice() else {
+                panic!("bad sock");
+            };
+            let addr: SocketAddr = format!("127.0.0.1:{port}").parse().expect("addr");
+            body["token"] = json!(tok);
+            body["cid_str"] = json!(cid);
+            body["cwd"] = json!(dir.to_string_lossy());
+            call_bridge(addr, &body.to_string()).expect("call_bridge")
+        };
+
+        // RO tab only sees read-only MCP tool and cannot call mutating MCP tool.
+        let readonly_list = call_raw(ro.sock(), json!({ "mode": "mcp_list" }));
+        assert_eq!(readonly_list.code, 0);
+        let readonly_items: Vec<Value> =
+            serde_json::from_slice(&readonly_list.stdout).expect("parse ro list");
+        assert_eq!(readonly_items.len(), 1);
+        assert_eq!(readonly_items[0]["name"], "mcp__docs__read");
+        assert_eq!(readonly_items[0]["mutating"], false);
+
+        let readonly_mut_resp = call_raw(
+            ro.sock(),
+            json!({ "mode": "mcp_call", "tool": "mcp__gh__create_issue", "args": {} }),
+        );
+        assert_eq!(
+            readonly_mut_resp.code, 2,
+            "RO tab must refuse mutating MCP tool"
+        );
+
+        // RW tab sees both MCP tools, executes mutating MCP, and still blocks built-in `bash`.
+        let writable_list = call_raw(rw.sock(), json!({ "mode": "mcp_list" }));
+        assert_eq!(writable_list.code, 0);
+        let writable_items: Vec<Value> =
+            serde_json::from_slice(&writable_list.stdout).expect("parse rw list");
+        assert_eq!(writable_items.len(), 2);
+
+        let writable_mut_resp = call_raw(
+            rw.sock(),
+            json!({ "mode": "mcp_call", "tool": "mcp__gh__create_issue", "args": {} }),
+        );
+        assert_eq!(writable_mut_resp.code, 0);
+        let parsed_out: Value =
+            serde_json::from_slice(&writable_mut_resp.stdout).expect("parse mcp_call");
+        assert_eq!(parsed_out["content"], "created-issue");
+        assert_eq!(parsed_out["is_error"], false);
+
+        let rw_bash = call_raw(
+            rw.sock(),
+            json!({ "mode": "mcp_call", "tool": "bash", "args": {} }),
+        );
+        assert_eq!(rw_bash.code, 2, "mcp_call must never expose built-in bash");
 
         rt.shutdown_background();
         let _ = std::fs::remove_dir_all(&dir);

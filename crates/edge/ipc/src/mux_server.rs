@@ -4,13 +4,15 @@
 use crate::auth::ct_eq;
 use crate::http_util::{
     HeaderProfile, RespBody, SseOptions, err_to_response, extract_bearer, extract_query_param,
-    json_error, json_ok, read_json, sse_stream_response, upgrade_websocket,
+    json_error, json_ok, read_json, sse_stream_response, sse_stream_response_with_replay,
+    upgrade_websocket,
 };
 use crate::mux_protocol::{
     AcpBridgeEvent, AcpBridgeRegister, AcpDaemonMessage, CreateTabRequest, CreateWorkspaceRequest,
     HookIngestBody, MuxBackend, MuxConfigDto, MuxPtyAttachment, PtyInputRequest, PtyResizeRequest,
     PtyWsControl, RenameTabRequest, RenameWorkspaceRequest, RestartTabRequest, RestartTabsRequest,
-    SendPromptRequest, SubBatchRequest, SubSpawnRequest, SubWaitRequest, WaitTabsRequest,
+    SendPromptRequest, SubBatchRequest, SubSpawnRequest, SubWaitRequest, SwitchTransportRequest,
+    TabApproveRequest, TabAskAnswerRequest, TabSessionActionRequest, WaitTabsRequest,
 };
 use crate::protocol::OkResponse;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -490,6 +492,10 @@ async fn handle_mux_pane_request(
 }
 
 /// Handle admin-authenticated `/v1/mux/*` routes (workspaces, tabs, panes, SSE events, PTY WS).
+#[expect(
+    clippy::too_many_lines,
+    reason = "centralized HTTP route dispatch table for admin mux endpoints"
+)]
 pub(crate) async fn handle_mux_admin_request(
     mux: &Arc<dyn MuxBackend>,
     shutdown_rx: &watch::Receiver<bool>,
@@ -572,6 +578,25 @@ pub(crate) async fn handle_mux_admin_request(
                 Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
             }
         }
+        (&Method::GET, ["v1", "mux", "tabs", id, "events"]) => {
+            handle_tab_events_sse(mux, shutdown_rx, id, &req).await
+        }
+        (&Method::POST, ["v1", "mux", "tabs", id, "approve"]) => {
+            handle_tab_approve(mux, id, req).await
+        }
+        (&Method::POST, ["v1", "mux", "tabs", id, "ask"]) => handle_tab_ask(mux, id, req).await,
+        (&Method::POST, ["v1", "mux", "tabs", id, "cancel"]) => {
+            match mux.cancel_tab((*id).to_owned()).await {
+                Ok(()) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &OkResponse { ok: true }),
+                Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+            }
+        }
+        (&Method::POST, ["v1", "mux", "tabs", id, "command"]) => {
+            handle_tab_command(mux, id, req).await
+        }
+        (&Method::POST, ["v1", "mux", "tabs", id, "switch-transport"]) => {
+            handle_tab_switch_transport(mux, id, req).await
+        }
         (&Method::GET, ["v1", "mux", "acp", "bridge"]) => {
             upgrade_and_bridge_acp_ws(Arc::clone(mux), req, LOOPBACK_PROFILE, shutdown_rx.clone())
         }
@@ -589,6 +614,99 @@ pub(crate) async fn handle_mux_admin_request(
             Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
         },
         _ => json_error(LOOPBACK_PROFILE, StatusCode::NOT_FOUND, "unknown mux route"),
+    }
+}
+
+async fn handle_tab_events_sse(
+    mux: &Arc<dyn MuxBackend>,
+    shutdown_rx: &watch::Receiver<bool>,
+    tab_id: &str,
+    req: &Request<Incoming>,
+) -> Response<RespBody> {
+    let query_after = extract_query_param(req.uri().query(), "after_seq")
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    let header_after = req
+        .headers()
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    let after_seq = query_after.or(header_after).unwrap_or(0);
+    match mux.subscribe_tab_events(tab_id.to_owned(), after_seq).await {
+        Ok(att) => sse_stream_response_with_replay(
+            att.replay,
+            att.live_rx,
+            SseOptions {
+                event_name: "tab",
+                keepalive: Some(std::time::Duration::from_secs(15)),
+                shutdown_rx: Some(shutdown_rx.clone()),
+                profile: LOOPBACK_PROFILE,
+            },
+            |env| env.seq,
+        ),
+        Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+    }
+}
+
+async fn handle_tab_approve(
+    mux: &Arc<dyn MuxBackend>,
+    tab_id: &str,
+    req: Request<Incoming>,
+) -> Response<RespBody> {
+    match read_json::<TabApproveRequest>(req, LOOPBACK_PROFILE).await {
+        Ok(body) => match mux.approve_tab(tab_id.to_owned(), body).await {
+            Ok(()) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &OkResponse { ok: true }),
+            Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+        },
+        Err(resp) => *resp,
+    }
+}
+
+async fn handle_tab_ask(
+    mux: &Arc<dyn MuxBackend>,
+    tab_id: &str,
+    req: Request<Incoming>,
+) -> Response<RespBody> {
+    match read_json::<TabAskAnswerRequest>(req, LOOPBACK_PROFILE).await {
+        Ok(body) => match mux.answer_tab_ask(tab_id.to_owned(), body).await {
+            Ok(()) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &OkResponse { ok: true }),
+            Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+        },
+        Err(resp) => *resp,
+    }
+}
+
+async fn handle_tab_command(
+    mux: &Arc<dyn MuxBackend>,
+    tab_id: &str,
+    req: Request<Incoming>,
+) -> Response<RespBody> {
+    match read_json::<TabSessionActionRequest>(req, LOOPBACK_PROFILE).await {
+        Ok(body) => match mux.tab_session_action(tab_id.to_owned(), body).await {
+            Ok(val) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &val),
+            Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+        },
+        Err(resp) => *resp,
+    }
+}
+
+async fn handle_tab_switch_transport(
+    mux: &Arc<dyn MuxBackend>,
+    tab_id: &str,
+    req: Request<Incoming>,
+) -> Response<RespBody> {
+    match read_json::<SwitchTransportRequest>(req, LOOPBACK_PROFILE).await {
+        Ok(body) => match mux.switch_tab_transport(tab_id.to_owned(), body).await {
+            Ok(tab) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &tab),
+            Err(err) => {
+                let msg = err.to_string();
+                if msg.starts_with("conflict:") || msg.contains("conflict:") {
+                    json_error(LOOPBACK_PROFILE, StatusCode::CONFLICT, &msg)
+                } else {
+                    err_to_response(LOOPBACK_PROFILE, &err)
+                }
+            }
+        },
+        Err(resp) => *resp,
     }
 }
 

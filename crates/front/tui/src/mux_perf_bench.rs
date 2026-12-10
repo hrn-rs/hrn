@@ -109,6 +109,10 @@ fn report_throughput(name: &str, bytes: usize, elapsed: Duration) {
     eprintln!("[bench] {name:<44} {mib:5.2} MiB in {ms:7.2} ms  ({mib_s:7.1} MiB/s)");
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "benchmark fixture builder populating multi-workspace realistic TUI state"
+)]
 fn build_realistic_state(cols: u16, rows: u16, dense_screen: bool) -> MuxAppState {
     let backend = NoopBackend;
     let mut state = MuxAppState::new(PathBuf::from("C:/work/harness"), cols, rows);
@@ -178,6 +182,10 @@ fn build_realistic_state(cols: u16, rows: u16, dense_screen: bool) -> MuxAppStat
             transcript_path: None,
             last_message: Some("Ready for input".to_owned()),
             chat_history: chat_history.clone(),
+            capabilities: None,
+            last_seq: 0,
+            pending_approvals: 0,
+            attention: hrn_edge_ipc::TabAttention::None,
             cols: state.pane_cols,
             rows: state.pane_rows,
             created_at_ms: 1_700_000_000_000,

@@ -8,8 +8,8 @@ use crate::mux_protocol::{
     MAX_WAIT_TIMEOUT_SECS, MuxConfigDto, MuxEventEnvelope, PaneSnapshotDto, PruneTabsResponse,
     PtyInputRequest, PtyResizeRequest, PtyWsControl, RenameTabRequest, RenameWorkspaceRequest,
     RestartTabRequest, RestartTabsRequest, RestartTabsResponse, SendPromptRequest, SubBatchRequest,
-    SubResultDto, SubSpawnRequest, SubWaitRequest, SubagentPaneDto, TabDto, WaitTabsRequest,
-    WaitTabsResponse, WorkspaceDto,
+    SubResultDto, SubSpawnRequest, SubWaitRequest, SubagentPaneDto, TabDto, TabEventEnvelope,
+    WaitTabsRequest, WaitTabsResponse, WorkspaceDto,
 };
 use crate::protocol::OkResponse;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -76,6 +76,55 @@ impl MuxEventStream {
                     for sse in self.parser.finish() {
                         if !sse.data.trim().is_empty()
                             && let Ok(ev) = serde_json::from_str::<MuxEventEnvelope>(&sse.data)
+                        {
+                            self.pending.push_back(ev);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Streaming SSE subscriber yielding [`TabEventEnvelope`]s from
+/// `GET /v1/mux/tabs/{id}/events?after_seq=N`.
+pub struct TabEventStream {
+    body: Incoming,
+    parser: SseParser,
+    pending: VecDeque<TabEventEnvelope>,
+    eof: bool,
+}
+
+impl TabEventStream {
+    /// Receive the next [`TabEventEnvelope`], or `Ok(None)` when the SSE stream closes cleanly.
+    pub async fn next_event(&mut self) -> Result<Option<TabEventEnvelope>> {
+        loop {
+            if let Some(ev) = self.pending.pop_front() {
+                return Ok(Some(ev));
+            }
+            if self.eof {
+                return Ok(None);
+            }
+            match self.body.frame().await {
+                Some(Ok(frame)) => {
+                    if let Some(data) = frame.data_ref() {
+                        for sse in self.parser.push(data) {
+                            if !sse.data.trim().is_empty()
+                                && let Ok(ev) = serde_json::from_str::<TabEventEnvelope>(&sse.data)
+                            {
+                                self.pending.push_back(ev);
+                            }
+                        }
+                    }
+                }
+                Some(Err(err)) => {
+                    return Err(HrnError::Io(format!("tab SSE stream error: {err}")));
+                }
+                None => {
+                    self.eof = true;
+                    for sse in self.parser.finish() {
+                        if !sse.data.trim().is_empty()
+                            && let Ok(ev) = serde_json::from_str::<TabEventEnvelope>(&sse.data)
                         {
                             self.pending.push_back(ev);
                         }
@@ -249,6 +298,7 @@ impl IpcClient {
             &SendPromptRequest {
                 prompt,
                 notify_tab_id: None,
+                client_msg_id: None,
             },
         )
         .await
@@ -442,6 +492,7 @@ impl IpcClient {
             &SendPromptRequest {
                 prompt,
                 notify_tab_id: None,
+                client_msg_id: None,
             },
         )
         .await
@@ -457,6 +508,78 @@ impl IpcClient {
             )
             .await?;
         Ok(())
+    }
+
+    /// Resolve a pending tool approval on a structured tab (`POST /v1/mux/tabs/{id}/approve`).
+    pub async fn approve_tab(
+        &self,
+        tab_id: &str,
+        req: &crate::mux_protocol::TabApproveRequest,
+    ) -> Result<()> {
+        let _: OkResponse = self
+            .request_json(
+                Method::POST,
+                &format!("/v1/mux/tabs/{tab_id}/approve"),
+                Some(req),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Resolve a pending `ask` form on a structured tab (`POST /v1/mux/tabs/{id}/ask`).
+    pub async fn answer_tab_ask(
+        &self,
+        tab_id: &str,
+        req: &crate::mux_protocol::TabAskAnswerRequest,
+    ) -> Result<()> {
+        let _: OkResponse = self
+            .request_json(
+                Method::POST,
+                &format!("/v1/mux/tabs/{tab_id}/ask"),
+                Some(req),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Cancel an active turn on a structured tab (`POST /v1/mux/tabs/{id}/cancel`).
+    pub async fn cancel_tab(&self, tab_id: &str) -> Result<()> {
+        let _: OkResponse = self
+            .request_json(
+                Method::POST,
+                &format!("/v1/mux/tabs/{tab_id}/cancel"),
+                Option::<&()>::None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Invoke a session action (`fork`, `rewind`, `compact`, `set_model`, `set_mode`) on a tab.
+    pub async fn tab_session_action(
+        &self,
+        tab_id: &str,
+        req: &crate::mux_protocol::TabSessionActionRequest,
+    ) -> Result<serde_json::Value> {
+        self.request_json(
+            Method::POST,
+            &format!("/v1/mux/tabs/{tab_id}/command"),
+            Some(req),
+        )
+        .await
+    }
+
+    /// Switch a tab's backing transport live (`POST /v1/mux/tabs/{id}/switch-transport`).
+    pub async fn switch_tab_transport(
+        &self,
+        tab_id: &str,
+        req: &crate::mux_protocol::SwitchTransportRequest,
+    ) -> Result<TabDto> {
+        self.request_json(
+            Method::POST,
+            &format!("/v1/mux/tabs/{tab_id}/switch-transport"),
+            Some(req),
+        )
+        .await
     }
 
     /// Close `tab_id` and terminate its `ProcessJob` (`POST /v1/mux/tabs/{id}/close`).
@@ -549,6 +672,25 @@ impl IpcClient {
             return Err(parse_error_response(resp).await);
         }
         Ok(MuxEventStream {
+            body: resp.into_body(),
+            parser: SseParser::default(),
+            pending: VecDeque::new(),
+            eof: false,
+        })
+    }
+
+    /// Subscribe to a tab's typed event stream (`GET /v1/mux/tabs/{id}/events?after_seq=N`).
+    pub async fn subscribe_tab_events(
+        &self,
+        tab_id: &str,
+        after_seq: u64,
+    ) -> Result<TabEventStream> {
+        let path = format!("/v1/mux/tabs/{tab_id}/events?after_seq={after_seq}");
+        let resp = self.send_raw(Method::GET, &path, Bytes::new()).await?;
+        if !resp.status().is_success() {
+            return Err(parse_error_response(resp).await);
+        }
+        Ok(TabEventStream {
             body: resp.into_body(),
             parser: SseParser::default(),
             pending: VecDeque::new(),

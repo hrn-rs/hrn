@@ -44,6 +44,7 @@ fn req(choices: Vec<ApprovalGrantScope>) -> ApprovalRequest {
     ApprovalRequest {
         id: "call-1".to_owned(),
         session_id: "s1".to_owned(),
+        call_id: Some("call-1".to_owned()),
         tool_name: "bash".to_owned(),
         summary: "git status".to_owned(),
         diff: None,
@@ -51,6 +52,7 @@ fn req(choices: Vec<ApprovalGrantScope>) -> ApprovalRequest {
         targets: Vec::new(),
         choices,
         tier: None,
+        expires_at_ms: None,
     }
 }
 

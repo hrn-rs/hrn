@@ -375,6 +375,9 @@ pub(crate) struct MuxNewArgs {
     /// Optional model alias or override passed to the agent CLI.
     #[arg(long)]
     pub(crate) model: Option<String>,
+    /// Optional transport override (`auto`, `pty`, or `structured`).
+    #[arg(long, value_name = "MODE")]
+    pub(crate) transport: Option<String>,
     /// Optional native CLI session/conversation ID to resume (`--resume` / `codex resume`).
     #[arg(long, value_name = "SESSION_ID")]
     pub(crate) resume: Option<String>,
