@@ -1,0 +1,330 @@
+//! Structured protocol tab runtime and backend factory (`HrnAcp`, `CodexAppServer`, and
+//! W4 backends `ClaudeStreamJson` / `AgyAcp`).
+
+use crate::drivers::resolve_native_codex_binary;
+use crate::host::MuxHost;
+use hrn_agents::{
+    AgentSession, AgentSessionUpdate, CodexAppServerLaunchConfig, CodexAppServerSession,
+    HrnAcpLaunchConfig, HrnAcpSession,
+};
+use hrn_edge_ipc::{
+    AgentDriverKind, StructuredProtocol, TabAttention, TabEvent, TabEventEnvelope, TabStatus,
+    TabTransport,
+};
+use hrn_edge_proc::{ProcessJob, resolve_on_path};
+use hrn_edge_rt::lock_unpoisoned;
+use hrn_kernel::{ApprovalRequest, AskRequest, HrnError, Result};
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{broadcast, mpsc};
+
+/// Per-tab live broadcast capacity for typed [`TabEventEnvelope`] streams (isolated from the
+/// global 512-slot `MuxEvent` bus so streaming deltas never cause global lag).
+pub(crate) const TAB_EVENT_LIVE_CAPACITY: usize = 512;
+
+/// Default auto-deny timeout for unanswered approvals when zero UI subscribers are attached to
+/// a tab's event stream (15 minutes; override with `HRN_APPROVAL_TIMEOUT_SECS`).
+const DEFAULT_UNATTACHED_APPROVAL_TIMEOUT_SECS: u64 = 15 * 60;
+
+/// Maximum remembered `client_msg_id` entries per tab for optimistic-send idempotency.
+const MAX_SEEN_CLIENT_MSG_IDS: usize = 64;
+
+/// Runtime state attached to a `TabBacking::Structured` tab.
+pub(crate) struct StructuredTabRuntime {
+    pub(crate) session: Arc<dyn AgentSession>,
+    pub(crate) live_tx: broadcast::Sender<TabEventEnvelope>,
+    pub(crate) generation: AtomicU64,
+    pub(crate) text_buf: Mutex<String>,
+    pub(crate) thinking_buf: Mutex<String>,
+    pub(crate) pending_approvals: Mutex<HashMap<String, ApprovalRequest>>,
+    pub(crate) pending_asks: Mutex<HashMap<String, AskRequest>>,
+    pub(crate) seen_client_msg_ids: Mutex<VecDeque<String>>,
+}
+
+impl StructuredTabRuntime {
+    /// Construct runtime state for a newly spawned [`AgentSession`] at `generation`.
+    pub(crate) fn new(session: Arc<dyn AgentSession>, generation: u64) -> Self {
+        let (live_tx, _) = broadcast::channel(TAB_EVENT_LIVE_CAPACITY);
+        Self {
+            session,
+            live_tx,
+            generation: AtomicU64::new(generation),
+            text_buf: Mutex::new(String::new()),
+            thinking_buf: Mutex::new(String::new()),
+            pending_approvals: Mutex::new(HashMap::new()),
+            pending_asks: Mutex::new(HashMap::new()),
+            seen_client_msg_ids: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    /// Current transport generation counter.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Check & record a client-supplied idempotency key; returns `true` if already seen.
+    pub(crate) fn record_client_msg_id(&self, id: &str) -> bool {
+        let mut seen = lock_unpoisoned(&self.seen_client_msg_ids);
+        if seen.iter().any(|existing| existing == id) {
+            return true;
+        }
+        if seen.len() >= MAX_SEEN_CLIENT_MSG_IDS {
+            seen.pop_front();
+        }
+        seen.push_back(id.to_owned());
+        false
+    }
+
+    /// Number of currently unanswered approval prompts.
+    pub(crate) fn pending_approval_count(&self) -> usize {
+        lock_unpoisoned(&self.pending_approvals).len()
+    }
+
+    /// Record a newly arrived approval prompt.
+    pub(crate) fn insert_pending_approval(&self, req: ApprovalRequest) {
+        lock_unpoisoned(&self.pending_approvals).insert(req.id.clone(), req);
+    }
+
+    /// Remove an answered/cancelled approval prompt.
+    pub(crate) fn remove_pending_approval(&self, id: &str) -> bool {
+        lock_unpoisoned(&self.pending_approvals)
+            .remove(id)
+            .is_some()
+    }
+
+    /// Check whether an approval prompt `id` is still unanswered.
+    pub(crate) fn is_approval_pending(&self, id: &str) -> bool {
+        lock_unpoisoned(&self.pending_approvals).contains_key(id)
+    }
+
+    /// Number of currently unanswered `ask` prompts.
+    pub(crate) fn pending_ask_count(&self) -> usize {
+        lock_unpoisoned(&self.pending_asks).len()
+    }
+
+    /// Record a newly arrived `ask` prompt.
+    pub(crate) fn insert_pending_ask(&self, req: AskRequest) {
+        lock_unpoisoned(&self.pending_asks).insert(req.id.clone(), req);
+    }
+
+    /// Remove an answered/cancelled `ask` prompt.
+    pub(crate) fn remove_pending_ask(&self, id: &str) -> bool {
+        lock_unpoisoned(&self.pending_asks).remove(id).is_some()
+    }
+
+    /// Derive the summary [`TabAttention`] indicator for `TabDto` / Inbox views.
+    pub(crate) fn compute_attention(&self, status: TabStatus, stalled: bool) -> TabAttention {
+        if self.pending_approval_count() > 0 {
+            TabAttention::Approval
+        } else if self.pending_ask_count() > 0 {
+            TabAttention::Ask
+        } else if status == TabStatus::Error {
+            TabAttention::Error
+        } else if stalled {
+            TabAttention::Stalled
+        } else {
+            TabAttention::None
+        }
+    }
+
+    /// Append a live text delta into the in-progress assistant prose buffer.
+    pub(crate) fn push_text_delta(&self, delta: &str) {
+        lock_unpoisoned(&self.text_buf).push_str(delta);
+    }
+
+    /// Append a live thinking delta into the in-progress reasoning buffer.
+    pub(crate) fn push_thinking_delta(&self, delta: &str) {
+        lock_unpoisoned(&self.thinking_buf).push_str(delta);
+    }
+
+    /// Whether any live UI client is currently subscribed to this tab's SSE event stream.
+    pub(crate) fn has_live_subscribers(&self) -> bool {
+        self.live_tx.receiver_count() > 0
+    }
+
+    /// Take any accumulated streaming assistant prose/thinking buffers for block persistence.
+    pub(crate) fn take_accumulated_assistant_block(&self) -> Option<(String, Option<String>)> {
+        let text = std::mem::take(&mut *lock_unpoisoned(&self.text_buf));
+        let thinking = std::mem::take(&mut *lock_unpoisoned(&self.thinking_buf));
+        if text.trim().is_empty() && thinking.trim().is_empty() {
+            return None;
+        }
+        let thinking_opt = (!thinking.trim().is_empty()).then_some(thinking);
+        Some((text, thinking_opt))
+    }
+}
+
+/// Configured auto-deny deadline for unanswered approvals when no UI subscriber is attached.
+pub(crate) fn unattached_approval_timeout() -> Duration {
+    let secs = std::env::var("HRN_APPROVAL_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(DEFAULT_UNATTACHED_APPROVAL_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
+
+/// Default [`TabTransport`] when `CreateTabRequest.transport` is `None`.
+///
+/// - `Codex` defaults to `Structured { CodexAppServer }` (verified by P0-1; falls back cleanly to
+///   `Pty` if schema probe or launch fails).
+/// - `Hrn`, `Claude`, `Agy`, and `Shell` default to `Pty` unless explicitly requested with
+///   `transport: Some(TabTransport::Structured { .. })` (preserving interactive `ConPTY` TUI
+///   compatibility prior to W5's native structured UI composer).
+#[must_use]
+pub(crate) const fn default_transport_for_driver(driver: AgentDriverKind) -> TabTransport {
+    match driver {
+        AgentDriverKind::Codex => TabTransport::Structured {
+            protocol: StructuredProtocol::CodexAppServer,
+        },
+        AgentDriverKind::Hrn
+        | AgentDriverKind::Claude
+        | AgentDriverKind::Agy
+        | AgentDriverKind::Shell => TabTransport::Pty,
+    }
+}
+
+/// Parameters required to spawn a structured agent backend inside a tab's [`ProcessJob`].
+pub(crate) struct StructuredSpawnSpec<'a> {
+    pub(crate) worker_id: u64,
+    pub(crate) protocol: StructuredProtocol,
+    pub(crate) cwd: &'a Path,
+    pub(crate) data_dir: &'a Path,
+    pub(crate) model: Option<&'a str>,
+    pub(crate) system_prompt: Option<&'a str>,
+    pub(crate) resume_session_id: Option<&'a str>,
+    pub(crate) extra_env: Vec<(String, String)>,
+    pub(crate) host: &'a dyn MuxHost,
+}
+
+/// Spawn the requested structured backend inside `job`.
+pub(crate) async fn spawn_structured_session(
+    spec: StructuredSpawnSpec<'_>,
+    job: &ProcessJob,
+) -> Result<(
+    Arc<dyn AgentSession>,
+    mpsc::UnboundedReceiver<AgentSessionUpdate>,
+)> {
+    match spec.protocol {
+        StructuredProtocol::HrnAcp => {
+            let hrn_exe = spec.host.resolve_self_exe()?;
+            let (sess, rx) = HrnAcpSession::spawn(
+                spec.worker_id,
+                HrnAcpLaunchConfig {
+                    hrn_exe,
+                    cwd: spec.cwd.to_path_buf(),
+                    profile: spec.host.active_profile(),
+                    model: spec.model.map(str::to_owned),
+                    append_system_prompt: spec.system_prompt.map(str::to_owned),
+                    resume_session_id: spec.resume_session_id.map(str::to_owned),
+                    extra_env: spec.extra_env,
+                },
+                job,
+            )
+            .await?;
+            Ok((sess as Arc<dyn AgentSession>, rx))
+        }
+        StructuredProtocol::CodexAppServer => {
+            let (codex_exe, leading_args) = resolve_codex_for_app_server()?;
+            let (sess, rx) = CodexAppServerSession::spawn(
+                spec.worker_id,
+                CodexAppServerLaunchConfig {
+                    codex_exe,
+                    leading_args,
+                    cwd: spec.cwd.to_path_buf(),
+                    data_dir: spec.data_dir.to_path_buf(),
+                    model: spec.model.map(str::to_owned),
+                    developer_instructions: spec.system_prompt.map(str::to_owned),
+                    resume_thread_id: spec.resume_session_id.map(str::to_owned),
+                    extra_env: spec.extra_env,
+                },
+                job,
+            )
+            .await?;
+            Ok((sess as Arc<dyn AgentSession>, rx))
+        }
+        StructuredProtocol::ClaudeStreamJson => Err(HrnError::Config(
+            "claude_stream_json structured backend lands in W4".to_owned(),
+        )),
+        StructuredProtocol::AgyAcp => Err(HrnError::Config(
+            "agy_acp structured backend lands in W4".to_owned(),
+        )),
+        StructuredProtocol::Unknown => Err(HrnError::Config(
+            "unknown structured transport protocol".to_owned(),
+        )),
+    }
+}
+
+/// Resolve native `codex.exe` first, falling back to the npm shim on `PATH` when the vendored
+/// directory layout changes between upstream releases.
+pub(crate) fn resolve_codex_for_app_server() -> Result<(PathBuf, Vec<String>)> {
+    if let Ok(native) = resolve_native_codex_binary() {
+        return Ok((
+            strip_windows_extended_prefix(Path::new(&native)),
+            Vec::new(),
+        ));
+    }
+    if let Some(shim) = resolve_on_path("codex") {
+        let clean = strip_windows_extended_prefix(&shim);
+        #[cfg(windows)]
+        if clean
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+        {
+            return Ok((
+                PathBuf::from("cmd.exe"),
+                vec!["/C".to_owned(), clean.to_string_lossy().into_owned()],
+            ));
+        }
+        return Ok((clean, Vec::new()));
+    }
+    Err(HrnError::Config(
+        "could not locate `codex` binary on PATH or npm vendor directory".to_owned(),
+    ))
+}
+
+pub(crate) fn strip_windows_extended_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(raw) = path.to_str()
+            && let Some(stripped) = raw.strip_prefix(r"\\?\")
+        {
+            return PathBuf::from(stripped);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Render a concise ANSI mirror chunk for a tab's read-only `VirtualPane` so `hrn mux screen`
+/// and legacy PTY-oriented previews remain readable on `Structured` tabs.
+#[must_use]
+pub(crate) fn format_event_for_virtual_pane(event: &TabEvent) -> Option<String> {
+    match event {
+        TabEvent::TurnStart { user_text, .. } if !user_text.trim().is_empty() => {
+            Some(format!("\n\x1b[1;32m❯\x1b[0m {user_text}\n"))
+        }
+        TabEvent::TextDelta { delta, .. } if !delta.is_empty() => Some(delta.clone()),
+        TabEvent::ToolStart { name, .. } => Some(format!("\n\x1b[33m● {name}\x1b[0m\n")),
+        TabEvent::ToolDone { name, is_error, .. } => {
+            let color = if *is_error { "31" } else { "32" };
+            let label = if *is_error { "failed" } else { "ok" };
+            Some(format!("\x1b[{color}m  └ {name} ({label})\x1b[0m\n"))
+        }
+        TabEvent::ApprovalRequested { request } => Some(format!(
+            "\n\x1b[1;33m? Approve {}: {}\x1b[0m\n",
+            request.tool_name, request.summary
+        )),
+        TabEvent::TurnDone { .. } => Some("\n".to_owned()),
+        TabEvent::TurnError { code, message, .. } => {
+            Some(format!("\n\x1b[1;31m! [{code}] {message}\x1b[0m\n"))
+        }
+        TabEvent::Diagnostic { message, .. } => {
+            Some(format!("\n\x1b[33m[diag] {message}\x1b[0m\n"))
+        }
+        _ => None,
+    }
+}

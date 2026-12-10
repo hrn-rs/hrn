@@ -734,10 +734,31 @@ mod tests {
         let serialized = serde_json::to_value(&rec).expect("re-serialize");
         assert!(serialized.get("transport").is_none());
 
-        // Forward snapshot with a newer structured transport deserializes without failing boot.
-        let future = r#"{"role":"session","title":"dev","driver":"codex","transport":{"kind":"structured","protocol":"codex_app_server"},"cwd":"C:/repo"}"#;
-        let future_rec: PersistedTabRecord =
-            serde_json::from_str(future).expect("future structured record");
-        assert_eq!(future_rec.transport, TabTransport::Unknown);
+        // W3 structured transport round-trips cleanly.
+        let structured = r#"{"role":"session","title":"dev","driver":"codex","transport":{"kind":"structured","protocol":"codex_app_server"},"cwd":"C:/repo"}"#;
+        let structured_rec: PersistedTabRecord =
+            serde_json::from_str(structured).expect("structured record");
+        assert_eq!(
+            structured_rec.transport,
+            TabTransport::Structured {
+                protocol: hrn_edge_ipc::StructuredProtocol::CodexAppServer,
+            }
+        );
+
+        // Truly unknown future transport and protocol variants still deserialize safely without failing boot.
+        let future_kind = r#"{"role":"session","title":"dev","driver":"codex","transport":{"kind":"future_rpc"},"cwd":"C:/repo"}"#;
+        let future_kind_rec: PersistedTabRecord =
+            serde_json::from_str(future_kind).expect("future kind record");
+        assert_eq!(future_kind_rec.transport, TabTransport::Unknown);
+
+        let future_proto = r#"{"role":"session","title":"dev","driver":"codex","transport":{"kind":"structured","protocol":"future_proto"},"cwd":"C:/repo"}"#;
+        let future_proto_rec: PersistedTabRecord =
+            serde_json::from_str(future_proto).expect("future protocol record");
+        assert_eq!(
+            future_proto_rec.transport,
+            TabTransport::Structured {
+                protocol: hrn_edge_ipc::StructuredProtocol::Unknown,
+            }
+        );
     }
 }

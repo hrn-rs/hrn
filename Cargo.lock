@@ -1494,6 +1494,7 @@ name = "hrn-mux"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "hrn-agents",
  "hrn-edge-ipc",
  "hrn-edge-llm",
  "hrn-edge-proc",
@@ -1502,6 +1503,7 @@ dependencies = [
  "hrn-edge-tools",
  "hrn-harness",
  "hrn-kernel",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",

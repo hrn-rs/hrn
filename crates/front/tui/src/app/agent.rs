@@ -138,9 +138,9 @@ impl App {
                     card.state = ToolState::Awaiting;
                 }
             }
-            AgentEvent::ApprovalResolved { id, approved } => {
+            AgentEvent::ApprovalResolved { id, decision, .. } => {
                 if let Some(card) = t.tool_mut(&id)
-                    && approved
+                    && decision.is_approved()
                 {
                     card.state = ToolState::Running;
                 }
@@ -188,6 +188,7 @@ impl App {
             AgentEvent::ThinkingDelta { .. }
             | AgentEvent::StatusChanged { .. }
             | AgentEvent::AskRequested { .. }
+            | AgentEvent::AskResolved { .. }
             | AgentEvent::Unknown => {}
         }
     }

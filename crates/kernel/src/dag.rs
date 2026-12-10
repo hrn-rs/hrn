@@ -193,6 +193,28 @@ pub struct SessionMeta {
     pub updated_at_ms: i64,
 }
 
+/// Canonical error codes for `TurnError.code` shared across `AgentEvent` and `TabEvent`.
+pub mod turn_error_code {
+    /// Turn was interrupted or cancelled by the user or orchestrator.
+    pub const CANCELLED: &str = "cancelled";
+    /// Operation or approval exceeded its configured timeout.
+    pub const TIMEOUT: &str = "timeout";
+    /// Tool execution was refused by approval policy or user decision.
+    pub const APPROVAL_DENIED: &str = "approval_denied";
+    /// Provider rate limit or quota exhausted.
+    pub const RATE_LIMIT: &str = "rate_limit";
+    /// Authentication or credential failure.
+    pub const AUTH: &str = "auth";
+    /// Underlying structured agent worker exited unexpectedly.
+    pub const TRANSPORT_EXIT: &str = "transport_exit";
+    /// Wire/JSON-RPC protocol error or unsupported schema.
+    pub const PROTOCOL: &str = "protocol";
+    /// Upstream provider or CLI backend reported an execution error.
+    pub const BACKEND: &str = "backend";
+    /// Internal harness/daemon error.
+    pub const INTERNAL: &str = "internal";
+}
+
 /// Request sent to an [`crate::ApprovalGate`] before executing a gated tool.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalRequest {
@@ -200,6 +222,9 @@ pub struct ApprovalRequest {
     pub id: String,
     /// Session requesting approval.
     pub session_id: SessionId,
+    /// Optional underlying tool call identifier correlating this prompt with `ToolStart`/`ToolDone`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
     /// Tool name.
     pub tool_name: String,
     /// Human-readable summary of the action (command or path).
@@ -220,6 +245,9 @@ pub struct ApprovalRequest {
     /// Risk tier of the tool call requesting approval (used by front-ends to avoid tier-blind grants).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<crate::tier::ToolTier>,
+    /// Optional Unix epoch deadline in milliseconds when auto-deny triggers if unanswered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
 }
 
 /// The form the `ask` tool shows the user.
@@ -430,6 +458,12 @@ pub enum AgentEvent {
         output: String,
         /// Whether execution failed.
         is_error: bool,
+        /// Execution duration in milliseconds, when measured.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        /// Process exit code for command-execution tools, when available.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
         /// Optional unified diff preview.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diff: Option<String>,
@@ -446,13 +480,26 @@ pub enum AgentEvent {
     ApprovalResolved {
         /// Approval prompt id.
         id: String,
-        /// Whether user approved.
-        approved: bool,
+        /// Full approval decision (`Approve { scope }`, `Deny`, or `DenyAndSend`).
+        decision: crate::tier::ApprovalDecision,
+        /// Optional actor that resolved this prompt (`"user"`, `"mobile"`, `"policy"`, `"timeout"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_by: Option<String>,
     },
     /// Structured question requested via `ask` tool.
     AskRequested {
         /// Question prompt payload.
         request: AskRequest,
+    },
+    /// Structured question resolved (answered, cancelled, or timed out).
+    AskResolved {
+        /// Question prompt id.
+        id: String,
+        /// Whether the prompt received answers (`true`) or was dismissed/cancelled (`false`).
+        answered: bool,
+        /// Optional actor that resolved this prompt (`"user"`, `"mobile"`, `"timeout"`, `"cancel"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_by: Option<String>,
     },
     /// Todo list updated.
     TodosUpdated {
@@ -473,6 +520,9 @@ pub enum AgentEvent {
         /// Token usage.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<Usage>,
+        /// Effective model context window size in tokens, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_window: Option<u64>,
     },
     /// Compaction summary node created.
     Compacted {

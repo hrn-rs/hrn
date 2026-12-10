@@ -1884,6 +1884,7 @@ async fn verify_subdirector_http_isolation_notify_wait(
                     notify_tab_id: Some("tab_0".to_owned()),
                     resume_session_id: None,
                     fresh: false,
+                    transport: None,
                 }
             )
             .await
@@ -1898,6 +1899,7 @@ async fn verify_subdirector_http_isolation_notify_wait(
                 &SendPromptRequest {
                     prompt: "spoof".to_owned(),
                     notify_tab_id: Some("tab_0".to_owned()),
+                    client_msg_id: None,
                 }
             )
             .await
@@ -2314,9 +2316,18 @@ async fn live_codex_windows_auto_discovery_launch_and_restore() -> Result<(), St
     let env = E2eEnv::live_profile("codex")?;
     let cwd_str = env.work_dir.to_string_lossy().into_owned();
 
-    // Explicitly no `HRN_CODEX_BIN` - proves Windows native `vendor/<triple>/bin/codex.exe` discovery.
+    // Explicitly no `HRN_CODEX_BIN` - proves Windows native `vendor/<triple>/bin/codex.exe` discovery
+    // in PTY mode (where `.codex/hooks.json` is materialized).
     let raw = env.run_hrn_ok(&[
-        "mux", "new", "--driver", "codex", "--cwd", &cwd_str, "--json",
+        "mux",
+        "new",
+        "--driver",
+        "codex",
+        "--transport",
+        "pty",
+        "--cwd",
+        &cwd_str,
+        "--json",
     ])?;
     let tab: TabDto =
         serde_json::from_str(&raw).map_err(|e| format!("parse codex tab JSON `{raw}`: {e}"))?;

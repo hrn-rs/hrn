@@ -37,20 +37,22 @@ pub use mobile_web::{
 pub use mobile_web_auth::{MobileRole, PairingStore, discover_lan_addrs, is_tailscale_ip};
 pub use mux_client::{
     MuxAcpBridgeReader, MuxAcpBridgeStream, MuxAcpBridgeWriter, MuxEventStream, MuxPtyWsReader,
-    MuxPtyWsStream, MuxPtyWsWriter,
+    MuxPtyWsStream, MuxPtyWsWriter, TabEventStream,
 };
 pub use mux_protocol::{
     AcpBridgeAttachment, AcpBridgeEvent, AcpBridgeRegister, AcpDaemonMessage, AgentDriverKind,
-    ChatTurnEntry, CreateTabRequest, CreateWorkspaceRequest, DEFAULT_MAX_TABS_PER_WORKSPACE,
-    DEFAULT_MAX_TOTAL_TABS, DEFAULT_NOTIFY_MAX_PER_HOUR, DriverAvailabilityDto, HookIngestBody,
-    MAX_WAIT_TIMEOUT_SECS, MuxBackend, MuxConfigDto, MuxEvent, MuxEventEnvelope, MuxPtyAttachment,
-    MuxStartupView, NotifySound, PaneSnapshotDto, PruneTabsResponse, PtyInputRequest,
-    PtyResizeRequest, PtyWsControl, RenameTabRequest, RenameWorkspaceRequest, RestartTabFailure,
-    RestartTabRequest, RestartTabsRequest, RestartTabsResponse, RoleAgentConfigDto,
-    SavedWorkspaceDto, SendPromptRequest, SubBatchItem, SubBatchRequest, SubResultDto,
-    SubSpawnRequest, SubWaitRequest, SubagentPaneDto, SubagentStatus, SubagentTier, TabDto,
-    TabRole, TabStatus, TabTransport, WaitTabsMode, WaitTabsRequest, WaitTabsResponse,
-    WorkspaceDto,
+    ArtifactRef, BackendCaps, ChatTurnEntry, CreateTabRequest, CreateWorkspaceRequest,
+    DEFAULT_MAX_TABS_PER_WORKSPACE, DEFAULT_MAX_TOTAL_TABS, DEFAULT_NOTIFY_MAX_PER_HOUR,
+    DiagnosticSeverity, DiffState, DriverAvailabilityDto, HookIngestBody, MAX_WAIT_TIMEOUT_SECS,
+    MuxBackend, MuxConfigDto, MuxEvent, MuxEventEnvelope, MuxPtyAttachment, MuxStartupView,
+    NotifySound, PaneSnapshotDto, PruneTabsResponse, PtyInputRequest, PtyResizeRequest,
+    PtyWsControl, RenameTabRequest, RenameWorkspaceRequest, RestartTabFailure, RestartTabRequest,
+    RestartTabsRequest, RestartTabsResponse, RoleAgentConfigDto, SavedWorkspaceDto,
+    SendPromptRequest, StructuredProtocol, SubBatchItem, SubBatchRequest, SubResultDto,
+    SubSpawnRequest, SubWaitRequest, SubagentPaneDto, SubagentStatus, SubagentTier,
+    SwitchTransportRequest, TabApproveRequest, TabAskAnswerRequest, TabAttention, TabDto, TabEvent,
+    TabEventEnvelope, TabEventsAttachment, TabRole, TabSessionActionKind, TabSessionActionRequest,
+    TabStatus, TabTransport, WaitTabsMode, WaitTabsRequest, WaitTabsResponse, WorkspaceDto,
 };
 pub use native_msg::{
     MAX_NATIVE_MESSAGE_BYTES, MAX_NATIVE_READ_BYTES, MAX_NATIVE_WRITE_BYTES, read_native_message,

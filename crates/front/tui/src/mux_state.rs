@@ -1478,6 +1478,7 @@ impl MuxAppState {
             notify_tab_id: None,
             resume_session_id: None,
             fresh: false,
+            transport: None,
         };
         match backend.create_tab(req) {
             Ok(tab) => {
@@ -1895,6 +1896,7 @@ impl MuxAppState {
                     notify_tab_id: None,
                     resume_session_id: None,
                     fresh: false,
+                    transport: None,
                 };
                 match backend.create_tab(req) {
                     Ok(tab) => {
@@ -1985,6 +1987,7 @@ impl MuxAppState {
                                 notify_tab_id: None,
                                 resume_session_id: None,
                                 fresh: false,
+                                transport: None,
                             };
                             match backend.create_tab(tab_req) {
                                 Ok(tab) => {
@@ -2375,6 +2378,7 @@ impl MuxAppState {
             notify_tab_id: None,
             resume_session_id: None,
             fresh: false,
+            transport: None,
         };
         match backend.create_tab(req) {
             Ok(tab) => {
@@ -2474,6 +2478,7 @@ impl MuxAppState {
             notify_tab_id: None,
             resume_session_id: None,
             fresh: false,
+            transport: None,
         };
         match backend.create_tab(req) {
             Ok(tab) => {
@@ -2852,6 +2857,10 @@ mod tests {
             exit_code: None,
             turn_done_at_ms: None,
             chat_history: Vec::new(),
+            capabilities: None,
+            last_seq: 0,
+            pending_approvals: 0,
+            attention: hrn_edge_ipc::TabAttention::None,
             subagents: Vec::new(),
         }
     }

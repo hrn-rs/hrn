@@ -184,6 +184,110 @@ where
     })
 }
 
+/// Build an SSE streaming response that replays `initial` persisted events first and then forwards
+/// live broadcast events, deduplicating persisted items with `0 < seq <= last_sent_seq` while
+/// forwarding ephemeral (`seq == 0`) live deltas without overwriting `Last-Event-ID`.
+pub fn sse_stream_response_with_replay<T, F>(
+    initial: Vec<T>,
+    mut rx: broadcast::Receiver<T>,
+    opts: SseOptions,
+    seq_fn: F,
+) -> Response<RespBody>
+where
+    T: Clone + Serialize + Send + 'static,
+    F: Fn(&T) -> u64 + Send + 'static,
+{
+    let (body_tx, body_rx) = mpsc::channel::<Bytes>(128);
+    tokio::spawn(async move {
+        let mut last_persisted_seq = 0u64;
+        for item in initial {
+            let seq = seq_fn(&item);
+            if seq > last_persisted_seq {
+                last_persisted_seq = seq;
+            }
+            if let Ok(json) = serde_json::to_string(&item) {
+                let frame = if seq > 0 {
+                    format!("id: {seq}\nevent: {}\ndata: {json}\n\n", opts.event_name)
+                } else {
+                    format!("event: {}\ndata: {json}\n\n", opts.event_name)
+                };
+                if body_tx.send(Bytes::from(frame)).await.is_err() {
+                    return;
+                }
+            }
+        }
+        let mut shutdown_rx = opts.shutdown_rx;
+        let mut ping = opts.keepalive.map(tokio::time::interval);
+        if let Some(ref mut iv) = ping {
+            iv.tick().await;
+        }
+        loop {
+            tokio::select! {
+                () = async {
+                    match shutdown_rx.as_mut() {
+                        Some(srx) => { let _ = srx.changed().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => break,
+                () = async {
+                    match ping.as_mut() {
+                        Some(iv) => { iv.tick().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    if body_tx.send(Bytes::from_static(b": ping\n\n")).await.is_err() {
+                        break;
+                    }
+                }
+                ev = rx.recv() => match ev {
+                    Ok(item) => {
+                        let seq = seq_fn(&item);
+                        if seq > 0 && seq <= last_persisted_seq {
+                            continue;
+                        }
+                        if seq > last_persisted_seq {
+                            last_persisted_seq = seq;
+                        }
+                        if let Ok(json) = serde_json::to_string(&item) {
+                            let frame = if seq > 0 {
+                                format!("id: {seq}\nevent: {}\ndata: {json}\n\n", opts.event_name)
+                            } else {
+                                format!("event: {}\ndata: {json}\n\n", opts.event_name)
+                            };
+                            if body_tx.send(Bytes::from(frame)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        let frame = format!(": lagged {n} events\n\n");
+                        if body_tx.send(Bytes::from(frame)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    });
+
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header("x-accel-buffering", "no");
+    if opts.profile == HeaderProfile::Web {
+        builder = builder.header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    }
+    builder.body(RespBody::stream(body_rx)).unwrap_or_else(|_| {
+        json_error(
+            opts.profile,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "sse response error",
+        )
+    })
+}
+
 /// Read and deserialize a JSON request body bounded by [`MAX_REQUEST_BODY`].
 pub async fn read_json<T: DeserializeOwned>(
     req: Request<Incoming>,

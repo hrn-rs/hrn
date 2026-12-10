@@ -16,7 +16,7 @@
 //! - Disables `hrn` LSP `format_on_write` and `edit.auto_repair` in ACP mode so it never fights
 //!   the host IDE's `format_on_save` or rewrites buffers behind Zed's back.
 
-use crate::cli::AcpWorkerArgs;
+use crate::cli::{AcpMcpMode, AcpWorkerArgs};
 use crate::commands::format_utc;
 use crate::config::Config;
 use crate::session_hub::lock_unpoisoned;
@@ -28,15 +28,17 @@ use hrn_agents::{
     RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS, RPC_METHOD_NOT_FOUND, RpcMessage, acp_stderr_log,
     read_ndjson_line, spawn_ndjson_writer,
 };
+use hrn_edge_ipc::call_bridge;
 use hrn_edge_llm::resolve_alias;
 use hrn_edge_mcp::{McpManager, McpToolSet};
 use hrn_edge_store::SqliteStore;
 use hrn_edge_tools::{AtomicWriteInterceptor, set_atomic_write_interceptor};
 use hrn_harness::{AgentRuntime, SessionControl, TurnIo};
 use hrn_kernel::{
-    AgentEvent, ApprovalDecision, ApprovalGate, ApprovalRequest, BoxFuture, CancelFlag, DagPayload,
-    EventSink, HrnError, ImageAttachment, PermissionMode, Result, Role, SessionMeta, SessionStore,
-    TodoPhase, TodoStatus,
+    AgentEvent, ApprovalDecision, ApprovalGate, ApprovalRequest, AskHandler, AskRequest, BoxFuture,
+    CancelFlag, DagPayload, EventSink, HrnError, ImageAttachment, PermissionMode, Result, Role,
+    SessionMeta, SessionStore, Submission, TodoPhase, TodoStatus, Tool, ToolApproval, ToolContext,
+    ToolEffect, ToolOutput, ToolSpec,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -211,6 +213,7 @@ struct WorkerState {
     store: Arc<SqliteStore>,
     rpc: ClientRpcBridge,
     client_supports_write_text_file: bool,
+    client_supports_hrn_extensions: bool,
     loaded_config: Option<(Config, Vec<hrn_edge_llm::Catalog>)>,
     session: Option<ActiveSession>,
 }
@@ -270,6 +273,7 @@ pub(crate) async fn run_worker(
         store,
         rpc: rpc.clone(),
         client_supports_write_text_file: false,
+        client_supports_hrn_extensions: false,
         loaded_config: None,
         session: None,
     };
@@ -324,7 +328,11 @@ impl WorkerState {
         if let Some(mode) = self.approval_override {
             cfg.approval_mode = mode;
         }
-        apply_acp_safe_module_overrides(&mut cfg, self.args.append_system_prompt.as_deref());
+        apply_acp_safe_module_overrides(
+            &mut cfg,
+            self.client_supports_write_text_file,
+            self.args.append_system_prompt.as_deref(),
+        );
         self.loaded_config = Some((cfg.clone(), discovered.clone()));
         Ok((cfg, discovered))
     }
@@ -366,6 +374,9 @@ impl WorkerState {
             "session/set_config_option" => self.handle_set_config_option(id, &params),
             "session/prompt" => self.handle_prompt(id, &params, ev_tx),
             "session/close" => self.handle_close(id).await,
+            "session/fork" | "_hrn/fork" => self.handle_hrn_fork(id, &params),
+            "_hrn/rewind" => self.handle_hrn_rewind(id, &params),
+            "_hrn/compact" => self.handle_hrn_compact(id, &params).await,
             "authenticate" | "logout" => {
                 self.send(RpcMessage::ok_response(id, json!({})));
             }
@@ -405,6 +416,16 @@ impl WorkerState {
             .and_then(|f| f.get("writeTextFile"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        self.client_supports_hrn_extensions = params
+            .get("_meta")
+            .or_else(|| {
+                params
+                    .get("clientCapabilities")
+                    .and_then(|c| c.get("_meta"))
+            })
+            .and_then(|m| m.get("hrnExtensions"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
         self.send(RpcMessage::ok_response(
             id,
@@ -419,6 +440,7 @@ impl WorkerState {
                     "loadSession": true,
                     "sessionCapabilities": {
                         "list": {},
+                        "fork": {},
                         "resume": {},
                         "close": {},
                     },
@@ -427,6 +449,9 @@ impl WorkerState {
                         "audio": false,
                         "embeddedContext": true,
                     }
+                },
+                "_meta": {
+                    "hrnExtensions": true,
                 },
                 "authMethods": [],
             }),
@@ -482,7 +507,25 @@ impl WorkerState {
         background.set_discovered(discovered);
         background.reapply_discovered(&mut cfg);
 
-        let (runtime, mcp_mgr) = if cfg.mcp_servers.is_empty() {
+        let (runtime, mcp_mgr) = if self.args.mcp == AcpMcpMode::Daemon {
+            let mut rt = build_runtime_with_tools(
+                &cfg,
+                Arc::clone(&self.store),
+                cwd,
+                &McpToolSet::default(),
+                &background,
+            )?;
+            if let Ok(sock) = std::env::var("HRN_TOOL_SOCK")
+                && !sock.trim().is_empty()
+            {
+                let mut tools = rt.tools().clone();
+                for proxy in load_daemon_mcp_proxy_tools(&sock, cwd).await {
+                    tools.register(proxy);
+                }
+                rt = rt.with_tools(tools);
+            }
+            (rt, None)
+        } else if cfg.mcp_servers.is_empty() {
             let rt = build_runtime_with_tools(
                 &cfg,
                 Arc::clone(&self.store),
@@ -834,6 +877,7 @@ impl WorkerState {
         let session_id = sess.session_id.clone();
         let rpc = self.rpc.clone();
         let done_tx = ev_tx.clone();
+        let enable_ask = self.client_supports_hrn_extensions;
 
         tokio::spawn(async move {
             let sink = Arc::new(AcpEventSink {
@@ -842,13 +886,19 @@ impl WorkerState {
             });
             let approval = Arc::new(AcpApprovalGate {
                 session_id: session_id.clone(),
-                rpc,
+                rpc: rpc.clone(),
+            });
+            let ask: Option<Arc<dyn AskHandler>> = enable_ask.then(|| {
+                Arc::new(AcpAskHandler {
+                    session_id: session_id.clone(),
+                    rpc,
+                }) as Arc<dyn AskHandler>
             });
             let io = TurnIo {
                 cancel: cancel.clone(),
                 events: sink,
                 approval: Some(approval),
-                ask: None,
+                ask,
             };
             let outcome = runtime
                 .run_turn_with_images(&session_id, &prompt_text, images, &control, io)
@@ -928,6 +978,169 @@ impl WorkerState {
         }
         self.send(RpcMessage::ok_response(id, json!({})));
     }
+
+    fn handle_hrn_fork(&self, id: Value, params: &Value) {
+        let Some(sess) = &self.session else {
+            self.send(RpcMessage::err_response(
+                id,
+                RPC_INVALID_PARAMS,
+                "no active session",
+            ));
+            return;
+        };
+        let from_id = params
+            .get("fromNodeId")
+            .or_else(|| params.get("from_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match sess.runtime.fork_session(&sess.session_id, from_id) {
+            Ok(mut forked) => {
+                if let Some(label) = params
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    label.clone_into(&mut forked.title);
+                    let _ = self.store.update_session(&forked);
+                }
+                self.send(RpcMessage::ok_response(
+                    id,
+                    json!({
+                        "sessionId": forked.id,
+                        "headNodeId": forked.head_node_id,
+                        "title": forked.title,
+                    }),
+                ));
+            }
+            Err(err) => self.send(RpcMessage::err_response(
+                id,
+                RPC_INTERNAL_ERROR,
+                err.to_string(),
+            )),
+        }
+    }
+
+    fn handle_hrn_rewind(&self, id: Value, params: &Value) {
+        let Some(sess) = &self.session else {
+            self.send(RpcMessage::err_response(
+                id,
+                RPC_INVALID_PARAMS,
+                "no active session",
+            ));
+            return;
+        };
+        let target_id = params
+            .get("targetNodeId")
+            .or_else(|| params.get("target_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let turns = params
+            .get("turns")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(1)
+            .max(1);
+        match rewind_session_head(&self.store, &sess.session_id, target_id, turns) {
+            Ok(head_id) => self.send(RpcMessage::ok_response(
+                id,
+                json!({
+                    "sessionId": sess.session_id,
+                    "headNodeId": head_id,
+                }),
+            )),
+            Err(err) => self.send(RpcMessage::err_response(
+                id,
+                RPC_INTERNAL_ERROR,
+                err.to_string(),
+            )),
+        }
+    }
+
+    async fn handle_hrn_compact(&self, id: Value, params: &Value) {
+        let Some(sess) = &self.session else {
+            self.send(RpcMessage::err_response(
+                id,
+                RPC_INVALID_PARAMS,
+                "no active session",
+            ));
+            return;
+        };
+        let instructions = params
+            .get("instructions")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let cancel = CancelFlag::new();
+        let sink: Arc<dyn EventSink> = Arc::new(AcpEventSink {
+            session_id: sess.session_id.clone(),
+            rpc: self.rpc.clone(),
+        });
+        match sess
+            .runtime
+            .compact_now(&sess.session_id, instructions, &cancel, &sink)
+            .await
+        {
+            Ok(covered) => self.send(RpcMessage::ok_response(
+                id,
+                json!({
+                    "sessionId": sess.session_id,
+                    "compacted": covered.is_some(),
+                    "coversNodeId": covered,
+                }),
+            )),
+            Err(err) => self.send(RpcMessage::err_response(
+                id,
+                RPC_INTERNAL_ERROR,
+                err.to_string(),
+            )),
+        }
+    }
+}
+
+fn rewind_session_head(
+    store: &Arc<SqliteStore>,
+    session_id: &str,
+    target_node_id: Option<&str>,
+    turns: usize,
+) -> Result<Option<String>> {
+    let mut meta = store
+        .get_session(session_id)?
+        .ok_or_else(|| HrnError::Store(format!("unknown session `{session_id}`")))?;
+    let Some(cur_head) = meta.head_node_id.clone() else {
+        return Ok(None);
+    };
+    let branch = store.load_branch(session_id, &cur_head)?;
+    let new_head = if let Some(explicit) = target_node_id {
+        if !branch.iter().any(|n| n.id == explicit) {
+            return Err(HrnError::Store(format!(
+                "target node `{explicit}` not found on active branch"
+            )));
+        }
+        Some(explicit.to_owned())
+    } else {
+        let mut user_turn_indices = Vec::new();
+        for (idx, node) in branch.iter().enumerate() {
+            if let DagPayload::Message { msg, .. } = &node.payload
+                && msg.role == Role::User
+            {
+                user_turn_indices.push(idx);
+            }
+        }
+        let drop_from = user_turn_indices
+            .len()
+            .checked_sub(turns)
+            .and_then(|pos| user_turn_indices.get(pos).copied());
+        match drop_from {
+            Some(0) | None => None,
+            Some(idx) => branch.get(idx - 1).map(|n| n.id.clone()),
+        }
+    };
+    meta.head_node_id.clone_from(&new_head);
+    store.update_session(&meta)?;
+    Ok(new_head)
 }
 
 // -----------------------------------------------------------------------------
@@ -952,6 +1165,10 @@ impl AcpEventSink {
 }
 
 impl EventSink for AcpEventSink {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "maps all canonical AgentEvent variants onto ACP session/update notifications"
+    )]
     fn emit(&self, event: AgentEvent) -> BoxFuture<bool> {
         match event {
             AgentEvent::ThinkingDelta { delta } if !delta.is_empty() => {
@@ -998,11 +1215,13 @@ impl EventSink for AcpEventSink {
                 name,
                 output,
                 is_error,
+                duration_ms,
+                exit_code,
                 diff,
                 ..
             } => {
                 let status = if is_error { "failed" } else { "completed" };
-                let body = diff.unwrap_or_else(|| output.clone());
+                let body = diff.clone().unwrap_or_else(|| output.clone());
                 let content = if body.trim().is_empty() {
                     Vec::new()
                 } else {
@@ -1017,7 +1236,31 @@ impl EventSink for AcpEventSink {
                     "title": name,
                     "status": status,
                     "content": content,
-                    "rawOutput": { "output": output, "isError": is_error },
+                    "rawOutput": {
+                        "output": output,
+                        "isError": is_error,
+                        "durationMs": duration_ms,
+                        "exitCode": exit_code,
+                        "diff": diff,
+                    },
+                }));
+            }
+            AgentEvent::LlmCall {
+                model,
+                first_token_ms,
+                duration_ms,
+                finish_reason,
+                usage,
+                context_window,
+            } => {
+                self.emit_update(json!({
+                    "sessionUpdate": "_hrn_llm_call",
+                    "model": model,
+                    "firstTokenMs": first_token_ms,
+                    "durationMs": duration_ms,
+                    "finishReason": finish_reason,
+                    "usage": usage,
+                    "contextWindow": context_window,
                 }));
             }
             AgentEvent::TodosUpdated { phases } => {
@@ -1121,26 +1364,30 @@ fn build_zed_write_interceptor(
 // Config, replay, and formatting helpers
 // -----------------------------------------------------------------------------
 
-/// Disable post-write LSP auto-formatting and AST auto-repair inside ACP worker mode so `hrn`
-/// never fights Zed's `format_on_save` or mutates buffers behind Zed's `ActionLog`.
+/// Disable post-write LSP auto-formatting and AST auto-repair ONLY when the ACP client
+/// advertises `fs.writeTextFile == true` (e.g. Zed's `ActionLog`), so `hrn-mux` (`writeTextFile:
+/// false`) preserves full `format_on_write` and `auto_repair` behavior.
 pub(crate) fn apply_acp_safe_module_overrides(
     cfg: &mut Config,
+    disable_post_write_hooks: bool,
     append_system_prompt: Option<&str>,
 ) {
-    let lsp_table = cfg
-        .module_overrides
-        .entry("lsp".to_owned())
-        .or_insert_with(|| Value::Object(serde_json::Map::new()));
-    if let Some(map) = lsp_table.as_object_mut() {
-        map.insert("format_on_write".to_owned(), Value::Bool(false));
-    }
+    if disable_post_write_hooks {
+        let lsp_table = cfg
+            .module_overrides
+            .entry("lsp".to_owned())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(map) = lsp_table.as_object_mut() {
+            map.insert("format_on_write".to_owned(), Value::Bool(false));
+        }
 
-    let edit_table = cfg
-        .module_overrides
-        .entry("edit".to_owned())
-        .or_insert_with(|| Value::Object(serde_json::Map::new()));
-    if let Some(map) = edit_table.as_object_mut() {
-        map.insert("auto_repair".to_owned(), Value::Bool(false));
+        let edit_table = cfg
+            .module_overrides
+            .entry("edit".to_owned())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(map) = edit_table.as_object_mut() {
+            map.insert("auto_repair".to_owned(), Value::Bool(false));
+        }
     }
 
     if let Some(extra) = append_system_prompt
@@ -1152,6 +1399,210 @@ pub(crate) fn apply_acp_safe_module_overrides(
             _ => Some(extra.to_owned()),
         };
     }
+}
+
+struct AcpAskHandler {
+    session_id: String,
+    rpc: ClientRpcBridge,
+}
+
+impl AskHandler for AcpAskHandler {
+    fn ask(&self, request: AskRequest, cancel: CancelFlag) -> BoxFuture<Result<Submission>> {
+        let session_id = self.session_id.clone();
+        let rpc = self.rpc.clone();
+        Box::pin(async move {
+            let params = json!({
+                "sessionId": session_id,
+                "request": request,
+            });
+            match rpc.call_async("_hrn/ask", params, &cancel).await {
+                Ok(val) => {
+                    if val.is_null() || val.get("cancelled").and_then(Value::as_bool) == Some(true)
+                    {
+                        return Err(HrnError::Cancelled);
+                    }
+                    let sub_val = val.get("submission").cloned().unwrap_or(val);
+                    if sub_val.is_null() {
+                        return Err(HrnError::Cancelled);
+                    }
+                    let timed_out = sub_val
+                        .get("timed_out")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let values = sub_val.get("values").cloned().unwrap_or(sub_val);
+                    Ok(Submission { values, timed_out })
+                }
+                Err(err) => Err(err),
+            }
+        })
+    }
+}
+
+struct DaemonMcpProxyTool {
+    spec: ToolSpec,
+    mutating: bool,
+    addr: std::net::SocketAddr,
+    token: String,
+    cid: String,
+}
+
+impl Tool for DaemonMcpProxyTool {
+    fn spec(&self) -> ToolSpec {
+        self.spec.clone()
+    }
+
+    fn effect(&self) -> ToolEffect {
+        if self.mutating {
+            ToolEffect::Mutating
+        } else {
+            ToolEffect::ReadOnly
+        }
+    }
+
+    fn approval(&self, _args: &Value) -> ToolApproval {
+        if self.mutating {
+            ToolApproval::write()
+        } else {
+            ToolApproval::read()
+        }
+    }
+
+    fn execute(&self, ctx: &ToolContext, args: Value) -> BoxFuture<Result<ToolOutput>> {
+        let addr = self.addr;
+        let token = self.token.clone();
+        let cid = self.cid.clone();
+        let name = self.spec.name.clone();
+        let cwd = ctx.cwd.to_string_lossy().into_owned();
+        Box::pin(async move {
+            let body = json!({
+                "mode": "mcp_call",
+                "token": token,
+                "cid_str": cid,
+                "tool": name,
+                "args": args,
+                "cwd": cwd,
+            })
+            .to_string();
+            let reply = tokio::task::spawn_blocking(move || call_bridge(addr, &body))
+                .await
+                .map_err(|e| HrnError::Tool(format!("daemon MCP proxy join error: {e}")))??;
+            if reply.code == 2 {
+                let err_text = String::from_utf8_lossy(&reply.stderr).trim().to_owned();
+                return Ok(ToolOutput::err(if err_text.is_empty() {
+                    format!("daemon MCP proxy refused `{name}`")
+                } else {
+                    err_text
+                }));
+            }
+            if let Ok(parsed) = serde_json::from_slice::<Value>(&reply.stdout) {
+                let content = parsed
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let is_error = parsed
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(reply.code != 0);
+                let mut out = if is_error {
+                    ToolOutput::err(content)
+                } else {
+                    ToolOutput::ok(content)
+                };
+                out.notice = parsed
+                    .get("notice")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                return Ok(out);
+            }
+            let text = String::from_utf8_lossy(&reply.stdout).into_owned();
+            if reply.code == 0 {
+                Ok(ToolOutput::ok(text))
+            } else {
+                Ok(ToolOutput::err(
+                    String::from_utf8_lossy(&reply.stderr).into_owned(),
+                ))
+            }
+        })
+    }
+}
+
+fn parse_tool_sock(raw: &str) -> Option<(std::net::SocketAddr, String, String)> {
+    let parts: Vec<&str> = raw.trim().splitn(3, ':').collect();
+    let [port_str, token, cid] = parts.as_slice() else {
+        return None;
+    };
+    let port: u16 = port_str.parse().ok()?;
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    Some((addr, (*token).to_owned(), (*cid).to_owned()))
+}
+
+async fn load_daemon_mcp_proxy_tools(sock: &str, cwd: &Path) -> Vec<Arc<dyn Tool>> {
+    let Some((addr, token, cid)) = parse_tool_sock(sock) else {
+        return Vec::new();
+    };
+    let body = json!({
+        "mode": "mcp_list",
+        "token": token,
+        "cid_str": cid,
+        "cwd": cwd.to_string_lossy(),
+    })
+    .to_string();
+    let reply = match tokio::task::spawn_blocking(move || call_bridge(addr, &body)).await {
+        Ok(Ok(r)) if r.code == 0 => r,
+        Ok(Ok(r)) => {
+            acp_stderr_log(&format!(
+                "daemon mcp_list returned code {}: {}",
+                r.code,
+                String::from_utf8_lossy(&r.stderr).trim()
+            ));
+            return Vec::new();
+        }
+        Ok(Err(err)) => {
+            acp_stderr_log(&format!("daemon mcp_list failed: {err}"));
+            return Vec::new();
+        }
+        Err(_) => return Vec::new(),
+    };
+    let Ok(items) = serde_json::from_slice::<Vec<Value>>(&reply.stdout) else {
+        return Vec::new();
+    };
+    let Some((_, token, cid)) = parse_tool_sock(sock) else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter_map(|item| {
+            let name = item.get("name")?.as_str()?.to_owned();
+            if !name.starts_with("mcp__") {
+                return None;
+            }
+            let description = item
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let parameters = item
+                .get("parameters")
+                .cloned()
+                .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+            let mutating = item
+                .get("mutating")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            Some(Arc::new(DaemonMcpProxyTool {
+                spec: ToolSpec {
+                    name,
+                    description,
+                    parameters,
+                },
+                mutating,
+                addr,
+                token: token.clone(),
+                cid: cid.clone(),
+            }) as Arc<dyn Tool>)
+        })
+        .collect()
 }
 
 fn resolve_param_cwd(params: &Value) -> Result<PathBuf> {
@@ -1584,5 +2035,41 @@ mod tests {
         let outside = std::env::temp_dir().join("other-dir/out.txt");
         assert!(interceptor(&outside, b"hi").is_none());
         assert!(interceptor(&target, b"\xEF\xBB\xBFbom").is_none());
+    }
+
+    #[test]
+    fn post_write_overrides_are_tied_strictly_to_write_text_file_capability() {
+        let seed = "\
+[[providers]]
+name = \"gateway\"
+kind = \"openai_chat\"
+base_url = \"http://127.0.0.1:1/v1\"
+api_key_env = \"OPENAI_API_KEY\"
+
+[models.test]
+provider = \"gateway\"
+id = \"test-model\"
+context_window = 128000
+
+[roles]
+default = \"test\"
+";
+        let mut zed_cfg = Config::parse(seed).expect("parse seed");
+        apply_acp_safe_module_overrides(&mut zed_cfg, true, Some("extra"));
+        assert_eq!(
+            zed_cfg.module_overrides["lsp"]["format_on_write"],
+            json!(false)
+        );
+        assert_eq!(
+            zed_cfg.module_overrides["edit"]["auto_repair"],
+            json!(false)
+        );
+        assert_eq!(zed_cfg.append_system_override.as_deref(), Some("extra"));
+
+        let mut mux_cfg = Config::parse(seed).expect("parse seed");
+        apply_acp_safe_module_overrides(&mut mux_cfg, false, Some("extra"));
+        assert!(!mux_cfg.module_overrides.contains_key("lsp"));
+        assert!(!mux_cfg.module_overrides.contains_key("edit"));
+        assert_eq!(mux_cfg.append_system_override.as_deref(), Some("extra"));
     }
 }

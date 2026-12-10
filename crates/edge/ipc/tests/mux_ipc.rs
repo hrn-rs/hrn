@@ -69,6 +69,8 @@ struct MockMuxBackend {
     config: Mutex<MuxConfigDto>,
     pty_tx: broadcast::Sender<Vec<u8>>,
     events_tx: broadcast::Sender<MuxEventEnvelope>,
+    tab_events_replay: Mutex<Vec<hrn_edge_ipc::TabEventEnvelope>>,
+    tab_events_tx: broadcast::Sender<hrn_edge_ipc::TabEventEnvelope>,
 }
 
 impl MockMuxBackend {
@@ -84,6 +86,7 @@ impl MockMuxBackend {
         ws_tokens.insert("ws_2".to_owned(), "ws-tok-2".to_owned());
         let (pty_tx, _) = broadcast::channel(32);
         let (events_tx, _) = broadcast::channel(32);
+        let (tab_events_tx, _) = broadcast::channel(32);
         let mut t0 = Self::sample_tab("tab_0", 0);
         t0.role = TabRole::Director;
         t0.is_conductor = true;
@@ -104,6 +107,8 @@ impl MockMuxBackend {
             config: Mutex::new(MuxConfigDto::default()),
             pty_tx,
             events_tx,
+            tab_events_replay: Mutex::new(Vec::new()),
+            tab_events_tx,
         }
     }
 
@@ -129,6 +134,10 @@ impl MockMuxBackend {
             transcript_path: None,
             last_message: None,
             chat_history: Vec::new(),
+            capabilities: None,
+            last_seq: 0,
+            pending_approvals: 0,
+            attention: hrn_edge_ipc::TabAttention::None,
             cols: 120,
             rows: 40,
             created_at_ms: 1,
@@ -633,6 +642,23 @@ impl MuxBackend for MockMuxBackend {
             })
         })
     }
+
+    fn subscribe_tab_events(
+        &self,
+        tab_id: String,
+        after_seq: u64,
+    ) -> BoxFuture<Result<hrn_edge_ipc::TabEventsAttachment>> {
+        let live_rx = self.tab_events_tx.subscribe();
+        let replay: Vec<hrn_edge_ipc::TabEventEnvelope> = self
+            .tab_events_replay
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.tab_id == tab_id && e.seq > after_seq)
+            .cloned()
+            .collect();
+        Box::pin(async move { Ok(hrn_edge_ipc::TabEventsAttachment { replay, live_rx }) })
+    }
 }
 
 #[tokio::test]
@@ -917,6 +943,7 @@ async fn workspace_token_enforces_subdirector_isolation() {
                 notify_tab_id: None,
                 resume_session_id: None,
                 fresh: false,
+                transport: None,
             },
         )
         .await
@@ -1014,6 +1041,7 @@ async fn assert_ws1_isolation_denials(ws1: &IpcClient) {
                 notify_tab_id: None,
                 resume_session_id: None,
                 fresh: false,
+                transport: None,
             },
         )
         .await,
@@ -1024,4 +1052,125 @@ async fn assert_ws1_isolation_denials(ws1: &IpcClient) {
         Err(HrnError::Auth(_))
     ));
     assert!(matches!(ws1.shutdown().await, Err(HrnError::Auth(_))));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end HTTP SSE test covering replay, duplicate suppression, and ephemeral deltas"
+)]
+async fn tab_events_sse_replay_dedup_and_ephemeral_deltas() {
+    let mux = Arc::new(MockMuxBackend::new());
+    {
+        let mut rep = mux.tab_events_replay.lock().unwrap();
+        rep.push(hrn_edge_ipc::TabEventEnvelope {
+            tab_id: "tab_1".to_owned(),
+            seq: 1,
+            generation: 1,
+            timestamp_ms: 100,
+            turn_id: Some("t1".to_owned()),
+            step_id: None,
+            sub_id: None,
+            event: hrn_edge_ipc::TabEvent::TurnStart {
+                turn_id: "t1".to_owned(),
+                user_text: "first".to_owned(),
+                client_msg_id: Some("m1".to_owned()),
+            },
+        });
+        rep.push(hrn_edge_ipc::TabEventEnvelope {
+            tab_id: "tab_1".to_owned(),
+            seq: 2,
+            generation: 1,
+            timestamp_ms: 101,
+            turn_id: Some("t1".to_owned()),
+            step_id: None,
+            sub_id: None,
+            event: hrn_edge_ipc::TabEvent::AssistantMessage {
+                text: "done".to_owned(),
+                thinking: None,
+            },
+        });
+    }
+    let listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let handle = DaemonServer::bind_with_mux(
+        listen,
+        "admin-secret".to_owned(),
+        "host-fp".to_owned(),
+        Arc::new(DummyDaemonBackend),
+        Some(Arc::clone(&mux) as Arc<dyn MuxBackend>),
+    )
+    .await
+    .expect("bind daemon with mux");
+    let client = IpcClient::new(
+        handle.addr(),
+        "admin-secret".to_owned(),
+        Some("host-fp".to_owned()),
+    )
+    .expect("ipc client");
+
+    let mut stream = client
+        .subscribe_tab_events("tab_1", 1)
+        .await
+        .expect("subscribe_tab_events");
+
+    // Replay yields seq=2 (skips seq=1 because after_seq=1).
+    let ev1 = tokio::time::timeout(Duration::from_secs(3), stream.next_event())
+        .await
+        .expect("replay timeout")
+        .expect("decode seq=2")
+        .expect("stream open");
+    assert_eq!(ev1.seq, 2);
+
+    // Broadcast a duplicate seq=2 (must be deduplicated), an ephemeral delta seq=0 (must pass),
+    // and a new durable seq=3 (must pass).
+    let _ = mux.tab_events_tx.send(ev1.clone());
+    let _ = mux.tab_events_tx.send(hrn_edge_ipc::TabEventEnvelope {
+        tab_id: "tab_1".to_owned(),
+        seq: 0,
+        generation: 1,
+        timestamp_ms: 102,
+        turn_id: Some("t2".to_owned()),
+        step_id: None,
+        sub_id: None,
+        event: hrn_edge_ipc::TabEvent::TextDelta {
+            delta: "hi".to_owned(),
+            block_id: Some("b1".to_owned()),
+        },
+    });
+    let _ = mux.tab_events_tx.send(hrn_edge_ipc::TabEventEnvelope {
+        tab_id: "tab_1".to_owned(),
+        seq: 3,
+        generation: 1,
+        timestamp_ms: 103,
+        turn_id: Some("t2".to_owned()),
+        step_id: None,
+        sub_id: None,
+        event: hrn_edge_ipc::TabEvent::TurnDone {
+            turn_id: "t2".to_owned(),
+            model: Some("mock".to_owned()),
+            text: "hi".to_owned(),
+            usage: None,
+            context_window: None,
+        },
+    });
+
+    let live_delta = tokio::time::timeout(Duration::from_secs(3), stream.next_event())
+        .await
+        .expect("delta timeout")
+        .expect("decode delta")
+        .expect("stream open");
+    assert_eq!(live_delta.seq, 0);
+    assert!(matches!(
+        live_delta.event,
+        hrn_edge_ipc::TabEvent::TextDelta { ref delta, .. } if delta == "hi"
+    ));
+
+    let live_durable = tokio::time::timeout(Duration::from_secs(3), stream.next_event())
+        .await
+        .expect("durable timeout")
+        .expect("decode seq=3")
+        .expect("stream open");
+    assert_eq!(live_durable.seq, 3);
+
+    handle.shutdown().await;
 }

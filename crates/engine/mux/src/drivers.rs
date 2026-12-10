@@ -215,6 +215,28 @@ pub(crate) fn build_launch_spec(ctx: &TabLaunchContext) -> Result<DriverLaunchSp
     })
 }
 
+/// Build the role-scoped environment variable list for a daemon-managed `Structured` tab
+/// (sharing exact L1/L2/L3 isolation guarantees with [`build_common_env`]).
+pub(crate) fn build_structured_tab_env(
+    driver: AgentDriverKind,
+    role: &TabLaunchRole,
+    tool_sock: Option<&str>,
+    artifacts_dir: &Path,
+) -> Vec<(String, String)> {
+    let mut env = BTreeMap::new();
+    if let Some(sock) = tool_sock {
+        env.insert(hrn_edge_ipc::bridge::SOCK_VAR.to_owned(), sock.to_owned());
+    }
+    env.insert("HRN_MUX_DRIVER".to_owned(), driver.as_str().to_owned());
+    env.insert("HRN_MUX_NATIVE_HOOKS".to_owned(), "0".to_owned());
+    env.insert(
+        "HRN_ARTIFACTS_DIR".to_owned(),
+        artifacts_dir.to_string_lossy().into_owned(),
+    );
+    insert_role_env(&mut env, role);
+    env.into_iter().collect()
+}
+
 fn build_common_env(ctx: &TabLaunchContext) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     env.insert("TERM".to_owned(), "xterm-256color".to_owned());
@@ -231,7 +253,12 @@ fn build_common_env(ctx: &TabLaunchContext) -> BTreeMap<String, String> {
         "HRN_MUX_NATIVE_HOOKS".to_owned(),
         if enable_native_mux_hooks { "1" } else { "0" }.to_owned(),
     );
-    match &ctx.role {
+    insert_role_env(&mut env, &ctx.role);
+    env
+}
+
+fn insert_role_env(env: &mut BTreeMap<String, String>, role: &TabLaunchRole) {
+    match role {
         TabLaunchRole::Main {
             tab_id,
             tab_token,
@@ -292,10 +319,9 @@ fn build_common_env(ctx: &TabLaunchContext) -> BTreeMap<String, String> {
             }
         }
     }
-    env
 }
 
-fn system_prompt_for_role(role: &TabLaunchRole) -> String {
+pub(crate) fn system_prompt_for_role(role: &TabLaunchRole) -> String {
     match role {
         TabLaunchRole::Main { tab_id, .. } => format!(
             "You are a Main Agent (L1 Session `{tab_id}`) strictly isolated from sibling sessions \
