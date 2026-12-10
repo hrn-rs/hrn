@@ -38,6 +38,9 @@ pub struct RunFile {
     pub host_key: String,
     /// Daemon start timestamp in Unix milliseconds.
     pub started_at_ms: u64,
+    /// Wire protocol contract version (defaults to `1` for legacy run files).
+    #[serde(default = "crate::protocol::default_protocol_version")]
+    pub protocol_version: u32,
 }
 
 impl RunFile {
@@ -250,6 +253,7 @@ mod tests {
             token: generate_token().expect("tok"),
             host_key: id1.fingerprint.clone(),
             started_at_ms: 123,
+            protocol_version: crate::IPC_PROTOCOL_VERSION,
         };
         write_run_file(&run_path, &rf).expect("write");
         assert_eq!(read_run_file(&run_path).expect("read"), rf);
@@ -300,5 +304,12 @@ mod tests {
         remove_run_file_if_owned(&run_path, 99);
         assert!(!run_path.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_run_file_without_protocol_version_defaults_to_v1() {
+        let legacy = r#"{"pid":7,"addr":"127.0.0.1:4321","token":"abc","host_key":"SHA256:00","started_at_ms":1}"#;
+        let parsed: RunFile = serde_json::from_str(legacy).expect("parse legacy run file");
+        assert_eq!(parsed.protocol_version, crate::IPC_PROTOCOL_VERSION);
     }
 }

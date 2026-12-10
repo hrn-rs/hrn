@@ -187,7 +187,8 @@ impl App {
             // thoughts are spent but never rendered.
             AgentEvent::ThinkingDelta { .. }
             | AgentEvent::StatusChanged { .. }
-            | AgentEvent::AskRequested { .. } => {}
+            | AgentEvent::AskRequested { .. }
+            | AgentEvent::Unknown => {}
         }
     }
 

@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// Internal harness-loop tools that make no sense when invoked as standalone shell commands from
 /// external CLI tabs.
@@ -44,7 +44,6 @@ const INTERNAL_LOOP_TOOLS: &[&str] = &[
 struct TabToolBinding {
     token: String,
     cwd: PathBuf,
-    runtime: AgentRuntime,
     read_only: bool,
 }
 
@@ -85,7 +84,6 @@ impl Drop for TabToolPublication {
 /// Process-wide mux `hrn tool` bridge owning one loopback [`BridgeServer`] and a live table of
 /// per-tab tool scopes and tokens.
 pub(crate) struct MuxToolBridge {
-    runtime: AgentRuntime,
     server: BridgeServer,
     bindings: BindingMap,
 }
@@ -93,9 +91,10 @@ pub(crate) struct MuxToolBridge {
 impl MuxToolBridge {
     /// Bind the loopback `hrn tool` bridge listener on `127.0.0.1:0`, or on the fixed port in
     /// `HRN_TOOL_BRIDGE_PORT` when a firewall only lets known loopback ports through.
-    pub(crate) fn start(runtime: AgentRuntime) -> Result<Self> {
+    pub(crate) fn start(runtime: Arc<RwLock<AgentRuntime>>) -> Result<Self> {
         let bindings: BindingMap = Arc::new(Mutex::new(HashMap::new()));
         let handler = Arc::new(MuxBridgeHandler {
+            runtime,
             bindings: Arc::clone(&bindings),
         });
         let port = std::env::var("HRN_TOOL_BRIDGE_PORT")
@@ -106,11 +105,7 @@ impl MuxToolBridge {
             SocketAddr::from(([127, 0, 0, 1], port)),
             handler,
         )?;
-        Ok(Self {
-            runtime,
-            server,
-            bindings,
-        })
+        Ok(Self { server, bindings })
     }
 
     /// Publish a per-tab tool scope with a fresh random bearer token. Dropping the returned
@@ -122,8 +117,6 @@ impl MuxToolBridge {
         read_only: bool,
     ) -> Result<TabToolPublication> {
         let token = generate_token()?;
-        let tools = build_tab_tool_registry(self.runtime.tools(), read_only);
-        let scoped_runtime = self.runtime.with_tools(tools);
         let sock = format!("{}:{token}:{id}", self.server.addr().port());
         let mut guard = self
             .bindings
@@ -134,7 +127,6 @@ impl MuxToolBridge {
             TabToolBinding {
                 token: token.clone(),
                 cwd,
-                runtime: scoped_runtime,
                 read_only,
             },
         );
@@ -273,21 +265,28 @@ impl Tool for PlainGrepTool {
 }
 
 struct MuxBridgeHandler {
+    runtime: Arc<RwLock<AgentRuntime>>,
     bindings: BindingMap,
 }
 
 impl ToolBridge for MuxBridgeHandler {
     fn handle(&self, request: String, cancel: CancelFlag) -> BoxFuture<Result<Reply>> {
+        let runtime = Arc::clone(&self.runtime);
         let bindings = Arc::clone(&self.bindings);
         Box::pin(async move {
             let line = serde_json::from_str::<Value>(&request)
                 .map_err(|e| HrnError::Tool(format!("bad tool-bridge request: {e}")))?;
-            Ok(answer_request(&bindings, &line, cancel).await)
+            Ok(answer_request(&runtime, &bindings, &line, cancel).await)
         })
     }
 }
 
-async fn answer_request(bindings: &BindingMap, line: &Value, cancel: CancelFlag) -> Reply {
+async fn answer_request(
+    shared_runtime: &Arc<RwLock<AgentRuntime>>,
+    bindings: &BindingMap,
+    line: &Value,
+    cancel: CancelFlag,
+) -> Reply {
     let cid = line
         .get("cid_str")
         .and_then(Value::as_str)
@@ -305,12 +304,21 @@ async fn answer_request(bindings: &BindingMap, line: &Value, cancel: CancelFlag)
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.get(&cid).and_then(|b| {
-            ct_eq(token.as_bytes(), b.token.as_bytes())
-                .then(|| (b.runtime.clone(), b.cwd.clone(), b.read_only))
+            ct_eq(token.as_bytes(), b.token.as_bytes()).then(|| (b.cwd.clone(), b.read_only))
         })
     };
-    let Some((runtime, default_cwd, read_only)) = auth else {
+    let Some((default_cwd, read_only)) = auth else {
         return Reply::err(2, "hrn tool: missing or invalid token\n");
+    };
+    // Read the latest shared `AgentRuntime` so tabs created before async MCP warmup still observe
+    // warmed-up MCP tools on subsequent `hrn tool` calls.
+    let runtime = {
+        let current = shared_runtime
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let tools = build_tab_tool_registry(current.tools(), read_only);
+        current.with_tools(tools)
     };
 
     let name = line.get("tool").and_then(Value::as_str).unwrap_or("");
@@ -551,7 +559,9 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("mkdir");
         std::fs::write(dir.join("sample.rs"), "fn alpha() {}\nfn beta() {}\n").expect("write");
 
-        let bridge = rt.block_on(async { MuxToolBridge::start(make_runtime()).expect("bridge") });
+        let shared = Arc::new(RwLock::new(make_runtime()));
+        let bridge =
+            rt.block_on(async { MuxToolBridge::start(Arc::clone(&shared)).expect("bridge") });
         let rw = bridge
             .publish_tab("tab_1", dir.clone(), false)
             .expect("publish rw");
@@ -620,6 +630,53 @@ mod tests {
         drop(rw);
         let revoked = dial(&rw_sock, "read", &["--path", "sample.rs"], &dir);
         assert_eq!(revoked.code, 2);
+
+        rt.shutdown_background();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn published_tab_sees_mcp_tools_after_async_runtime_swap() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+        let dir = std::env::temp_dir().join(format!("hrn-tool-bridge-mcp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let shared = Arc::new(RwLock::new(make_runtime()));
+        let bridge =
+            rt.block_on(async { MuxToolBridge::start(Arc::clone(&shared)).expect("bridge") });
+        let rw = bridge
+            .publish_tab("tab_warm", dir.clone(), false)
+            .expect("publish tab");
+
+        // Before async MCP warmup, `mcp__docs__search` is absent.
+        let before = dial(rw.sock(), "mcp__docs__search", &[], &dir);
+        assert_eq!(before.code, 2);
+
+        // Simulate daemon MCP warmup swapping the shared `AgentRuntime`.
+        let mut updated_tools = make_runtime().tools().clone();
+        updated_tools.register(Arc::new(StubTool {
+            name: "mcp__docs__search",
+            effect: ToolEffect::ReadOnly,
+            reply: "mcp-doc-hit",
+        }));
+        let rebuilt = make_runtime().with_tools(updated_tools);
+        *shared
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = rebuilt;
+
+        // Already-published tab sees the newly registered read-only MCP tool immediately.
+        let after = dial(rw.sock(), "mcp__docs__search", &[], &dir);
+        assert_eq!(after.code, 0, "{}", String::from_utf8_lossy(&after.stderr));
+        assert!(
+            String::from_utf8_lossy(&after.stdout).contains("mcp-doc-hit"),
+            "{}",
+            String::from_utf8_lossy(&after.stdout)
+        );
 
         rt.shutdown_background();
         let _ = std::fs::remove_dir_all(&dir);

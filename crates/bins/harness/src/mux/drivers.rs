@@ -1279,11 +1279,11 @@ mod tests {
 
     #[test]
     fn codex_trust_projects_toml_escapes_and_includes_forward_slashes() {
-        let dir = PathBuf::from(r"C:\Users\Anek\proj");
+        let dir = PathBuf::from(r"C:\Users\dev\proj");
         let toml = build_codex_trust_projects_toml(&dir);
         assert!(toml.starts_with("projects={"), "{toml}");
         assert!(toml.contains("trust_level=\"trusted\""), "{toml}");
-        assert!(toml.contains("C:/Users/Anek/proj"), "{toml}");
+        assert!(toml.contains("C:/Users/dev/proj"), "{toml}");
     }
 
     #[test]
@@ -1314,10 +1314,10 @@ mod tests {
 
     #[test]
     fn hook_commands_normalize_windows_backslashes_and_verbatim_prefixes() {
-        let verbatim = Path::new(r"\\?\C:\Users\Anek\.cargo\bin\hrn.exe");
+        let verbatim = Path::new(r"\\?\C:\Users\dev\.cargo\bin\hrn.exe");
         assert_eq!(
             hook_exe_path_for_shell(verbatim),
-            "C:/Users/Anek/.cargo/bin/hrn.exe"
+            "C:/Users/dev/.cargo/bin/hrn.exe"
         );
 
         let claude = build_claude_settings_json(verbatim);
@@ -1325,7 +1325,7 @@ mod tests {
             .as_str()
             .expect("claude cmd");
         assert!(
-            claude_cmd.contains("\"C:/Users/Anek/.cargo/bin/hrn.exe\""),
+            claude_cmd.contains("\"C:/Users/dev/.cargo/bin/hrn.exe\""),
             "unexpected claude cmd: {claude_cmd}"
         );
         assert!(
@@ -1339,14 +1339,14 @@ mod tests {
             .as_str()
             .expect("agy cmd");
         assert!(
-            agy_cmd.contains("\"C:/Users/Anek/.cargo/bin/hrn.exe\""),
+            agy_cmd.contains("\"C:/Users/dev/.cargo/bin/hrn.exe\""),
             "unexpected agy cmd: {agy_cmd}"
         );
         assert!(!agy_cmd.contains('\\'), "unexpected backslash: {agy_cmd}");
 
         let codex_cmd = codex_hook_command(verbatim, "Stop");
         assert!(
-            codex_cmd.contains("C:/Users/Anek/.cargo/bin/hrn.exe"),
+            codex_cmd.contains("C:/Users/dev/.cargo/bin/hrn.exe"),
             "unexpected codex cmd: {codex_cmd}"
         );
         assert!(
@@ -1377,7 +1377,7 @@ mod tests {
         let (_, hrn_args, _) = build_hrn_spec(verbatim, &ctx, "sys", true);
         let hrn_hook = hrn_args.last().expect("hook arg");
         assert!(
-            hrn_hook.contains("\"C:/Users/Anek/.cargo/bin/hrn.exe\""),
+            hrn_hook.contains("\"C:/Users/dev/.cargo/bin/hrn.exe\""),
             "unexpected hrn hook: {hrn_hook}"
         );
         assert!(!hrn_hook.contains('\\'), "unexpected backslash: {hrn_hook}");
@@ -1479,7 +1479,7 @@ mod tests {
 
     #[test]
     fn codex_windows_candidates_check_bin_and_hoisted_layouts() {
-        let candidates = codex_windows_candidate_paths(Path::new(r"C:\Users\Anek\AppData\Roaming"));
+        let candidates = codex_windows_candidate_paths(Path::new(r"C:\Users\dev\AppData\Roaming"));
         let joined: Vec<String> = candidates
             .iter()
             .map(|p| p.to_string_lossy().replace('/', "\\"))
@@ -1845,7 +1845,7 @@ mod tests {
 
     #[test]
     fn provider_statuslines_injected_when_enabled_and_skipped_for_leaf() {
-        let verbatim = Path::new(r"\\?\C:\Users\Anek\.cargo\bin\hrn.exe");
+        let verbatim = Path::new(r"\\?\C:\Users\dev\.cargo\bin\hrn.exe");
 
         // Claude
         let claude_on = build_claude_settings_json_with_statusline(verbatim, true);
@@ -1855,7 +1855,7 @@ mod tests {
             .expect("claude statusline cmd");
         assert_eq!(
             claude_cmd,
-            "\"C:/Users/Anek/.cargo/bin/hrn.exe\" statusline --driver claude"
+            "\"C:/Users/dev/.cargo/bin/hrn.exe\" statusline --driver claude"
         );
         assert!(!claude_cmd.contains('\\'), "{claude_cmd}");
 
@@ -1912,7 +1912,7 @@ mod tests {
         assert_eq!(parsed["statusLine"]["enabled"], true);
         assert_eq!(
             parsed["statusLine"]["command"].as_str(),
-            Some("\"C:/Users/Anek/.cargo/bin/hrn.exe\" statusline --driver agy")
+            Some("\"C:/Users/dev/.cargo/bin/hrn.exe\" statusline --driver agy")
         );
 
         let agy_off =

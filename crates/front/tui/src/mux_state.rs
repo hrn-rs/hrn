@@ -439,7 +439,7 @@ impl MuxAppState {
                 }
                 false
             }
-            MuxEvent::HookReceived { .. } => false,
+            MuxEvent::HookReceived { .. } | MuxEvent::Unknown => false,
         }
     }
 

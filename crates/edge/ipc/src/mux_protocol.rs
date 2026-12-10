@@ -724,6 +724,9 @@ pub enum TabTransport {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client: Option<String>,
     },
+    /// Forward-compatible catch-all for newer transport variants emitted by a newer daemon.
+    #[serde(other)]
+    Unknown,
 }
 
 impl TabTransport {
@@ -743,7 +746,7 @@ impl TabTransport {
     #[must_use]
     pub fn client_badge(&self) -> Option<String> {
         match self {
-            Self::Pty => None,
+            Self::Pty | Self::Unknown => None,
             Self::Acp { client } => {
                 let raw = client
                     .as_deref()
@@ -1167,6 +1170,9 @@ pub enum MuxEvent {
         /// Updated daemon configuration snapshot.
         config: Box<MuxConfigDto>,
     },
+    /// Forward-compatible catch-all for newer mux event variants emitted by a newer daemon.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Monotonically sequenced SSE envelope emitted by `GET /v1/mux/events`.
@@ -1666,5 +1672,34 @@ mod tests {
                 client: Some("zed".to_owned())
             }
         );
+    }
+
+    #[test]
+    fn forward_compat_unknown_transport_and_mux_event_deserialize_cleanly() {
+        let mut future_tab = serde_json::to_value(sample_tab(TabTransport::Pty)).expect("json");
+        future_tab["transport"] = serde_json::json!({
+            "kind": "structured",
+            "protocol": "codex_app_server"
+        });
+        let decoded_tab: TabDto = serde_json::from_value(future_tab).expect("decode future tab");
+        assert_eq!(decoded_tab.transport, TabTransport::Unknown);
+
+        let future_event = serde_json::json!({
+            "seq": 99,
+            "timestamp_ms": 12345,
+            "event": {
+                "type": "tab_event_stream_ready",
+                "tab_id": "tab_1"
+            }
+        });
+        let env: MuxEventEnvelope =
+            serde_json::from_value(future_event).expect("decode future mux event");
+        assert!(matches!(env.event, MuxEvent::Unknown));
+
+        let legacy_health =
+            r#"{"status":"ok","pid":1,"version":"0.1.0","host_key":"SHA256:00","sessions":0}"#;
+        let parsed_health: crate::HealthResponse =
+            serde_json::from_str(legacy_health).expect("decode legacy health");
+        assert_eq!(parsed_health.protocol_version, crate::IPC_PROTOCOL_VERSION);
     }
 }

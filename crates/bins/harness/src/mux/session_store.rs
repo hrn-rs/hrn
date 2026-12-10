@@ -6,7 +6,7 @@
 
 use crate::toml_write;
 use hrn_edge_ipc::auth::now_unix_ms;
-use hrn_edge_ipc::{AgentDriverKind, TabRole};
+use hrn_edge_ipc::{AgentDriverKind, TabRole, TabTransport};
 use hrn_kernel::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -85,6 +85,10 @@ pub(crate) struct PersistedTabRecord {
     pub(crate) title: String,
     /// Driver kind (`claude`, `codex`, `agy`, `hrn`, or `shell`).
     pub(crate) driver: AgentDriverKind,
+    /// Backing transport (`Pty` omitted on disk for backward compatibility; prepared for W3
+    /// structured tabs).
+    #[serde(default, skip_serializing_if = "TabTransport::is_pty")]
+    pub(crate) transport: TabTransport,
     /// Tab working directory.
     pub(crate) cwd: String,
     /// Optional model override.
@@ -428,7 +432,8 @@ mod tests {
                 workspace_cwd: None,
                 title: "Director".to_owned(),
                 driver: AgentDriverKind::Agy,
-                cwd: "C:/Users/Anek/assistant".to_owned(),
+                transport: TabTransport::Pty,
+                cwd: "C:/work/assistant".to_owned(),
                 model: None,
                 cli_session_id: Some("conv-001".to_owned()),
                 transcript_path: Some("C:/tmp/conv-001.jsonl".to_owned()),
@@ -439,11 +444,12 @@ mod tests {
             },
             PersistedTabRecord {
                 role: TabRole::Subdirector,
-                workspace_id: Some("ws_sidegig".to_owned()),
-                workspace_cwd: Some("C:/Users/Anek/sidegig".to_owned()),
+                workspace_id: Some("ws_proj_a".to_owned()),
+                workspace_cwd: Some("C:/work/project-a".to_owned()),
                 title: "Sub-director".to_owned(),
                 driver: AgentDriverKind::Claude,
-                cwd: "C:/Users/Anek/sidegig".to_owned(),
+                transport: TabTransport::Pty,
+                cwd: "C:/work/project-a".to_owned(),
                 model: Some("opus".to_owned()),
                 cli_session_id: Some("claude-sd-1".to_owned()),
                 transcript_path: None,
@@ -454,11 +460,12 @@ mod tests {
             },
             PersistedTabRecord {
                 role: TabRole::Session,
-                workspace_id: Some("ws_sidegig".to_owned()),
-                workspace_cwd: Some("C:/Users/Anek/sidegig".to_owned()),
+                workspace_id: Some("ws_proj_a".to_owned()),
+                workspace_cwd: Some("C:/work/project-a".to_owned()),
                 title: "dev".to_owned(),
                 driver: AgentDriverKind::Codex,
-                cwd: "C:/Users/Anek/sidegig".to_owned(),
+                transport: TabTransport::Pty,
+                cwd: "C:/work/project-a".to_owned(),
                 model: Some("gpt-5".to_owned()),
                 cli_session_id: Some("codex-sess-9".to_owned()),
                 transcript_path: None,
@@ -583,63 +590,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn history_roundtrip_preserves_last_orchestrators_and_recent_closed_ring() {
-        let dir = temp_dir("history");
-        let dir_rec = PersistedTabRecord {
-            role: TabRole::Director,
-            workspace_id: None,
-            workspace_cwd: None,
-            title: "Director".to_owned(),
-            driver: AgentDriverKind::Agy,
-            cwd: "C:/Users/Anek/assistant".to_owned(),
-            model: None,
-            cli_session_id: Some("11111111-2222-3333-4444-555555555555".to_owned()),
+    fn sample_history_record(
+        role: TabRole,
+        ws: Option<(&str, &str)>,
+        title: &str,
+        driver: AgentDriverKind,
+        cwd: &str,
+        sid: &str,
+    ) -> PersistedTabRecord {
+        PersistedTabRecord {
+            role,
+            workspace_id: ws.map(|(id, _)| id.to_owned()),
+            workspace_cwd: ws.map(|(_, c)| c.to_owned()),
+            title: title.to_owned(),
+            driver,
+            transport: TabTransport::Pty,
+            cwd: cwd.to_owned(),
+            model: (role == TabRole::Subdirector).then(|| "opus".to_owned()),
+            cli_session_id: Some(sid.to_owned()),
             transcript_path: None,
             cols: 120,
             rows: 36,
             watched_by_subdirector: false,
             watched_by_director: false,
-        };
+        }
+    }
+
+    #[test]
+    fn history_roundtrip_preserves_last_orchestrators_and_recent_closed_ring() {
+        let dir = temp_dir("history");
+        let dir_rec = sample_history_record(
+            TabRole::Director,
+            None,
+            "Director",
+            AgentDriverKind::Agy,
+            "C:/work/assistant",
+            "11111111-2222-3333-4444-555555555555",
+        );
+        let ws = Some(("ws_proj_b", "C:/work/project-b"));
         let mut sds = Vec::new();
-        upsert_subdirector_history(
-            &mut sds,
-            PersistedTabRecord {
-                role: TabRole::Subdirector,
-                workspace_id: Some("ws_afm".to_owned()),
-                workspace_cwd: Some("C:/work/afm".to_owned()),
-                title: "Sub-director".to_owned(),
-                driver: AgentDriverKind::Claude,
-                cwd: "C:/work/afm".to_owned(),
-                model: Some("opus".to_owned()),
-                cli_session_id: Some("old-sd".to_owned()),
-                transcript_path: None,
-                cols: 120,
-                rows: 36,
-                watched_by_subdirector: false,
-                watched_by_director: false,
-            },
-            |p| p.to_string_lossy().to_ascii_lowercase(),
-        );
-        upsert_subdirector_history(
-            &mut sds,
-            PersistedTabRecord {
-                role: TabRole::Subdirector,
-                workspace_id: Some("ws_afm".to_owned()),
-                workspace_cwd: Some("C:/work/afm".to_owned()),
-                title: "Sub-director".to_owned(),
-                driver: AgentDriverKind::Claude,
-                cwd: "C:/work/afm".to_owned(),
-                model: Some("opus".to_owned()),
-                cli_session_id: Some("new-sd".to_owned()),
-                transcript_path: None,
-                cols: 120,
-                rows: 36,
-                watched_by_subdirector: false,
-                watched_by_director: false,
-            },
-            |p| p.to_string_lossy().to_ascii_lowercase(),
-        );
+        for sid in ["old-sd", "new-sd"] {
+            upsert_subdirector_history(
+                &mut sds,
+                sample_history_record(
+                    TabRole::Subdirector,
+                    ws,
+                    "Sub-director",
+                    AgentDriverKind::Claude,
+                    "C:/work/project-b",
+                    sid,
+                ),
+                |p| p.to_string_lossy().to_ascii_lowercase(),
+            );
+        }
         assert_eq!(sds.len(), 1);
         assert_eq!(sds[0].cli_session_id.as_deref(), Some("new-sd"));
 
@@ -647,21 +650,14 @@ mod tests {
         for i in 0..25 {
             push_recent_closed(
                 &mut recent,
-                PersistedTabRecord {
-                    role: TabRole::Session,
-                    workspace_id: Some("ws_afm".to_owned()),
-                    workspace_cwd: Some("C:/work/afm".to_owned()),
-                    title: format!("tab-{i}"),
-                    driver: AgentDriverKind::Claude,
-                    cwd: "C:/work/afm".to_owned(),
-                    model: None,
-                    cli_session_id: Some(format!("claude-id-{i}")),
-                    transcript_path: None,
-                    cols: 120,
-                    rows: 36,
-                    watched_by_subdirector: false,
-                    watched_by_director: false,
-                },
+                sample_history_record(
+                    TabRole::Session,
+                    ws,
+                    &format!("tab-{i}"),
+                    AgentDriverKind::Claude,
+                    "C:/work/project-b",
+                    &format!("claude-id-{i}"),
+                ),
             );
         }
         assert_eq!(recent.len(), MAX_RECENT_CLOSED_SESSIONS);
@@ -678,7 +674,7 @@ mod tests {
         let loaded = load_persisted_sessions(&dir);
         assert_eq!(find_last_director(&loaded), Some(&dir_rec));
         assert_eq!(
-            find_last_subdirector(&loaded, Some("ws_afm"), "c:/work/afm", |p| p
+            find_last_subdirector(&loaded, Some("ws_proj_b"), "c:/work/project-b", |p| p
                 .to_string_lossy()
                 .to_ascii_lowercase())
             .and_then(|r| r.cli_session_id.as_deref()),
@@ -687,5 +683,21 @@ mod tests {
         assert_eq!(loaded.recent_closed.len(), MAX_RECENT_CLOSED_SESSIONS);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persisted_tab_record_transport_backward_and_forward_compat() {
+        // Legacy snapshot omitting `transport` defaults cleanly to `TabTransport::Pty`.
+        let legacy = r#"{"role":"session","title":"dev","driver":"codex","cwd":"C:/repo"}"#;
+        let rec: PersistedTabRecord = serde_json::from_str(legacy).expect("legacy record");
+        assert_eq!(rec.transport, TabTransport::Pty);
+        let serialized = serde_json::to_value(&rec).expect("re-serialize");
+        assert!(serialized.get("transport").is_none());
+
+        // Forward snapshot with a newer structured transport deserializes without failing boot.
+        let future = r#"{"role":"session","title":"dev","driver":"codex","transport":{"kind":"structured","protocol":"codex_app_server"},"cwd":"C:/repo"}"#;
+        let future_rec: PersistedTabRecord =
+            serde_json::from_str(future).expect("future structured record");
+        assert_eq!(future_rec.transport, TabTransport::Unknown);
     }
 }

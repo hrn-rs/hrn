@@ -65,4 +65,9 @@ fn dag_payloads_roundtrip() {
         let back: AgentEvent = serde_json::from_str(&json).expect("deserialize event");
         assert_eq!(back, ev);
     }
+    // Forward-compat: unknown AgentEvent variants deserialize to `AgentEvent::Unknown`.
+    let unknown: AgentEvent =
+        serde_json::from_str(r#"{"type":"future_provider_event","payload":123}"#)
+            .expect("decode unknown agent event");
+    assert_eq!(unknown, AgentEvent::Unknown);
 }

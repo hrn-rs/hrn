@@ -48,7 +48,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
@@ -396,7 +396,7 @@ impl Drop for RestartingTabGuard {
 
 /// Daemon-side `hrn-mux` state manager implementing [`MuxBackend`].
 pub(crate) struct MuxManager {
-    runtime: AgentRuntime,
+    runtime: Arc<RwLock<AgentRuntime>>,
     data_dir: PathBuf,
     admin_token: String,
     boot_epoch: String,
@@ -429,7 +429,7 @@ impl MuxManager {
     /// Create a multiplexer manager initialized from daemon `[mux]` config and optional persistence
     /// target path (`config.toml`).
     pub(crate) fn new_with_config(
-        runtime: AgentRuntime,
+        runtime: Arc<RwLock<AgentRuntime>>,
         data_dir: PathBuf,
         admin_token: String,
         mux_config: MuxConfigDto,
@@ -493,12 +493,19 @@ impl MuxManager {
         (guard.orchestrator_notify, guard.notify_max_per_hour)
     }
 
+    fn current_runtime(&self) -> AgentRuntime {
+        self.runtime
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     fn ensure_tool_bridge(&self) -> Option<Arc<MuxToolBridge>> {
         let mut slot = lock_unpoisoned(&self.tool_bridge);
         if let Some(existing) = slot.as_ref() {
             return Some(Arc::clone(existing));
         }
-        let bridge = Arc::new(MuxToolBridge::start(self.runtime.clone()).ok()?);
+        let bridge = Arc::new(MuxToolBridge::start(Arc::clone(&self.runtime)).ok()?);
         *slot = Some(Arc::clone(&bridge));
         Some(bridge)
     }
@@ -764,6 +771,9 @@ impl MuxManager {
             .map(|ws| (normalize_cwd_key(Path::new(&ws.cwd)), ws.id))
             .collect();
         for record in saved.tabs.iter().filter(|r| r.role == TabRole::Session) {
+            if record.transport.is_acp() {
+                continue;
+            }
             let cwd_path = Path::new(&record.cwd);
             if !cwd_path.is_dir() {
                 self.report_restore_failure(
@@ -3021,7 +3031,7 @@ impl MuxManager {
         let tid = tab_id;
         let sid = alloc.sub_id;
         let input = TierALeafInput {
-            runtime: self.runtime.clone(),
+            runtime: self.current_runtime(),
             data_dir: self.data_dir.clone(),
             tab_id: tid.clone(),
             sub_id: sid.clone(),
@@ -3069,7 +3079,7 @@ impl MuxManager {
             max_steps: req.max_steps,
         };
         let input = TierCLeafInput {
-            runtime: self.runtime.clone(),
+            runtime: self.current_runtime(),
             data_dir: self.data_dir.clone(),
             tab_id: tab_id.clone(),
             sub_id: alloc.sub_id.clone(),
@@ -5324,6 +5334,7 @@ fn build_persisted_record_locked(state: &MuxState, tab_id: &str) -> Option<Persi
         workspace_cwd,
         title: tab.dto.title.clone(),
         driver: tab.dto.driver,
+        transport: tab.dto.transport.clone(),
         cwd: tab.dto.cwd.clone(),
         model: tab.dto.model.clone(),
         cli_session_id,
@@ -6429,7 +6440,7 @@ Do you want to proceed?\n\
             hrn_harness::HarnessConfig::default(),
         );
         let mgr = Arc::new(MuxManager::new_with_config(
-            runtime,
+            Arc::new(RwLock::new(runtime)),
             data_dir,
             "admin-test-token".to_owned(),
             cfg,
@@ -6990,7 +7001,7 @@ default = \"test\"
                 hrn_harness::HarnessConfig::default(),
             );
             Arc::new(MuxManager::new_with_config(
-                runtime,
+                Arc::new(RwLock::new(runtime)),
                 data_dir.clone(),
                 "admin-test-token".to_owned(),
                 cfg,
@@ -7189,6 +7200,7 @@ default = \"test\"
             workspace_cwd: Some(work_dir.to_string_lossy().into_owned()),
             title: "Harness".to_owned(),
             driver: AgentDriverKind::Agy,
+            transport: TabTransport::Pty,
             cwd: base.join("deleted-dir").to_string_lossy().into_owned(),
             model: None,
             cli_session_id: None,
@@ -7460,6 +7472,7 @@ default = \"test\"
         let make_state = |title: &str| PersistedMuxState {
             tabs: vec![PersistedTabRecord {
                 driver: AgentDriverKind::Shell,
+                transport: TabTransport::Pty,
                 role: TabRole::Session,
                 cwd: base.to_string_lossy().into_owned(),
                 workspace_id: None,
