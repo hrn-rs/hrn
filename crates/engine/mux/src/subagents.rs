@@ -5,11 +5,11 @@
 //!   `ProcessJob`, with `HRN_SUB_LEAF=1`, `HRN_SUB_RETURN`, real CLI read-only flags, and the
 //!   exact same `prepare_isolation` / `finalize_delegation_isolation` envelope.
 
-use crate::mux::drivers::{
+use crate::drivers::{
     CleanupGuard, TabLaunchContext, TabLaunchRole, build_launch_spec, graceful_exit_pane,
     spawn_claude_trust_watcher, submit_prompt_to_pane,
 };
-use crate::mux::tool_bridge::{MuxToolBridge, TabToolPublication};
+use crate::tool_bridge::{MuxToolBridge, TabToolPublication};
 use hrn_edge_ipc::auth::now_unix_ms;
 use hrn_edge_ipc::{AgentDriverKind, SubagentPaneDto, SubagentStatus, SubagentTier};
 use hrn_edge_proc::{ProcessJob, PtyPane};

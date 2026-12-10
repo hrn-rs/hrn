@@ -13,9 +13,10 @@ const MAX_LINE_CHARS: usize = 200;
 const HOOK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Env var naming the program to run on turn-done.
-pub(crate) const TURN_DONE_CMD_ENV: &str = "HRN_TURN_DONE_CMD";
+pub const TURN_DONE_CMD_ENV: &str = "HRN_TURN_DONE_CMD";
 
-pub(crate) fn spawn_turn_done_hook(
+/// Spawn a background task invoking `program` once per completed tab turn.
+pub fn spawn_turn_done_hook(
     mut rx: broadcast::Receiver<MuxEventEnvelope>,
     program: PathBuf,
 ) -> tokio::task::JoinHandle<()> {

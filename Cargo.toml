@@ -13,6 +13,7 @@ members = [
     "crates/edge/store",
     "crates/edge/ast",
     "crates/edge/tools",
+    "crates/engine/mux",
     "crates/front/tui",
     "crates/modules/ast",
     "crates/modules/browser",
@@ -100,6 +101,7 @@ hrn-edge-rt = { path = "crates/edge/rt" }
 hrn-edge-ast = { path = "crates/edge/ast" }
 hrn-edge-store = { path = "crates/edge/store" }
 hrn-edge-tools = { path = "crates/edge/tools" }
+hrn-mux = { path = "crates/engine/mux" }
 hrn-harness = { path = "crates/harness" }
 hrn-tui = { path = "crates/front/tui" }
 hrn-mod-ast = { path = "crates/modules/ast" }

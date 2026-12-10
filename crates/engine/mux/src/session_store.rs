@@ -4,12 +4,52 @@
 //! local data directory so `hrn daemon` restores workspaces, tabs, titles, models, and native
 //! driver session IDs (`--resume` / `codex resume`) across restarts.
 
-use crate::toml_write;
 use hrn_edge_ipc::auth::now_unix_ms;
 use hrn_edge_ipc::{AgentDriverKind, TabRole, TabTransport};
-use hrn_kernel::Result;
+use hrn_kernel::{HrnError, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn atomic_write_file(path: &Path, content: &str) -> Result<()> {
+    let target = if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+        && let Ok(real) = std::fs::canonicalize(path)
+    {
+        real
+    } else {
+        path.to_path_buf()
+    };
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| HrnError::Io(format!("create `{}`: {e}", parent.display())))?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.tmp-{}-{seq}",
+        target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("mux-sessions.json"),
+        std::process::id()
+    );
+    let tmp_path = target.with_file_name(tmp_name);
+    std::fs::write(&tmp_path, content)
+        .map_err(|e| HrnError::Io(format!("write temp `{}`: {e}", tmp_path.display())))?;
+    if let Err(rename_err) = std::fs::rename(&tmp_path, &target) {
+        let _ = std::fs::remove_file(&tmp_path);
+        std::fs::write(&target, content).map_err(|write_err| {
+            HrnError::Io(format!(
+                "write `{}` failed (rename: {rename_err}; fallback: {write_err})",
+                target.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
 
 /// On-disk schema version for `mux-sessions.json`.
 pub(crate) const PERSISTED_MUX_SCHEMA_VERSION: u32 = 1;
@@ -139,7 +179,7 @@ pub(crate) fn save_persisted_state(data_dir: &Path, mut state: PersistedMuxState
     state.version = PERSISTED_MUX_SCHEMA_VERSION;
     state.saved_at_ms = now_unix_ms();
     let json = serde_json::to_string_pretty(&state)?;
-    toml_write::atomic_write(&path, &format!("{json}\n"))
+    atomic_write_file(&path, &format!("{json}\n"))
 }
 
 /// Atomically persist `tabs` into `<data_dir>/mux-sessions.json`.

@@ -1,7 +1,7 @@
 //! Normalized hook-event parsing and read-only JSONL transcript fallback for `claude`, `codex`,
 //! `agy`, and `hrn` tabs and Tier C child panes.
 
-use crate::mux::session_store::extract_session_id_from_transcript;
+use crate::session_store::extract_session_id_from_transcript;
 use hrn_edge_ipc::{AgentDriverKind, HookIngestBody, TabStatus};
 use hrn_edge_store::{JsonlTailer, TailEventKind, TailSource, TranscriptTailParser};
 use serde_json::Value;

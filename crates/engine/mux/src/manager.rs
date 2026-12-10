@@ -2,32 +2,32 @@
 //! isolation, constant-time per-tab hook & subagent tokens, dual-channel hook/transcript updates,
 //! optional Tab `#0` Conductor (`HRN_HUB_ADMIN=1`), and flat (`depth = 1`) leaf subagents.
 
-use crate::mux::config_store::{detect_available_drivers, normalize_mux_config, save_mux_config};
-use crate::mux::drivers::{
+use crate::config_store::{detect_available_drivers, normalize_mux_config};
+use crate::drivers::{
     CleanupGuard, PASTE_ENTER_DELAY, TabLaunchContext, TabLaunchRole, build_launch_spec,
     graceful_exit_pane, spawn_claude_trust_watcher, submit_prompt_to_pane,
 };
-use crate::mux::hooks::{parse_hook_event, read_last_assistant_from_transcript};
-use crate::mux::notify::{
+use crate::hooks::{parse_hook_event, read_last_assistant_from_transcript};
+use crate::host::MuxHost;
+use crate::notify::{
     DEFAULT_TAB_WAIT_TIMEOUT_SECS, InboxReadiness, NoticeKind, OrchestratorInbox,
     PendingOrchestratorNotice, TabWatch, classify_transition_notice,
     disarm_watchers_on_human_takeover, format_rate_limit_warning, format_wakeup_prompt,
     register_tab_watch, should_disarm_watchers_on_human_input, tab_matches_wait_mode,
 };
-use crate::mux::session_store::{
+use crate::session_store::{
     PersistedMuxState, PersistedTabRecord, extract_session_id_from_transcript, find_last_director,
     find_last_subdirector, find_saved_director, find_saved_subdirector,
     is_valid_session_id_for_driver, load_persisted_sessions, push_recent_closed,
     record_matches_workspace, resolve_session_id, save_persisted_state, upsert_subdirector_history,
     validate_resume_id,
 };
-use crate::mux::subagents::{
+use crate::subagents::{
     InitialSubagentSpec, LeafOutcome, LeafRuntimeTarget, SharedIsolation, TierALeafInput,
     TierCLeafInput, await_tier_c_leaf, initial_subagent_dto, preview_text, resolve_leaf_target,
     run_tier_a_leaf, salvage_leaf_isolation, spawn_tier_c_leaf,
 };
-use crate::mux::tool_bridge::{MuxToolBridge, TabToolPublication};
-use crate::session_hub::lock_unpoisoned;
+use crate::tool_bridge::{MuxToolBridge, TabToolPublication};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use hrn_edge_ipc::auth::{ct_eq, now_unix_ms};
 use hrn_edge_ipc::{
@@ -41,6 +41,7 @@ use hrn_edge_ipc::{
     generate_token,
 };
 use hrn_edge_proc::{ProcessJob, PtyPane, VirtualPane, remove_worktree};
+use hrn_edge_rt::lock_unpoisoned;
 use hrn_harness::{AgentRuntime, ScopePolicy};
 use hrn_kernel::{BoxFuture, CancelFlag, HrnError, Result};
 use std::collections::{HashMap, HashSet};
@@ -395,8 +396,9 @@ impl Drop for RestartingTabGuard {
 }
 
 /// Daemon-side `hrn-mux` state manager implementing [`MuxBackend`].
-pub(crate) struct MuxManager {
+pub struct MuxManager {
     runtime: Arc<RwLock<AgentRuntime>>,
+    host: Arc<dyn MuxHost>,
     data_dir: PathBuf,
     admin_token: String,
     boot_epoch: String,
@@ -426,14 +428,15 @@ impl Drop for MuxManager {
 }
 
 impl MuxManager {
-    /// Create a multiplexer manager initialized from daemon `[mux]` config and optional persistence
-    /// target path (`config.toml`).
-    pub(crate) fn new_with_config(
+    /// Create a multiplexer manager initialized from daemon `[mux]` config, optional persistence
+    /// target path (`config.toml`), and host integration callbacks.
+    pub fn new_with_config(
         runtime: Arc<RwLock<AgentRuntime>>,
         data_dir: PathBuf,
         admin_token: String,
         mux_config: MuxConfigDto,
         config_path: Option<PathBuf>,
+        host: Arc<dyn MuxHost>,
     ) -> Self {
         let mux_config = normalize_mux_config(mux_config);
         let mut initial_state = MuxState::new();
@@ -448,6 +451,7 @@ impl MuxManager {
             .unwrap_or_else(|| "0000".to_owned());
         Self {
             runtime,
+            host,
             data_dir,
             admin_token,
             boot_epoch,
@@ -470,7 +474,7 @@ impl MuxManager {
     }
 
     /// Ensure the background orchestrator wakeup dispatcher is running (idempotent, leak-free).
-    pub(crate) fn ensure_notification_dispatcher(self: &Arc<Self>) {
+    pub fn ensure_notification_dispatcher(self: &Arc<Self>) {
         if self
             .dispatcher_started
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -511,7 +515,7 @@ impl MuxManager {
     }
 
     /// Synchronously restore persisted `[mux.workspaces]` directories before clients attach.
-    pub(crate) fn restore_saved_workspaces(&self) {
+    pub fn restore_saved_workspaces(&self) {
         let saved = {
             let guard = lock_unpoisoned(&self.mux_config);
             guard.workspaces.clone()
@@ -547,7 +551,7 @@ impl MuxManager {
 
     /// Optionally auto-start the Global Director and/or per-workspace Sub-directors and restore
     /// persisted sessions from `mux-sessions.json` after daemon boot.
-    pub(crate) async fn auto_start_orchestrators(self: Arc<Self>, default_cwd: PathBuf) {
+    pub async fn auto_start_orchestrators(self: Arc<Self>, default_cwd: PathBuf) {
         let cfg = { lock_unpoisoned(&self.mux_config).clone() };
         let saved = if cfg.persist_sessions {
             load_persisted_sessions(&self.data_dir)
@@ -1049,7 +1053,7 @@ impl MuxManager {
             next.workspaces = merge_saved_workspaces(&live, &next.workspaces);
         }
         if let Some(path) = self.config_path.as_deref() {
-            save_mux_config(path, &next)?;
+            self.host.save_mux_config(path, &next)?;
         }
         let mut snapshot = {
             let mut guard = lock_unpoisoned(&self.mux_config);
@@ -1092,7 +1096,7 @@ impl MuxManager {
             guard.clone()
         };
         if let Some(path) = self.config_path.as_deref() {
-            let _ = save_mux_config(path, &updated);
+            let _ = self.host.save_mux_config(path, &updated);
         }
         let mut snapshot = updated;
         snapshot.detected_drivers = detect_available_drivers();
@@ -1103,7 +1107,7 @@ impl MuxManager {
 
     /// Record the bound loopback HTTP daemon address so newly spawned tabs receive exact
     /// `HRN_MUX_URL` and `HRN_HOOK_URL` endpoints.
-    pub(crate) fn set_daemon_addr(&self, addr: SocketAddr) {
+    pub fn set_daemon_addr(&self, addr: SocketAddr) {
         *lock_unpoisoned(&self.daemon_addr) = Some(addr);
     }
 
@@ -1115,7 +1119,8 @@ impl MuxManager {
         Ok(format!("http://{addr}"))
     }
 
-    pub(crate) fn subscribe_events(&self) -> broadcast::Receiver<MuxEventEnvelope> {
+    /// Subscribe to the live broadcast stream of [`MuxEventEnvelope`] updates.
+    pub fn subscribe_events(&self) -> broadcast::Receiver<MuxEventEnvelope> {
         self.events_tx.subscribe()
     }
 
@@ -1130,7 +1135,7 @@ impl MuxManager {
 
     /// Gracefully close every active tab in parallel and terminate all `ProcessJob`s during daemon
     /// shutdown so multi-tab teardown stays bounded by a single tab's grace period.
-    pub(crate) async fn shutdown_all(self: &Arc<Self>) {
+    pub async fn shutdown_all(self: &Arc<Self>) {
         // Persist live tabs BEFORE setting `shutting_down` and tearing down PTYs so `mux-sessions.json`
         // captures the exact live session set and shutdown teardown never clears it.
         self.persist_live_sessions_flush().await;
@@ -2811,7 +2816,7 @@ impl MuxManager {
         &self,
         tab_id: &str,
         child_sub_id: &str,
-        action: &crate::mux::hooks::ParsedHookAction,
+        action: &crate::hooks::ParsedHookAction,
     ) -> Result<()> {
         let mut guard = lock_unpoisoned(&self.state);
         let Some(tab) = guard.tabs.get_mut(tab_id) else {
@@ -2836,7 +2841,7 @@ impl MuxManager {
     fn apply_tab_hook(
         &self,
         tab_id: &str,
-        action: crate::mux::hooks::ParsedHookAction,
+        action: crate::hooks::ParsedHookAction,
     ) -> Result<TabHookOutcome> {
         let (notify_enabled, _) = self.orchestrator_notify_config();
         let mut guard = lock_unpoisoned(&self.state);
@@ -3957,7 +3962,7 @@ impl MuxManager {
 
 /// Thin newtype implementing [`MuxBackend`] for a shared [`Arc<MuxManager>`].
 #[derive(Clone)]
-pub(crate) struct MuxBackendHandle(pub(crate) Arc<MuxManager>);
+pub struct MuxBackendHandle(pub Arc<MuxManager>);
 
 impl MuxBackend for MuxBackendHandle {
     fn list_workspaces(&self) -> BoxFuture<Result<Vec<WorkspaceDto>>> {
@@ -5533,7 +5538,7 @@ fn record_passive_subagents(
     tab: &mut TabEntry,
     tab_id: &str,
     now: u64,
-    start: Option<crate::mux::hooks::PassiveSubagentInfo>,
+    start: Option<crate::hooks::PassiveSubagentInfo>,
     stop: Option<(String, Option<String>)>,
 ) -> Vec<SubagentPaneDto> {
     let mut passive = Vec::new();
@@ -6445,6 +6450,7 @@ Do you want to proceed?\n\
             "admin-test-token".to_owned(),
             cfg,
             None,
+            Arc::new(crate::host::NoopMuxHost),
         ));
         mgr.set_daemon_addr(SocketAddr::from(([127, 0, 0, 1], 49123)));
         (mgr, base)
@@ -6958,6 +6964,15 @@ Do you want to proceed?\n\
         );
     }
 
+    struct JsonConfigMuxHost;
+    impl MuxHost for JsonConfigMuxHost {
+        fn save_mux_config(&self, config_path: &Path, cfg: &MuxConfigDto) -> Result<()> {
+            let raw = serde_json::to_string_pretty(cfg)?;
+            std::fs::write(config_path, raw)
+                .map_err(|e| HrnError::Io(format!("write test mux config: {e}")))
+        }
+    }
+
     #[tokio::test]
     async fn workspace_ids_persist_stably_across_close_and_daemon_restart() {
         let base = std::env::temp_dir().join(format!(
@@ -6967,29 +6982,13 @@ Do you want to proceed?\n\
         ));
         let _ = std::fs::remove_dir_all(&base);
         let data_dir = base.join("data");
-        let cfg_path = base.join("config.toml");
+        let cfg_path = base.join("mux-config.json");
         let dir_a = base.join("alpha");
         let dir_eco = base.join("Ecosystem");
         let dir_dup = base.join("other").join("Ecosystem");
         for d in [&data_dir, &dir_a, &dir_eco, &dir_dup] {
             std::fs::create_dir_all(d).expect("mkdir");
         }
-        let seed_cfg = "\
-[[providers]]
-name = \"gateway\"
-kind = \"openai_chat\"
-base_url = \"http://127.0.0.1:1/v1\"
-api_key_env = \"OPENAI_API_KEY\"
-
-[models.test]
-provider = \"gateway\"
-id = \"test-model\"
-context_window = 128000
-
-[roles]
-default = \"test\"
-";
-        std::fs::write(&cfg_path, seed_cfg).expect("seed config.toml");
 
         let mk_mgr = |cfg: MuxConfigDto| {
             let store = Arc::new(hrn_edge_store::SqliteStore::open_in_memory().expect("mem store"));
@@ -7006,6 +7005,7 @@ default = \"test\"
                 "admin-test-token".to_owned(),
                 cfg,
                 Some(cfg_path.clone()),
+                Arc::new(JsonConfigMuxHost),
             ))
         };
 
@@ -7032,15 +7032,15 @@ default = \"test\"
         assert_eq!(ws_eco.id, "ws_ecosystem");
         assert_eq!(ws_dup.id, "ws_ecosystem_2");
 
-        // Close the first workspace (`ws_alpha`), then restart daemon from persisted config.toml.
+        // Close the first workspace (`ws_alpha`), then restart daemon from persisted config.
         Arc::clone(&mgr1)
             .close_workspace_inner(ws_a.id.clone())
             .await
             .expect("close alpha");
 
         let raw_cfg = std::fs::read_to_string(&cfg_path).expect("read saved config");
-        let parsed = crate::config::Config::parse(&raw_cfg).expect("parse saved config");
-        let mgr2 = mk_mgr(parsed.mux);
+        let parsed: MuxConfigDto = serde_json::from_str(&raw_cfg).expect("parse saved config");
+        let mgr2 = mk_mgr(parsed);
         mgr2.restore_saved_workspaces();
         let restored = mgr2.list_workspaces_inner();
         let ids: Vec<&str> = restored.iter().map(|w| w.id.as_str()).collect();
@@ -7254,6 +7254,66 @@ default = \"test\"
         }
     }
 
+    struct TestGitIsolator {
+        fallback: Arc<hrn_harness::ArtifactStore>,
+    }
+
+    impl hrn_harness::WorktreeIsolator for TestGitIsolator {
+        fn prepare(
+            &self,
+            repo_cwd: &Path,
+            agent_id: &str,
+        ) -> BoxFuture<Result<hrn_harness::IsolatedWorktree>> {
+            let repo = repo_cwd.to_path_buf();
+            let clean = hrn_edge_proc::sanitize_worktree_slug(agent_id, "agent");
+            let slug = format!("task-{clean}");
+            let branch = format!("hrn/task/{clean}");
+            Box::pin(async move {
+                let info =
+                    hrn_edge_proc::add_worktree_on_branch(&repo, &slug, &branch, Some("HEAD"))
+                        .await?;
+                Ok(hrn_harness::IsolatedWorktree {
+                    path: info.path,
+                    branch,
+                    repo_cwd: repo,
+                })
+            })
+        }
+
+        fn finalize(
+            &self,
+            worktree: &hrn_harness::IsolatedWorktree,
+            req: hrn_harness::IsolationFinalize,
+        ) -> BoxFuture<Result<hrn_harness::IsolationOutcome>> {
+            let wt = worktree.clone();
+            let fallback = Arc::clone(&self.fallback);
+            Box::pin(async move {
+                let patch = hrn_edge_proc::capture_patch(&wt.path).await?;
+                let mut outcome = hrn_harness::IsolationOutcome::default();
+                if !patch.trim().is_empty() {
+                    let store = req.artifacts.as_deref().unwrap_or(&fallback);
+                    outcome.patch_path =
+                        Some(store.write_patch(&req.root_session_id, &req.agent_id, &patch)?);
+                    if req.config.merge == "branch" {
+                        let _ = hrn_edge_proc::commit_worktree_branch(
+                            &wt.path,
+                            &format!("salvage {}", req.agent_id),
+                        )
+                        .await?;
+                        outcome.branch = Some(wt.branch.clone());
+                    }
+                }
+                Ok(outcome)
+            })
+        }
+
+        fn cleanup(&self, worktree: &hrn_harness::IsolatedWorktree) -> BoxFuture<Result<()>> {
+            let repo = worktree.repo_cwd.clone();
+            let target = worktree.path.to_string_lossy().into_owned();
+            Box::pin(async move { remove_worktree(&repo, &target, true).await })
+        }
+    }
+
     #[tokio::test]
     async fn closing_tab_salvages_subagent_worktree_patch_and_branch_outside_artifacts_dir() {
         let (mgr, base) = make_test_manager("close-salvage", MuxConfigDto::default());
@@ -7261,9 +7321,9 @@ default = \"test\"
         init_salvage_repo(&repo);
 
         let artifacts_store = Arc::new(hrn_harness::ArtifactStore::new(mgr.data_dir.clone()));
-        let isolator: Arc<dyn hrn_harness::WorktreeIsolator> = Arc::new(
-            crate::task_isolation::GitWorktreeIsolator::new(Some(Arc::clone(&artifacts_store))),
-        );
+        let isolator: Arc<dyn hrn_harness::WorktreeIsolator> = Arc::new(TestGitIsolator {
+            fallback: Arc::clone(&artifacts_store),
+        });
         let wt = isolator
             .prepare(&repo, "tab_1-sub_01")
             .await

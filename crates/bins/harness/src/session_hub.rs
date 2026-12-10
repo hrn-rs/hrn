@@ -15,21 +15,16 @@ use hrn_kernel::{
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{broadcast, oneshot};
+
+pub(crate) use hrn_edge_rt::lock_unpoisoned;
 
 /// Default per-session event broadcast capacity for multi-session hubs.
 pub(crate) const DEFAULT_EVENT_BUS_CAP: usize = 256;
 /// Cancellation poll cadence while awaiting an interactive approval or `ask` reply.
 const PROMPT_CANCEL_POLL: Duration = Duration::from_millis(100);
-
-/// Acquire a [`Mutex`] guard recovering transparently from lock poisoning.
-pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
 
 /// First-responder-wins channel shared between desktop UI prompts and remote/daemon clients.
 pub(crate) type SharedApprovalReply = Arc<Mutex<Option<oneshot::Sender<ApprovalDecision>>>>;

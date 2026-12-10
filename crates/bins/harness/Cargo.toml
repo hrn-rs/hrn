@@ -47,6 +47,7 @@ hrn-edge-store.workspace = true
 hrn-edge-tools.workspace = true
 hrn-harness.workspace = true
 hrn-kernel.workspace = true
+hrn-mux.workspace = true
 hrn-mod-ast = { workspace = true, optional = true }
 hrn-mod-browser = { workspace = true, optional = true }
 hrn-mod-checkpoint = { workspace = true, optional = true }

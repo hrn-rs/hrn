@@ -2,11 +2,11 @@
 //! including refcounted multi-tab hook-file injection/restoration, bracketed-paste submission,
 //! `codex queue` Turn 2+ injection, and graceful exit sequences.
 
-use crate::session_hub::lock_unpoisoned;
 use hrn_edge_ipc::AgentDriverKind;
 use hrn_edge_proc::{
     ProcessJob, PtyPane, PtyPaneConfig, RunSpec, TempFileGuard, resolve_on_path, run_streaming,
 };
+use hrn_edge_rt::lock_unpoisoned;
 use hrn_edge_tools::StdWorkspaceFs;
 use hrn_kernel::{CancelFlag, HrnError, Result, WorkspaceFs};
 use serde_json::{Value, json};
@@ -629,7 +629,7 @@ fn build_shell_spec() -> (String, Vec<String>, Vec<CleanupGuard>) {
 }
 
 /// Resolve the currently running `hrn` executable path.
-pub(crate) fn resolve_hrn_binary() -> Result<PathBuf> {
+pub fn resolve_hrn_binary() -> Result<PathBuf> {
     std::env::current_exe()
         .map(strip_deleted_suffix)
         .map_err(|e| HrnError::Io(format!("failed to resolve current `hrn` executable: {e}")))
