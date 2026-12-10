@@ -10,30 +10,38 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 /// Standard JSON-RPC 2.0 internal error code.
-pub(crate) const RPC_INTERNAL_ERROR: i64 = -32603;
+pub const RPC_INTERNAL_ERROR: i64 = -32603;
 /// Standard JSON-RPC 2.0 invalid params error code.
-pub(crate) const RPC_INVALID_PARAMS: i64 = -32602;
+pub const RPC_INVALID_PARAMS: i64 = -32602;
 /// Standard JSON-RPC 2.0 method not found error code.
-pub(crate) const RPC_METHOD_NOT_FOUND: i64 = -32601;
+pub const RPC_METHOD_NOT_FOUND: i64 = -32601;
 
 /// Parsed JSON-RPC 2.0 frame preserving raw parameter/result payloads.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum RpcMessage {
+pub enum RpcMessage {
     /// Request expecting a response with matching `id`.
     Request {
+        /// JSON-RPC request identifier (`Number` or `String`).
         id: Value,
+        /// JSON-RPC method name.
         method: String,
+        /// Optional raw request parameters.
         params: Option<Value>,
     },
     /// One-way notification (no `id`).
     Notification {
+        /// JSON-RPC notification method name.
         method: String,
+        /// Optional raw notification parameters.
         params: Option<Value>,
     },
     /// Response to an earlier request (`result` or `error`).
     Response {
+        /// Matching request identifier.
         id: Value,
+        /// Success result payload, if present.
         result: Option<Value>,
+        /// JSON-RPC error object, if present.
         error: Option<Value>,
     },
 }
@@ -41,7 +49,7 @@ pub(crate) enum RpcMessage {
 impl RpcMessage {
     /// Construct a JSON-RPC 2.0 request.
     #[must_use]
-    pub(crate) fn request(id: Value, method: impl Into<String>, params: Value) -> Self {
+    pub fn request(id: Value, method: impl Into<String>, params: Value) -> Self {
         Self::Request {
             id,
             method: method.into(),
@@ -51,7 +59,7 @@ impl RpcMessage {
 
     /// Construct a JSON-RPC 2.0 notification.
     #[must_use]
-    pub(crate) fn notification(method: impl Into<String>, params: Value) -> Self {
+    pub fn notification(method: impl Into<String>, params: Value) -> Self {
         Self::Notification {
             method: method.into(),
             params: Some(params),
@@ -60,7 +68,7 @@ impl RpcMessage {
 
     /// Construct a successful JSON-RPC 2.0 response.
     #[must_use]
-    pub(crate) const fn ok_response(id: Value, result: Value) -> Self {
+    pub const fn ok_response(id: Value, result: Value) -> Self {
         Self::Response {
             id,
             result: Some(result),
@@ -70,7 +78,7 @@ impl RpcMessage {
 
     /// Construct a JSON-RPC 2.0 error response.
     #[must_use]
-    pub(crate) fn err_response(id: Value, code: i64, message: impl Into<String>) -> Self {
+    pub fn err_response(id: Value, code: i64, message: impl Into<String>) -> Self {
         Self::Response {
             id,
             result: None,
@@ -82,7 +90,7 @@ impl RpcMessage {
     }
 
     /// Parse one NDJSON line into an [`RpcMessage`].
-    pub(crate) fn parse_line(line: &str) -> Result<Self> {
+    pub fn parse_line(line: &str) -> Result<Self> {
         let val: Value = serde_json::from_str(line)
             .map_err(|e| HrnError::Config(format!("invalid JSON-RPC line: {e}")))?;
         let Some(mut obj) = val.as_object().cloned() else {
@@ -117,7 +125,7 @@ impl RpcMessage {
     }
 
     /// Serialize as a single newline-terminated NDJSON line (`"jsonrpc":"2.0"` guaranteed).
-    pub(crate) fn to_ndjson_line(&self) -> Result<String> {
+    pub fn to_ndjson_line(&self) -> Result<String> {
         let mut map = Map::new();
         map.insert("jsonrpc".to_owned(), Value::String("2.0".to_owned()));
         match self {
@@ -151,7 +159,7 @@ impl RpcMessage {
 }
 
 /// Spawn a dedicated NDJSON writer task flushing every line immediately.
-pub(crate) fn spawn_ndjson_writer<W>(
+pub fn spawn_ndjson_writer<W>(
     mut writer: W,
 ) -> (
     mpsc::UnboundedSender<RpcMessage>,
@@ -178,7 +186,7 @@ where
 }
 
 /// Read the next non-empty line from an NDJSON stream (`Ok(None)` on EOF).
-pub(crate) async fn read_ndjson_line<R>(reader: &mut R) -> std::io::Result<Option<String>>
+pub async fn read_ndjson_line<R>(reader: &mut R) -> std::io::Result<Option<String>>
 where
     R: AsyncBufRead + Unpin,
 {
@@ -197,7 +205,7 @@ where
 }
 
 /// Write a diagnostic line strictly to stderr (never touching stdout JSON-RPC framing).
-pub(crate) fn acp_stderr_log(msg: &str) {
+pub fn acp_stderr_log(msg: &str) {
     let mut stderr = std::io::stderr().lock();
     let _ = stderr.write_all(b"[hrn-acp] ");
     let _ = stderr.write_all(msg.as_bytes());
@@ -207,7 +215,7 @@ pub(crate) fn acp_stderr_log(msg: &str) {
 
 /// Stable string key for matching JSON-RPC request IDs (`Number` or `String`).
 #[must_use]
-pub(crate) fn rpc_id_key(id: &Value) -> String {
+pub fn rpc_id_key(id: &Value) -> String {
     match id {
         Value::Number(n) => format!("n:{n}"),
         Value::String(s) => format!("s:{s}"),

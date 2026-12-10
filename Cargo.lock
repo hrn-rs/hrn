@@ -1138,6 +1138,7 @@ dependencies = [
  "clap_complete",
  "crossterm",
  "flate2",
+ "hrn-agents",
  "hrn-edge-http",
  "hrn-edge-ipc",
  "hrn-edge-llm",
@@ -1170,6 +1171,19 @@ dependencies = [
  "toml",
  "toml_edit",
  "vt100",
+]
+
+[[package]]
+name = "hrn-agents"
+version = "0.1.0"
+dependencies = [
+ "hrn-edge-ipc",
+ "hrn-edge-proc",
+ "hrn-edge-rt",
+ "hrn-kernel",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

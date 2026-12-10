@@ -1,0 +1,20 @@
+[package]
+name = "hrn-agents"
+description = "Structured agent protocol clients, NDJSON JSON-RPC framing, and process supervision for hrn"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+hrn-edge-ipc.workspace = true
+hrn-edge-proc.workspace = true
+hrn-edge-rt.workspace = true
+hrn-kernel.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

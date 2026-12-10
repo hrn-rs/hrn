@@ -5,8 +5,8 @@
 //! Job Object without `BREAKAWAY_OK`, so any daemon spawned here would die when Zed closes).
 //! Automatically reconnects and re-registers live sessions when `hrn daemon` restarts.
 
-use crate::acp::jsonrpc::acp_stderr_log;
 use crate::session_hub::lock_unpoisoned;
+use hrn_agents::acp_stderr_log;
 use hrn_edge_http::WsEvent;
 use hrn_edge_ipc::{
     AcpBridgeEvent, AcpBridgeRegister, AcpCredProxy, AcpDaemonMessage, AgentDriverKind, IpcClient,

@@ -5,24 +5,24 @@
 use crate::acp::daemon_link::{
     BridgeRegistrationResult, BridgeSessionMeta, DaemonBridgeHandle, list_live_session_owners,
 };
-use crate::acp::jsonrpc::{
-    RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS, RpcMessage, acp_stderr_log, read_ndjson_line,
-    rpc_id_key, spawn_ndjson_writer,
+use crate::acp::{derive_transcript_path, resolve_worker_command};
+use hrn_agents::{
+    AcpSpawnSpec, AcpWorkerEvent, AcpWorkerProcess, RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS,
+    RpcMessage, acp_stderr_log, extract_model_from_session_result, extract_prompt_text,
+    extract_session_id_param, inject_agy_system_prompt, read_ndjson_line, rpc_id_key,
+    spawn_ndjson_writer,
 };
-use crate::acp::{apply_sanitized_worker_env, derive_transcript_path, resolve_worker_command};
 use hrn_edge_ipc::{
     AcpBridgeEvent, AcpCredProxy, AcpDaemonMessage, AgentDriverKind, HookIngestBody, generate_token,
 };
 use hrn_edge_proc::ProcessJob;
-use hrn_kernel::{HrnError, Result};
+use hrn_kernel::Result;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::BufReader;
-use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 
 const CONTROL_IDLE_TIMEOUT: Duration = Duration::from_mins(1);
@@ -66,24 +66,6 @@ enum SupervisorEvent {
     ControlIdleTick,
 }
 
-struct WorkerProc {
-    worker_id: u64,
-    tx: mpsc::UnboundedSender<RpcMessage>,
-    kill_tx: Option<tokio::sync::oneshot::Sender<()>>,
-}
-
-impl WorkerProc {
-    fn send(&self, msg: RpcMessage) -> bool {
-        self.tx.send(msg).is_ok()
-    }
-
-    fn kill(&mut self) {
-        if let Some(tx) = self.kill_tx.take() {
-            let _ = tx.send(());
-        }
-    }
-}
-
 enum ControlPending {
     Initialize { zed_req_id: Value },
     InternalInit,
@@ -92,7 +74,7 @@ enum ControlPending {
 }
 
 struct ControlWorker {
-    proc: WorkerProc,
+    proc: AcpWorkerProcess,
     initialized: bool,
     last_used: Instant,
     pending: HashMap<i64, ControlPending>,
@@ -123,7 +105,7 @@ struct PendingSessionStart {
     system_prompt: String,
     bridge: DaemonBridgeHandle,
     inbound_rx: Option<mpsc::UnboundedReceiver<AcpDaemonMessage>>,
-    worker: WorkerProc,
+    worker: AcpWorkerProcess,
     stage: StartStage,
     early_notifications: Vec<RpcMessage>,
 }
@@ -158,7 +140,7 @@ struct SessionSlot {
     workspace_id: Option<String>,
     cwd: String,
     system_prompt: String,
-    worker: WorkerProc,
+    worker: AcpWorkerProcess,
     bridge: DaemonBridgeHandle,
     active_turn: Option<ActiveTurn>,
     queued_zed_prompt: Option<(Value, Option<Value>)>,
@@ -332,7 +314,7 @@ impl Supervisor {
         extra_env: &[(&str, String)],
         append_system_prompt: Option<&str>,
         is_control: bool,
-    ) -> Result<WorkerProc> {
+    ) -> Result<AcpWorkerProcess> {
         let (program, args) = resolve_worker_command(
             self.cfg.driver,
             self.cfg.worker_bin_override.as_deref(),
@@ -342,61 +324,48 @@ impl Supervisor {
             append_system_prompt,
         )?;
 
-        let mut cmd = Command::new(&program);
-        cmd.args(&args)
-            .current_dir(cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(windows)]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        apply_sanitized_worker_env(&mut cmd, extra_env);
-
-        let mut child = cmd.spawn().map_err(|e| {
-            HrnError::Io(format!(
-                "failed to spawn ACP worker `{}`: {e}",
-                program.display()
-            ))
-        })?;
-
-        #[cfg(windows)]
-        if let Some(handle) = child.raw_handle() {
-            let _ = self.job.assign_raw_handle(handle);
-        }
-        if let Some(pid) = child.id() {
-            let _ = self.job.assign_pid(pid);
-        }
-
-        let stdin = child.stdin.take().ok_or_else(|| {
-            HrnError::Internal("spawned ACP worker missing piped stdin".to_owned())
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            HrnError::Internal("spawned ACP worker missing piped stdout".to_owned())
-        })?;
-        let stderr = child.stderr.take();
-
         let worker_id = self.alloc_worker_id();
-        let (tx, _writer_task) = spawn_ndjson_writer(stdin);
-        let (kill_tx, kill_rx) = tokio::sync::oneshot::channel();
+        let spec = AcpSpawnSpec {
+            program,
+            args,
+            cwd: cwd.to_path_buf(),
+            extra_env: extra_env
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                .collect(),
+            log_stderr_prefix: Some(format!("worker[{worker_id}]")),
+        };
 
-        if let Some(stderr_pipe) = stderr {
-            tokio::spawn(drain_worker_stderr(worker_id, stderr_pipe));
-        }
+        let (raw_tx, mut raw_rx) = mpsc::unbounded_channel::<AcpWorkerEvent>();
+        let worker = AcpWorkerProcess::spawn_into_job(worker_id, &spec, &self.job, raw_tx)?;
 
         let ev_tx = self.ev_tx.clone();
-        tokio::spawn(run_worker_io(
-            worker_id, child, stdout, kill_rx, ev_tx, is_control,
-        ));
+        tokio::spawn(async move {
+            while let Some(ev) = raw_rx.recv().await {
+                let mapped = match ev {
+                    AcpWorkerEvent::Message(msg) => {
+                        if is_control {
+                            SupervisorEvent::ControlMessage { worker_id, msg }
+                        } else {
+                            SupervisorEvent::WorkerMessage { worker_id, msg }
+                        }
+                    }
+                    AcpWorkerEvent::StderrLine(_) => continue,
+                    AcpWorkerEvent::Exited { code } => {
+                        if is_control {
+                            SupervisorEvent::ControlExited { worker_id }
+                        } else {
+                            SupervisorEvent::WorkerExited { worker_id, code }
+                        }
+                    }
+                };
+                if ev_tx.send(mapped).is_err() {
+                    break;
+                }
+            }
+        });
 
-        Ok(WorkerProc {
-            worker_id,
-            tx,
-            kill_tx: Some(kill_tx),
-        })
+        Ok(worker)
     }
 
     fn build_session_env(
@@ -539,7 +508,7 @@ impl Supervisor {
             return;
         };
         if let Some(session) = self.sessions.get(&pending.session_id)
-            && session.worker.worker_id == pending.worker_id
+            && session.worker.worker_id() == pending.worker_id
         {
             if pending.method == "session/request_permission" {
                 emit_hook(
@@ -657,7 +626,7 @@ impl Supervisor {
         let Some(ctrl) = self.control.as_mut() else {
             return;
         };
-        if ctrl.proc.worker_id != worker_id {
+        if ctrl.proc.worker_id() != worker_id {
             return;
         }
         ctrl.last_used = Instant::now();
@@ -736,7 +705,7 @@ impl Supervisor {
         let Some(ctrl) = self.control.as_ref() else {
             return;
         };
-        if ctrl.proc.worker_id != worker_id {
+        if ctrl.proc.worker_id() != worker_id {
             return;
         }
         let Some(ctrl) = self.control.take() else {
@@ -843,7 +812,7 @@ impl Supervisor {
             // If this supervisor already holds a live worker for `sid`, close it cleanly first so
             // Zed re-loading a thread never leaks an orphan worker.
             if let Some(mut existing) = self.sessions.remove(&sid) {
-                self.worker_to_session.remove(&existing.worker.worker_id);
+                self.worker_to_session.remove(&existing.worker.worker_id());
                 existing.closed = true;
                 existing.bridge.close(Some(0));
                 existing.worker.kill();
@@ -943,7 +912,7 @@ impl Supervisor {
             params: Some(init_params),
         });
 
-        let worker_id = worker.worker_id;
+        let worker_id = worker.worker_id();
         self.pending_starts.insert(
             worker_id,
             PendingSessionStart {
@@ -1448,11 +1417,11 @@ impl Supervisor {
             }
             AcpDaemonMessage::Close => {
                 if let Some(mut session) = self.sessions.remove(session_id) {
-                    self.worker_to_session.remove(&session.worker.worker_id);
+                    self.worker_to_session.remove(&session.worker.worker_id());
                     session.closed = true;
                     session.bridge.close(Some(0));
                     session.worker.kill();
-                    self.clear_pending_worker_reqs(session.worker.worker_id);
+                    self.clear_pending_worker_reqs(session.worker.worker_id());
                 }
             }
             AcpDaemonMessage::Registered { .. } | AcpDaemonMessage::Error { .. } => {}
@@ -1537,8 +1506,8 @@ impl Supervisor {
             return;
         };
         if let Some(mut session) = self.sessions.remove(&session_id) {
-            self.worker_to_session.remove(&session.worker.worker_id);
-            self.clear_pending_worker_reqs(session.worker.worker_id);
+            self.worker_to_session.remove(&session.worker.worker_id());
+            self.clear_pending_worker_reqs(session.worker.worker_id());
             session.closed = true;
             let _ = session.worker.send(RpcMessage::request(
                 json!(self.alloc_internal_id()),
@@ -1628,7 +1597,7 @@ impl Supervisor {
             let Some(session) = self.sessions.get_mut(&session_id) else {
                 return;
             };
-            if session.closed || session.worker.worker_id != worker_id {
+            if session.closed || session.worker.worker_id() != worker_id {
                 return;
             }
 
@@ -1720,7 +1689,7 @@ impl Supervisor {
             params: Some(init_params),
         });
 
-        let new_wid = new_worker.worker_id;
+        let new_wid = new_worker.worker_id();
         self.worker_to_session.insert(new_wid, session_id.clone());
         if let Some(s) = self.sessions.get_mut(&session_id) {
             s.worker = new_worker;
@@ -1751,7 +1720,7 @@ impl Supervisor {
             let Some(session) = self.sessions.get_mut(session_id) else {
                 return;
             };
-            if session.worker.worker_id != worker_id {
+            if session.worker.worker_id() != worker_id {
                 return;
             }
             if session.recovery_init_req_id == Some(resp_id) {
@@ -1811,66 +1780,8 @@ impl Supervisor {
 }
 
 // -----------------------------------------------------------------------------
-// Worker I/O tasks and ACP <-> hrn-mux translation helpers
+// ACP <-> hrn-mux translation helpers
 // -----------------------------------------------------------------------------
-
-async fn run_worker_io(
-    worker_id: u64,
-    mut child: Child,
-    stdout: tokio::process::ChildStdout,
-    mut kill_rx: tokio::sync::oneshot::Receiver<()>,
-    ev_tx: mpsc::UnboundedSender<SupervisorEvent>,
-    is_control: bool,
-) {
-    let mut reader = BufReader::new(stdout);
-    loop {
-        tokio::select! {
-            _ = &mut kill_rx => {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-                break;
-            }
-            line_res = read_ndjson_line(&mut reader) => {
-                if let Ok(Some(line)) = line_res {
-                    match RpcMessage::parse_line(&line) {
-                        Ok(msg) => {
-                            let ev = if is_control {
-                                SupervisorEvent::ControlMessage { worker_id, msg }
-                            } else {
-                                SupervisorEvent::WorkerMessage { worker_id, msg }
-                            };
-                            if ev_tx.send(ev).is_err() {
-                                let _ = child.start_kill();
-                                break;
-                            }
-                        }
-                        Err(err) => {
-                            acp_stderr_log(&format!(
-                                "worker {worker_id} emitted non-JSON-RPC stdout line ({err}): {line}"
-                            ));
-                        }
-                    }
-                } else {
-                    let code = child.wait().await.ok().and_then(|s| s.code());
-                    let ev = if is_control {
-                        SupervisorEvent::ControlExited { worker_id }
-                    } else {
-                        SupervisorEvent::WorkerExited { worker_id, code }
-                    };
-                    let _ = ev_tx.send(ev);
-                    break;
-                }
-            }
-        }
-    }
-}
-
-async fn drain_worker_stderr(worker_id: u64, stderr: tokio::process::ChildStderr) {
-    let mut reader = BufReader::new(stderr);
-    while let Ok(Some(line)) = read_ndjson_line(&mut reader).await {
-        acp_stderr_log(&format!("worker[{worker_id}]: {line}"));
-    }
-}
 
 fn emit_hook(bridge: &DaemonBridgeHandle, driver: AgentDriverKind, event: &str, payload: Value) {
     bridge.send_event(AcpBridgeEvent::Hook {
@@ -1880,114 +1791,6 @@ fn emit_hook(bridge: &DaemonBridgeHandle, driver: AgentDriverKind, event: &str, 
             payload,
         },
     });
-}
-
-fn extract_session_id_param(params: &Value) -> Option<String> {
-    params
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-}
-
-fn extract_prompt_text(params: &Value) -> String {
-    let Some(blocks) = params.get("prompt").and_then(Value::as_array) else {
-        return String::new();
-    };
-    let mut parts = Vec::new();
-    for block in blocks {
-        if block.get("type").and_then(Value::as_str) == Some("text")
-            && let Some(text) = block.get("text").and_then(Value::as_str)
-            && !text.trim().is_empty()
-        {
-            parts.push(text.trim().to_owned());
-        } else if let Some(uri) = block
-            .get("resource")
-            .and_then(|r| r.get("uri"))
-            .and_then(Value::as_str)
-        {
-            parts.push(format!("@{uri}"));
-        }
-    }
-    parts.join("\n")
-}
-
-fn extract_model_from_session_result(val: &Value) -> Option<String> {
-    if let Some(m) = val
-        .get("models")
-        .and_then(|m| m.get("currentModelId"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Some(m.to_owned());
-    }
-    if let Some(opts) = val.get("configOptions").and_then(Value::as_array) {
-        for opt in opts {
-            let is_model = opt.get("category").and_then(Value::as_str) == Some("model")
-                || opt.get("id").and_then(Value::as_str) == Some("model");
-            if is_model
-                && let Some(cur) = opt
-                    .get("currentValue")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                return Some(cur.to_owned());
-            }
-        }
-    }
-    None
-}
-
-/// Inject `prompt` into `params._meta.antigravity.systemPrompt.append` (verified against `agy acp`).
-pub(crate) fn inject_agy_system_prompt(params: &mut Value, prompt: &str) {
-    let trimmed = prompt.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-    let Some(root) = params.as_object_mut() else {
-        return;
-    };
-    let meta = root
-        .entry("_meta".to_owned())
-        .or_insert_with(|| Value::Object(Map::new()));
-    if !meta.is_object() {
-        *meta = Value::Object(Map::new());
-    }
-    let Some(meta_obj) = meta.as_object_mut() else {
-        return;
-    };
-    let agy = meta_obj
-        .entry("antigravity".to_owned())
-        .or_insert_with(|| Value::Object(Map::new()));
-    if !agy.is_object() {
-        *agy = Value::Object(Map::new());
-    }
-    let Some(agy_obj) = agy.as_object_mut() else {
-        return;
-    };
-    let sp = agy_obj
-        .entry("systemPrompt".to_owned())
-        .or_insert_with(|| Value::Object(Map::new()));
-    if !sp.is_object() {
-        *sp = Value::Object(Map::new());
-    }
-    let Some(sp_obj) = sp.as_object_mut() else {
-        return;
-    };
-    let merged = match sp_obj
-        .get("append")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(existing) if existing.contains(trimmed) => existing.to_owned(),
-        Some(existing) => format!("{existing}\n\n{trimmed}"),
-        None => trimmed.to_owned(),
-    };
-    sp_obj.insert("append".to_owned(), Value::String(merged));
 }
 
 fn process_live_session_update(session: &mut SessionSlot, params: &mut Value) {
@@ -2123,57 +1926,5 @@ fn mirror_replay_update_to_pane(bridge: &DaemonBridgeHandle, params: &Value) {
             }
         }
         _ => {}
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn inject_agy_system_prompt_creates_and_appends_cleanly() {
-        let mut params = json!({ "cwd": "C:/repo", "mcpServers": [] });
-        inject_agy_system_prompt(&mut params, "Use hrn sub.");
-        assert_eq!(
-            params["_meta"]["antigravity"]["systemPrompt"]["append"],
-            json!("Use hrn sub.")
-        );
-
-        // Appending a second prompt preserves existing text without clobbering.
-        inject_agy_system_prompt(&mut params, "Stay isolated.");
-        assert_eq!(
-            params["_meta"]["antigravity"]["systemPrompt"]["append"],
-            json!("Use hrn sub.\n\nStay isolated.")
-        );
-
-        // Re-injecting the same text is idempotent.
-        inject_agy_system_prompt(&mut params, "Stay isolated.");
-        assert_eq!(
-            params["_meta"]["antigravity"]["systemPrompt"]["append"],
-            json!("Use hrn sub.\n\nStay isolated.")
-        );
-    }
-
-    #[test]
-    fn extract_model_supports_models_object_and_config_options() {
-        let with_models = json!({
-            "sessionId": "s1",
-            "models": { "currentModelId": "claude-opus-4-6" }
-        });
-        assert_eq!(
-            extract_model_from_session_result(&with_models).as_deref(),
-            Some("claude-opus-4-6")
-        );
-
-        let with_cfg = json!({
-            "configOptions": [
-                { "id": "mode", "category": "mode", "currentValue": "auto" },
-                { "id": "model", "category": "model", "currentValue": "gemini-3-pro" }
-            ]
-        });
-        assert_eq!(
-            extract_model_from_session_result(&with_cfg).as_deref(),
-            Some("gemini-3-pro")
-        );
     }
 }

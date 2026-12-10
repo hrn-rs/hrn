@@ -36,6 +36,7 @@ clap.workspace = true
 clap_complete.workspace = true
 crossterm.workspace = true
 flate2.workspace = true
+hrn-agents.workspace = true
 hrn-edge-http.workspace = true
 hrn-edge-ipc.workspace = true
 hrn-edge-llm.workspace = true
