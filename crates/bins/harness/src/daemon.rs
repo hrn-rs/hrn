@@ -184,12 +184,13 @@ pub(crate) async fn run_daemon(
     let data_dir = run_file_path
         .parent()
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-    let mux = Arc::new(crate::mux::MuxManager::new_with_config(
+    let mux = Arc::new(hrn_mux::MuxManager::new_with_config(
         Arc::clone(&shared_runtime),
         data_dir,
         token.clone(),
         cfg.mux.clone(),
         config_path,
+        Arc::new(crate::mux::host::BinMuxHost),
     ));
     let backend = Arc::new(RuntimeDaemonBackend::new(
         Arc::clone(&shared_runtime),
@@ -200,7 +201,7 @@ pub(crate) async fn run_daemon(
         token.clone(),
         identity.fingerprint.clone(),
         backend,
-        Some(Arc::new(crate::mux::MuxBackendHandle(Arc::clone(&mux)))
+        Some(Arc::new(hrn_mux::MuxBackendHandle(Arc::clone(&mux)))
             as Arc<dyn hrn_edge_ipc::MuxBackend>),
     )
     .await?;
@@ -208,9 +209,9 @@ pub(crate) async fn run_daemon(
     mux.set_daemon_addr(bound);
     mux.restore_saved_workspaces();
     mux.ensure_notification_dispatcher();
-    let turn_hook_task = std::env::var_os(crate::mux::turn_hook::TURN_DONE_CMD_ENV)
+    let turn_hook_task = std::env::var_os(hrn_mux::turn_hook::TURN_DONE_CMD_ENV)
         .filter(|v| !v.is_empty())
-        .map(|cmd| crate::mux::turn_hook::spawn_turn_done_hook(mux.subscribe_events(), cmd.into()));
+        .map(|cmd| hrn_mux::turn_hook::spawn_turn_done_hook(mux.subscribe_events(), cmd.into()));
     let mut shutdown_rx = handle.subscribe_shutdown();
     let pid = std::process::id();
     write_daemon_run_file(run_file_path, pid, bound, token, &identity.fingerprint)?;

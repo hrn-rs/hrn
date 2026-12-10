@@ -2,7 +2,7 @@
 # `crates/kernel` may only use `serde` and `serde_json` (canonical wire IR).
 # `crates/harness` may use `serde` and `serde_json` + `hrn-kernel` only (zero IO/async crates).
 # `crates/modules/*` use no external crate at all (serde, serde_json and tokio come through `hrn-kernel` and `hrn-edge-rt`).
-# Other external crates are strictly confined to `crates/edge/*`, `crates/front/*`, `crates/bins/*`, and `xtask`.
+# Other external crates are strictly confined to `crates/edge/*`, `crates/engine/*`, `crates/front/*`, `crates/bins/*`, and `xtask`.
 aes-gcm AES-256-GCM authenticated encryption for sealed share links and live collab frames
 arboard OS clipboard text and RGBA image read for TUI Ctrl+V image paste
 base64 RFC 4648 base64 encoding/decoding for multimodal image attachments

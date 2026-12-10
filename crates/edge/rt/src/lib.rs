@@ -6,8 +6,16 @@ pub use tokio;
 
 use hrn_kernel::{HrnError, Result};
 use std::future::Future;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::runtime::{Handle, RuntimeFlavor};
+
+/// Acquire a [`Mutex`] guard, recovering transparently from lock poisoning.
+pub fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// Execute an async future synchronously from either a plain OS thread or inside a Tokio worker
 /// without panicking ("Cannot start a runtime from within a runtime") or deadlocking a
@@ -129,5 +137,19 @@ mod tests {
         })
         .expect_err("must time out");
         assert!(matches!(err, HrnError::Tool(_)), "{err:?}");
+    }
+
+    #[test]
+    fn lock_unpoisoned_recovers_after_thread_panic() {
+        let m = std::sync::Arc::new(Mutex::new(10u32));
+        let m2 = std::sync::Arc::clone(&m);
+        let _ = std::thread::spawn(move || {
+            let mut guard = m2.lock().expect("lock");
+            *guard = 20;
+            std::panic::panic_any("intentional poison");
+        })
+        .join();
+        assert!(m.is_poisoned());
+        assert_eq!(*lock_unpoisoned(&m), 20);
     }
 }

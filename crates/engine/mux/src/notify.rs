@@ -5,7 +5,7 @@
 //! finishes its turn, asks for input, or exits — bounded by debounce, human-typing quiet gap,
 //! and a rolling hourly delivery budget.
 
-use crate::mux::subagents::preview_text;
+use crate::subagents::preview_text;
 use hrn_edge_ipc::{AgentDriverKind, TabDto, TabRole, TabStatus, WaitTabsMode};
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;

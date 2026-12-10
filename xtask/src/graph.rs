@@ -1,6 +1,7 @@
 //! Star-around-kernel dependency graph validation for `hrn`: modules depend on the kernel and edge
-//! crates only, never on each other, and external crates live in edge and xtask (kernel and
-//! harness keep serde for the wire IR; front and bin keep their UI and CLI crates).
+//! crates only, never on each other or on engine crates; engine crates (`crates/engine/*`) sit
+//! above kernel, harness, and edge without touching frontends or modules; and external crates live
+//! in edge, engine, front, bin, and xtask (kernel and harness keep serde for the wire IR).
 
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,6 +12,7 @@ pub(crate) enum Layer {
     Kernel,
     Harness,
     Edge,
+    Engine,
     Front,
     Module,
     Bin,
@@ -109,6 +111,8 @@ fn classify(root: &Path, manifest: &Path) -> Result<Layer, String> {
         Ok(Layer::Harness)
     } else if rel.starts_with("crates/edge/") {
         Ok(Layer::Edge)
+    } else if rel.starts_with("crates/engine/") {
+        Ok(Layer::Engine)
     } else if rel.starts_with("crates/front/") {
         Ok(Layer::Front)
     } else if rel.starts_with("crates/modules/") {
@@ -144,6 +148,10 @@ fn check_internal_edge(pkg: &Package, dep: &Dep, dep_layer: Layer, errors: &mut 
         Layer::Kernel | Layer::Xtask => false,
         Layer::Harness => dep_layer == Layer::Kernel,
         Layer::Edge => matches!(dep_layer, Layer::Kernel | Layer::Edge),
+        Layer::Engine => matches!(
+            dep_layer,
+            Layer::Kernel | Layer::Edge | Layer::Harness | Layer::Engine
+        ),
         Layer::Front => matches!(dep_layer, Layer::Kernel) || dep.name == "hrn-edge-ipc",
         Layer::Module => matches!(dep_layer, Layer::Kernel | Layer::Edge),
         Layer::Bin => {
@@ -181,7 +189,7 @@ fn check_external_dep(
         // re-exports, so no external normal/build dependencies are permitted directly in module
         // crates. Only `tokio` is permitted in `[dev-dependencies]` for `#[tokio::test]`.
         Layer::Module => dep.kind == DepKind::Dev && dep.name == "tokio",
-        Layer::Edge | Layer::Front | Layer::Bin | Layer::Xtask => true,
+        Layer::Edge | Layer::Engine | Layer::Front | Layer::Bin | Layer::Xtask => true,
     };
     if !ext_ok {
         errors.push(format!(
@@ -291,6 +299,91 @@ mod tests {
                 .iter()
                 .any(|e| e.contains("external dev dependency `tokio`")),
             "Module dev-dependency on tokio for #[tokio::test] must be permitted: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn engine_layer_allows_kernel_edge_harness_engine_and_forbids_front_module_bin() {
+        let allow = allow_set(&["tokio", "serde_json"]);
+        let packages = vec![
+            pkg("hrn-kernel", Layer::Kernel, &[]),
+            pkg(
+                "hrn-harness",
+                Layer::Harness,
+                &[("hrn-kernel", DepKind::Normal)],
+            ),
+            pkg(
+                "hrn-edge-ipc",
+                Layer::Edge,
+                &[("hrn-kernel", DepKind::Normal)],
+            ),
+            pkg(
+                "hrn-agents",
+                Layer::Engine,
+                &[
+                    ("hrn-kernel", DepKind::Normal),
+                    ("hrn-edge-ipc", DepKind::Normal),
+                    ("tokio", DepKind::Normal),
+                ],
+            ),
+            pkg(
+                "hrn-mux",
+                Layer::Engine,
+                &[
+                    ("hrn-kernel", DepKind::Normal),
+                    ("hrn-harness", DepKind::Normal),
+                    ("hrn-edge-ipc", DepKind::Normal),
+                    ("hrn-agents", DepKind::Normal),
+                    ("hrn-tui", DepKind::Normal),
+                    ("hrn-mod-fs", DepKind::Normal),
+                    ("hrn", DepKind::Normal),
+                ],
+            ),
+            pkg("hrn-tui", Layer::Front, &[("hrn-mux", DepKind::Normal)]),
+            pkg(
+                "hrn-mod-fs",
+                Layer::Module,
+                &[("hrn-agents", DepKind::Normal)],
+            ),
+            pkg("hrn", Layer::Bin, &[("hrn-mux", DepKind::Normal)]),
+        ];
+        let mut errors = Vec::new();
+        check(&packages, &allow, &mut errors);
+
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("`hrn-mux` (Engine) -> `hrn-tui` (Front)")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("`hrn-mux` (Engine) -> `hrn-mod-fs` (Module)")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("`hrn-mux` (Engine) -> `hrn` (Bin)")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("`hrn-tui` (Front) -> `hrn-mux` (Engine)")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("`hrn-mod-fs` (Module) -> `hrn-agents` (Engine)")),
+            "{errors:?}"
+        );
+        assert_eq!(
+            errors.len(),
+            5,
+            "Engine -> Kernel/Edge/Harness/Engine and Bin -> Engine must all be allowed: {errors:?}"
         );
     }
 }

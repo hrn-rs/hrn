@@ -1160,6 +1160,7 @@ dependencies = [
  "hrn-mod-meta",
  "hrn-mod-shell",
  "hrn-mod-web",
+ "hrn-mux",
  "hrn-relay",
  "hrn-tui",
  "ratatui",
@@ -1472,6 +1473,25 @@ dependencies = [
  "hrn-edge-http",
  "hrn-edge-tools",
  "hrn-kernel",
+]
+
+[[package]]
+name = "hrn-mux"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "hrn-edge-ipc",
+ "hrn-edge-llm",
+ "hrn-edge-proc",
+ "hrn-edge-rt",
+ "hrn-edge-store",
+ "hrn-edge-tools",
+ "hrn-harness",
+ "hrn-kernel",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
 ]
 
 [[package]]
