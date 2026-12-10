@@ -26,7 +26,8 @@ use crate::session_store::{
 };
 use crate::structured::{
     StructuredSpawnSpec, StructuredTabRuntime, default_transport_for_driver,
-    format_event_for_virtual_pane, spawn_structured_session, unattached_approval_timeout,
+    format_event_for_virtual_pane, spawn_structured_session, structured_protocol_for_driver,
+    unattached_approval_timeout,
 };
 use crate::subagents::{
     InitialSubagentSpec, LeafOutcome, LeafRuntimeTarget, SharedIsolation, TierALeafInput,
@@ -3137,6 +3138,10 @@ impl MuxManager {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "applies native CLI hooks with structured-tab dedup, metadata backfill, and transition notices"
+    )]
     fn apply_tab_hook(
         &self,
         tab_id: &str,
@@ -3163,6 +3168,37 @@ impl MuxManager {
             return Err(HrnError::Store(format!("unknown tab `{tab_id}`")));
         };
         tab.seen_hook = true;
+        if tab.backing.is_structured() {
+            // Native CLI hooks (e.g. Claude `UserPromptSubmit`/`Stop`/`PreToolUse`) may still
+            // fire under structured transports; deduplicate against the authoritative structured
+            // event stream so we never duplicate chat entries, status transitions, or wakeups.
+            let now = now_unix_ms();
+            let session_meta_changed = apply_hook_session_metadata(
+                tab,
+                tab_driver,
+                candidate_sid,
+                action.transcript_path,
+                derived_sid,
+            );
+            let passive = record_passive_subagents(
+                tab,
+                tab_id,
+                now,
+                action.passive_subagent_start,
+                action.passive_subagent_stop,
+            );
+            let dto = tab.snapshot_dto();
+            if session_meta_changed {
+                record_tab_history_locked(&mut guard, tab_id, false);
+            }
+            return Ok(TabHookOutcome {
+                tab: dto,
+                chats: Vec::new(),
+                passive,
+                enqueued_notice: false,
+                session_meta_changed,
+            });
+        }
         if tab_driver == AgentDriverKind::Agy {
             if action.agy_busy_stop {
                 tab.agy_waiting_background = true;
@@ -4445,6 +4481,539 @@ impl MuxManager {
         let runtime = self.structured_runtime_for_tab(tab_id)?;
         runtime.session.session_action(req).await
     }
+
+    async fn switch_tab_transport_inner(
+        self: Arc<Self>,
+        tab_id: String,
+        req: SwitchTransportRequest,
+    ) -> Result<TabDto> {
+        let base_url = self.base_url()?;
+        let mut prepared = match self.prepare_transport_switch(&tab_id, &req)? {
+            PreparedTransportSwitch::Noop(dto) => return Ok(dto),
+            PreparedTransportSwitch::Switch(plan) => plan,
+        };
+        let _guard = RestartingTabGuard {
+            mgr: Arc::clone(&self),
+            tab_id: tab_id.clone(),
+        };
+
+        if let Some(old_backing) = prepared.old_backing.take() {
+            if prepared.was_working && req.force {
+                cancel_old_backing_for_switch(&old_backing).await;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            let old_cleanup_guards = std::mem::take(&mut prepared.old_cleanup_guards);
+            teardown_old_backing_for_switch(prepared.driver, old_backing, old_cleanup_guards).await;
+        }
+
+        let new_tool_pub = self
+            .ensure_tool_bridge()
+            .and_then(|b| b.publish_tab(&tab_id, prepared.cwd.clone(), false).ok());
+        let launch_role = self.build_tab_role(
+            prepared.role,
+            prepared.ws_binding.as_ref(),
+            &tab_id,
+            &prepared.new_tab_token,
+            &base_url,
+        )?;
+        let new_pane_id = format!("pane_{tab_id}_g{}", prepared.next_generation);
+        let spawned = match self
+            .spawn_replacement_backing_for_switch(
+                &tab_id,
+                &prepared,
+                &base_url,
+                launch_role,
+                new_tool_pub,
+            )
+            .await
+        {
+            Ok(b) => b,
+            Err(err) => {
+                self.mark_tab_restart_failed(&tab_id);
+                return Err(err);
+            }
+        };
+
+        let dto = self.install_switched_backing(&tab_id, &prepared, new_pane_id, spawned)?;
+        self.emit(MuxEvent::TabUpdated { tab: dto.clone() });
+        self.persist_live_sessions();
+        self.tab_notify.notify_waiters();
+        Ok(dto)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates switch capability/409 conflict, rotates tokens/generation, and preserves single-owner session lease"
+    )]
+    fn prepare_transport_switch(
+        &self,
+        tab_id: &str,
+        req: &SwitchTransportRequest,
+    ) -> Result<PreparedTransportSwitch> {
+        let mut guard = lock_unpoisoned(&self.state);
+        if guard.restarting_tabs.contains(tab_id) {
+            return Err(HrnError::Config(format!(
+                "conflict: tab `{tab_id}` is already restarting or switching transport"
+            )));
+        }
+        let (driver, from, cli_sid, was_working, cwd, role, ws_id, cols, rows, model, old_pane_id) = {
+            let tab = guard
+                .tabs
+                .get(tab_id)
+                .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
+            if tab.backing.is_acp() {
+                return Err(HrnError::Config(format!(
+                    "tab `{tab_id}` is managed by an external ACP host and cannot switch transport"
+                )));
+            }
+            if tab.dto.transport == req.transport {
+                return Ok(PreparedTransportSwitch::Noop(tab.snapshot_dto()));
+            }
+            validate_transport_switch_target(tab_id, tab.dto.driver, &tab.backing, &req.transport)?;
+            let sid = tab
+                .dto
+                .cli_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    HrnError::Config(format!(
+                        "tab `{tab_id}` has no native `cli_session_id` yet; \
+                         complete at least one turn before switching transport"
+                    ))
+                })?;
+            if tab.dto.status == TabStatus::Working && !req.force {
+                return Err(HrnError::Config(format!(
+                    "conflict: tab `{tab_id}` is currently working; \
+                     pass force=true to cancel and switch transport"
+                )));
+            }
+            let (cols, rows) = tab.backing.size();
+            (
+                tab.dto.driver,
+                tab.dto.transport.clone(),
+                sid,
+                tab.dto.status == TabStatus::Working,
+                tab.cwd.clone(),
+                tab.dto.effective_role(),
+                tab.dto.workspace_id.clone(),
+                cols,
+                rows,
+                tab.dto.model.clone(),
+                tab.dto.pane_id.clone(),
+            )
+        };
+
+        let ws_binding = ws_id.as_deref().and_then(|id| {
+            guard.workspaces.get(id).map(|w| WorkspaceBinding {
+                id: w.dto.id.clone(),
+                name: w.dto.name.clone(),
+                ws_token: w.ws_token.clone(),
+            })
+        });
+        let new_hook_token = generate_token()?;
+        let new_tab_token = generate_token()?;
+
+        // Continuous single-owner lease: keep the tab registered while marking it switching.
+        guard.restarting_tabs.insert(tab_id.to_owned());
+        let tab = guard
+            .tabs
+            .get_mut(tab_id)
+            .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
+        let next_generation =
+            rotate_tab_credentials_locked(tab, new_hook_token.clone(), new_tab_token.clone());
+        if let Some(w) = tab.exit_watcher.take() {
+            w.abort();
+        }
+        if let Some(w) = tab.ready_watcher.take() {
+            w.abort();
+        }
+        let old_cleanup_guards = std::mem::take(&mut tab.cleanup_guards);
+        let old_backing = match &tab.backing {
+            TabBacking::Pty { pane, job } => OldSwitchBacking::Pty {
+                pane: Arc::clone(pane),
+                job: Arc::clone(job),
+            },
+            TabBacking::Structured { pane, job, runtime } => OldSwitchBacking::Structured {
+                pane: Arc::clone(pane),
+                job: Arc::clone(job),
+                runtime: Arc::clone(runtime),
+            },
+            TabBacking::ExternalAcp { .. } => {
+                return Err(HrnError::Config(
+                    "external ACP tabs cannot switch transport".to_owned(),
+                ));
+            }
+        };
+
+        Ok(PreparedTransportSwitch::Switch(TransportSwitchPlan {
+            driver,
+            from,
+            to: req.transport.clone(),
+            cli_session_id: cli_sid,
+            was_working,
+            cwd,
+            role,
+            ws_binding,
+            cols,
+            rows,
+            model,
+            old_pane_id,
+            next_generation,
+            new_hook_token,
+            new_tab_token,
+            old_backing: Some(old_backing),
+            old_cleanup_guards,
+        }))
+    }
+
+    async fn spawn_replacement_backing_for_switch(
+        &self,
+        tab_id: &str,
+        plan: &TransportSwitchPlan,
+        base_url: &str,
+        launch_role: TabLaunchRole,
+        tool_publication: Option<TabToolPublication>,
+    ) -> Result<SwitchedBackingSpawn> {
+        match plan.to {
+            TabTransport::Pty => {
+                let (job, pane, cleanup_guards) = spawn_tab_pane_and_job(TabSpawnSpec {
+                    tab_id,
+                    driver: plan.driver,
+                    cwd: &plan.cwd,
+                    model: plan.model.clone(),
+                    resume_session_id: Some(plan.cli_session_id.clone()),
+                    cols: plan.cols,
+                    rows: plan.rows,
+                    base_url,
+                    hook_token: &plan.new_hook_token,
+                    tool_sock: tool_publication.as_ref().map(TabToolPublication::sock),
+                    role: launch_role,
+                })?;
+                Ok(SwitchedBackingSpawn::Pty {
+                    pane,
+                    job,
+                    cleanup_guards,
+                    tool_publication,
+                })
+            }
+            TabTransport::Structured { protocol } => {
+                let artifacts_dir = self.data_dir.join("mux-artifacts").join(tab_id);
+                let extra_env = build_structured_tab_env(
+                    plan.driver,
+                    &launch_role,
+                    tool_publication.as_ref().map(TabToolPublication::sock),
+                    &artifacts_dir,
+                );
+                let system_prompt = system_prompt_for_role(&launch_role);
+                let job = Arc::new(ProcessJob::new()?);
+                let worker_id = self.structured_worker_seq.fetch_add(1, Ordering::Relaxed);
+                let (session, updates_rx) = spawn_structured_session(
+                    StructuredSpawnSpec {
+                        worker_id,
+                        protocol,
+                        cwd: &plan.cwd,
+                        data_dir: &self.data_dir,
+                        model: plan.model.as_deref(),
+                        system_prompt: Some(&system_prompt),
+                        resume_session_id: Some(&plan.cli_session_id),
+                        extra_env,
+                        host: self.host.as_ref(),
+                    },
+                    &job,
+                )
+                .await?;
+                let pane = Arc::new(VirtualPane::new(plan.cols, plan.rows));
+                let runtime = Arc::new(StructuredTabRuntime::new(session, plan.next_generation));
+                Ok(SwitchedBackingSpawn::Structured {
+                    pane,
+                    job,
+                    runtime,
+                    updates_rx,
+                    artifacts_dir,
+                    tool_publication,
+                })
+            }
+            TabTransport::Acp { .. } | TabTransport::Unknown => Err(HrnError::Config(
+                "unsupported transport switch target".to_owned(),
+            )),
+        }
+    }
+
+    fn install_switched_backing(
+        self: &Arc<Self>,
+        tab_id: &str,
+        plan: &TransportSwitchPlan,
+        new_pane_id: String,
+        spawned: SwitchedBackingSpawn,
+    ) -> Result<TabDto> {
+        let switched_env = self.append_tab_event(
+            tab_id,
+            EventMeta {
+                generation: plan.next_generation,
+                ..EventMeta::default()
+            },
+            TabEvent::TransportSwitched {
+                from: plan.from.clone(),
+                to: plan.to.clone(),
+                generation: plan.next_generation,
+            },
+        );
+        let mut guard = lock_unpoisoned(&self.state);
+        let Some(tab) = guard.tabs.get_mut(tab_id) else {
+            return Err(HrnError::Store(format!(
+                "tab `{tab_id}` was closed while switching transport"
+            )));
+        };
+        tab.pane_gen = plan.next_generation;
+        tab.dto.transport = plan.to.clone();
+        tab.dto.pane_id.clone_from(&new_pane_id);
+        tab.dto.last_seq = tab.dto.last_seq.max(switched_env.seq);
+        tab.dto.exit_code = None;
+        tab.dto.pending_approvals = 0;
+        tab.dto.attention = TabAttention::None;
+        tab.dto.updated_at_ms = switched_env.timestamp_ms;
+        tab.prompt_count = 0;
+        tab.initial_prompt_pending = false;
+        tab.seen_hook = false;
+        tab.agy_waiting_background = false;
+        tab.pending_turn_done = None;
+
+        let (dto, pane_handle) = match spawned {
+            SwitchedBackingSpawn::Pty {
+                pane,
+                job,
+                cleanup_guards,
+                tool_publication,
+            } => {
+                tab.backing = TabBacking::Pty {
+                    pane: Arc::clone(&pane),
+                    job,
+                };
+                tab.cleanup_guards = cleanup_guards;
+                tab.tool_publication = tool_publication;
+                tab.dto.capabilities = None;
+                tab.dto.status = TabStatus::Starting;
+                tab.exit_watcher = Some(spawn_pane_exit_watcher(
+                    Arc::clone(self),
+                    tab_id.to_owned(),
+                    Arc::clone(&pane),
+                ));
+                tab.ready_watcher = Some(spawn_tab_status_watcher(
+                    Arc::clone(self),
+                    tab_id.to_owned(),
+                    plan.driver,
+                    Arc::clone(&pane),
+                ));
+                (tab.snapshot_dto(), PaneHandle::Pty(pane))
+            }
+            SwitchedBackingSpawn::Structured {
+                pane,
+                job,
+                runtime,
+                updates_rx,
+                artifacts_dir,
+                tool_publication,
+            } => {
+                let _ = runtime.live_tx.send(switched_env);
+                tab.dto.capabilities = Some(runtime.session.capabilities());
+                if let Some(sid) = runtime.session.cli_session_id() {
+                    tab.dto.cli_session_id = Some(sid);
+                }
+                if let Some(m) = runtime.session.model() {
+                    tab.dto.model = Some(m);
+                }
+                tab.dto.status = TabStatus::Idle;
+                tab.cleanup_guards = Vec::new();
+                tab.tool_publication = tool_publication;
+                let loop_handle = tokio::spawn(run_structured_tab_loop(
+                    Arc::clone(self),
+                    tab_id.to_owned(),
+                    Arc::clone(&runtime),
+                    Arc::clone(&pane),
+                    artifacts_dir,
+                    updates_rx,
+                ));
+                tab.exit_watcher = Some(loop_handle);
+                tab.ready_watcher = None;
+                tab.backing = TabBacking::Structured {
+                    pane: Arc::clone(&pane),
+                    job,
+                    runtime,
+                };
+                (tab.snapshot_dto(), PaneHandle::Virtual(pane))
+            }
+        };
+        guard.panes.remove(&plan.old_pane_id);
+        guard.panes.insert(new_pane_id, pane_handle);
+        record_tab_history_locked(&mut guard, tab_id, false);
+        Ok(dto)
+    }
+}
+
+enum PreparedTransportSwitch {
+    Noop(TabDto),
+    Switch(TransportSwitchPlan),
+}
+
+enum OldSwitchBacking {
+    Pty {
+        pane: Arc<PtyPane>,
+        job: Arc<ProcessJob>,
+    },
+    Structured {
+        pane: Arc<VirtualPane>,
+        job: Arc<ProcessJob>,
+        runtime: Arc<StructuredTabRuntime>,
+    },
+}
+
+struct TransportSwitchPlan {
+    driver: AgentDriverKind,
+    from: TabTransport,
+    to: TabTransport,
+    cli_session_id: String,
+    was_working: bool,
+    cwd: PathBuf,
+    role: TabRole,
+    ws_binding: Option<WorkspaceBinding>,
+    cols: u16,
+    rows: u16,
+    model: Option<String>,
+    old_pane_id: String,
+    next_generation: u64,
+    new_hook_token: String,
+    new_tab_token: String,
+    old_backing: Option<OldSwitchBacking>,
+    old_cleanup_guards: Vec<CleanupGuard>,
+}
+
+enum SwitchedBackingSpawn {
+    Pty {
+        pane: Arc<PtyPane>,
+        job: Arc<ProcessJob>,
+        cleanup_guards: Vec<CleanupGuard>,
+        tool_publication: Option<TabToolPublication>,
+    },
+    Structured {
+        pane: Arc<VirtualPane>,
+        job: Arc<ProcessJob>,
+        runtime: Arc<StructuredTabRuntime>,
+        updates_rx: mpsc::UnboundedReceiver<AgentSessionUpdate>,
+        artifacts_dir: PathBuf,
+        tool_publication: Option<TabToolPublication>,
+    },
+}
+
+fn validate_transport_switch_target(
+    tab_id: &str,
+    driver: AgentDriverKind,
+    backing: &TabBacking,
+    target: &TabTransport,
+) -> Result<()> {
+    match target {
+        TabTransport::Pty => {
+            if let Some(rt) = backing.as_structured()
+                && !rt.session.capabilities().switch_to_pty
+            {
+                return Err(HrnError::Config(format!(
+                    "tab `{tab_id}` ({}) does not support live switching to PTY (`switch_to_pty=false`)",
+                    driver.as_str()
+                )));
+            }
+            Ok(())
+        }
+        TabTransport::Structured { protocol } => {
+            let expected = structured_protocol_for_driver(driver).ok_or_else(|| {
+                HrnError::Config(format!(
+                    "driver `{}` does not support structured transport",
+                    driver.as_str()
+                ))
+            })?;
+            if *protocol != expected {
+                return Err(HrnError::Config(format!(
+                    "driver `{}` requires structured protocol `{expected:?}`, not `{protocol:?}`",
+                    driver.as_str()
+                )));
+            }
+            Ok(())
+        }
+        TabTransport::Acp { .. } | TabTransport::Unknown => Err(HrnError::Config(format!(
+            "cannot switch tab `{tab_id}` to `{target:?}`"
+        ))),
+    }
+}
+
+/// Atomically advance `pane_gen` (`transport_generation`), rotate per-tab hook & tab tokens, and
+/// drop the previous `HRN_TOOL_SOCK` publication so late requests from the dying process are
+/// rejected immediately.
+fn rotate_tab_credentials_locked(
+    tab: &mut TabEntry,
+    new_hook_token: String,
+    new_tab_token: String,
+) -> u64 {
+    let next_gen = tab.pane_gen.saturating_add(1);
+    tab.pane_gen = next_gen;
+    tab.hook_token = new_hook_token;
+    tab.tab_token = new_tab_token;
+    tab.tool_publication = None;
+    next_gen
+}
+
+async fn cancel_old_backing_for_switch(backing: &OldSwitchBacking) {
+    match backing {
+        OldSwitchBacking::Pty { pane, .. } => {
+            let _ = pane.write_input(b"\x03");
+        }
+        OldSwitchBacking::Structured { runtime, .. } => {
+            let _ = runtime.session.cancel().await;
+        }
+    }
+}
+
+async fn teardown_old_backing_for_switch(
+    driver: AgentDriverKind,
+    backing: OldSwitchBacking,
+    cleanup_guards: Vec<CleanupGuard>,
+) {
+    match backing {
+        OldSwitchBacking::Pty { pane, job } => {
+            // Keep draining ConPTY stdout continuously throughout graceful exit and
+            // `ClosePseudoConsole` to prevent Windows ConPTY pipe deadlocks.
+            let mut drain_rx = pane.subscribe();
+            let drain_task = tokio::spawn(async move {
+                while let Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) =
+                    drain_rx.recv().await
+                {}
+            });
+            if pane.is_alive() {
+                graceful_exit_pane(driver, &pane).await;
+                let _ = tokio::time::timeout(GRACEFUL_CLOSE_WAIT, pane.wait()).await;
+            }
+            let _ = job.terminate();
+            let _ = pane.kill();
+            wait_for_job_drain(&job, Duration::from_millis(1500)).await;
+            drain_task.abort();
+        }
+        OldSwitchBacking::Structured { pane, job, runtime } => {
+            let _ = runtime.session.shutdown().await;
+            pane.mark_exited();
+            let _ = job.terminate();
+            wait_for_job_drain(&job, Duration::from_millis(1500)).await;
+        }
+    }
+    drop(cleanup_guards);
+}
+
+async fn wait_for_job_drain(job: &ProcessJob, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        match job.active_process_count() {
+            Some(0) | None => return,
+            Some(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+        }
+    }
 }
 
 struct StructuredTabCreateCtx {
@@ -5480,14 +6049,11 @@ impl MuxBackend for MuxBackendHandle {
 
     fn switch_tab_transport(
         &self,
-        _tab_id: String,
-        _req: SwitchTransportRequest,
+        tab_id: String,
+        req: SwitchTransportRequest,
     ) -> BoxFuture<Result<TabDto>> {
-        Box::pin(async {
-            Err(HrnError::Config(
-                "live transport switching lands in W4".to_owned(),
-            ))
-        })
+        let this = Arc::clone(&self.0);
+        Box::pin(async move { this.switch_tab_transport_inner(tab_id, req).await })
     }
 }
 
@@ -9002,6 +9568,208 @@ Do you want to proceed?\n\
             .await
             .expect("structured director wakeup");
         assert_eq!(lock_unpoisoned(&dir_mock.prompts).len(), 1);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn structured_tab_deduplicates_native_claude_hooks() {
+        let (mgr, base) = make_test_manager("structured-hook-dedup", MuxConfigDto::default());
+        let work_dir = base.join("work");
+        let _ = insert_mock_structured_tab(&mgr, "tab_0", 0, TabRole::Director, &work_dir);
+        let _ = insert_mock_structured_tab(&mgr, "tab_1", 1, TabRole::Session, &work_dir);
+        {
+            let mut guard = lock_unpoisoned(&mgr.state);
+            let tab = guard.tabs.get_mut("tab_1").expect("tab_1");
+            tab.dto.driver = AgentDriverKind::Claude;
+            tab.dto.status = TabStatus::Working;
+            register_tab_watch(&mut tab.watchers, "tab_1", "tab_0", true);
+        }
+
+        // Fire native Claude `UserPromptSubmit` + `Stop` hooks against the Structured tab:
+        // status must stay unchanged, zero chat entries recorded, zero wakeup notices enqueued.
+        let stop_body = HookIngestBody {
+            driver: "claude".to_owned(),
+            event: "Stop".to_owned(),
+            payload: serde_json::json!({
+                "session_id": "11111111-2222-3333-4444-555555555555",
+                "last_assistant_message": "hook copy"
+            }),
+        };
+        let action = parse_hook_event(&stop_body);
+        let outcome = mgr
+            .apply_tab_hook("tab_1", action)
+            .expect("apply_tab_hook ok");
+        assert!(
+            outcome.chats.is_empty(),
+            "structured tab must suppress duplicate hook chat entries"
+        );
+        assert!(
+            !outcome.enqueued_notice,
+            "structured tab must not fire duplicate hook wakeups"
+        );
+        assert_eq!(
+            outcome.tab.status,
+            TabStatus::Working,
+            "hook must not clobber structured status"
+        );
+        assert!(outcome.tab.chat_history.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn switch_transport_enforces_409_conflict_and_switch_to_pty_capability() {
+        let (mgr, base) = make_test_manager("switch-transport-guards", MuxConfigDto::default());
+        let work_dir = base.join("work");
+        let (mock, _tx) = insert_mock_structured_tab(&mgr, "tab_1", 1, TabRole::Session, &work_dir);
+        let _ = mock;
+
+        // 1. `switch_to_pty == false` (like AgyAcp or HrnAcp without PTY resume) is rejected.
+        let err = mgr
+            .prepare_transport_switch(
+                "tab_1",
+                &SwitchTransportRequest {
+                    transport: TabTransport::Pty,
+                    force: false,
+                },
+            )
+            .err()
+            .expect("must reject switch_to_pty=false");
+        assert!(
+            err.to_string().contains("switch_to_pty=false"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Replace backing with switch_to_pty=true (like ClaudeStreamJson) and mark Working:
+        //    `force=false` must return `"conflict:"` (mapped to HTTP 409 Conflict).
+        let (tx2, rx2) = mpsc::unbounded_channel();
+        let claude_mock = Arc::new(MockStructuredSession {
+            protocol: StructuredProtocol::ClaudeStreamJson,
+            caps: hrn_agents::claude_caps(),
+            prompts: Mutex::new(Vec::new()),
+            approvals: Mutex::new(Vec::new()),
+            updates_tx: tx2,
+        });
+        drop(rx2);
+        {
+            let mut guard = lock_unpoisoned(&mgr.state);
+            let tab = guard.tabs.get_mut("tab_1").expect("tab_1");
+            tab.dto.driver = AgentDriverKind::Claude;
+            tab.dto.transport = TabTransport::Structured {
+                protocol: StructuredProtocol::ClaudeStreamJson,
+            };
+            tab.dto.status = TabStatus::Working;
+            let pane = Arc::new(VirtualPane::new(120, 36));
+            let job = Arc::new(ProcessJob::new().expect("job"));
+            let runtime = Arc::new(StructuredTabRuntime::new(
+                claude_mock as Arc<dyn hrn_agents::AgentSession>,
+                1,
+            ));
+            tab.backing = TabBacking::Structured { pane, job, runtime };
+        }
+        let conflict = mgr
+            .prepare_transport_switch(
+                "tab_1",
+                &SwitchTransportRequest {
+                    transport: TabTransport::Pty,
+                    force: false,
+                },
+            )
+            .err()
+            .expect("Working without force must conflict");
+        assert!(
+            conflict.to_string().contains("conflict:"),
+            "expected 409 conflict marker, got: {conflict}"
+        );
+
+        // 3. Missing `cli_session_id` is rejected cleanly.
+        {
+            let mut guard = lock_unpoisoned(&mgr.state);
+            let tab = guard.tabs.get_mut("tab_1").expect("tab_1");
+            tab.dto.status = TabStatus::Idle;
+            tab.dto.cli_session_id = None;
+        }
+        let no_sid = mgr
+            .prepare_transport_switch(
+                "tab_1",
+                &SwitchTransportRequest {
+                    transport: TabTransport::Pty,
+                    force: false,
+                },
+            )
+            .err()
+            .expect("missing cli_session_id must fail");
+        assert!(
+            no_sid.to_string().contains("cli_session_id"),
+            "unexpected error: {no_sid}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn switch_transport_rotates_tokens_and_preserves_monotonic_seq() {
+        let (mgr, base) = make_test_manager("switch-transport-rotate", MuxConfigDto::default());
+        let work_dir = base.join("work");
+        let _ = insert_mock_structured_tab(&mgr, "tab_1", 1, TabRole::Session, &work_dir);
+        let handle = MuxBackendHandle(Arc::clone(&mgr));
+
+        // Seed a generation-1 durable event first.
+        let ev1 = mgr.append_tab_event(
+            "tab_1",
+            EventMeta {
+                generation: 1,
+                ..EventMeta::default()
+            },
+            TabEvent::TurnStart {
+                turn_id: "t1".to_owned(),
+                user_text: "hello".to_owned(),
+                client_msg_id: None,
+            },
+        );
+        assert_eq!(ev1.seq, 1);
+        assert!(handle.verify_tab_token("tab_1", "tab_tok"));
+        assert!(handle.verify_hook_token("tab_1", "hook_tok"));
+
+        // Rotate credentials during transport switch -> old tokens immediately rejected!
+        let next_gen = {
+            let mut guard = lock_unpoisoned(&mgr.state);
+            let tab = guard.tabs.get_mut("tab_1").expect("tab_1");
+            rotate_tab_credentials_locked(
+                tab,
+                "hook_tok_gen2".to_owned(),
+                "tab_tok_gen2".to_owned(),
+            )
+        };
+        assert_eq!(next_gen, 2);
+        assert!(!handle.verify_tab_token("tab_1", "tab_tok"));
+        assert!(!handle.verify_hook_token("tab_1", "hook_tok"));
+        assert!(handle.verify_tab_token("tab_1", "tab_tok_gen2"));
+        assert!(handle.verify_hook_token("tab_1", "hook_tok_gen2"));
+
+        // Emit TransportSwitched at generation=2 -> seq continues monotonically (seq=2).
+        let ev2 = mgr.append_tab_event(
+            "tab_1",
+            EventMeta {
+                generation: next_gen,
+                ..EventMeta::default()
+            },
+            TabEvent::TransportSwitched {
+                from: TabTransport::Structured {
+                    protocol: StructuredProtocol::ClaudeStreamJson,
+                },
+                to: TabTransport::Pty,
+                generation: next_gen,
+            },
+        );
+        assert_eq!(ev2.seq, 2);
+        assert_eq!(ev2.generation, 2);
+        let replayed = mgr.read_tab_events_after("tab_1", 0).expect("replay");
+        assert_eq!(replayed.len(), 2);
+        assert_eq!(replayed[0].seq, 1);
+        assert_eq!(replayed[1].seq, 2);
+        assert_eq!(replayed[1].generation, 2);
 
         let _ = std::fs::remove_dir_all(&base);
     }
