@@ -57,9 +57,9 @@ pub use native_msg::{
     write_native_message, write_native_message_chunked,
 };
 pub use protocol::{
-    ApproveRequest, CreateSessionRequest, DaemonEvent, ErrorResponse, HealthResponse, OkResponse,
-    RestoreSessionRequest, RestoreSessionResponse, SessionSummaryDto, StartTurnRequest,
-    SteerRequest,
+    ApproveRequest, CreateSessionRequest, DaemonEvent, ErrorResponse, HealthResponse,
+    IPC_PROTOCOL_VERSION, OkResponse, RestoreSessionRequest, RestoreSessionResponse,
+    SessionSummaryDto, StartTurnRequest, SteerRequest,
 };
 pub use qr::{QrMatrix, render_half_blocks, render_half_blocks_inverted};
 pub use relay_ws::{

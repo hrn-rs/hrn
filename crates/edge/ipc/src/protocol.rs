@@ -3,6 +3,14 @@
 use hrn_kernel::{AgentEvent, AgentStatus, PermissionMode, ThinkingLevel};
 use serde::{Deserialize, Serialize};
 
+/// Current wire protocol contract version across HTTP/SSE/WS, `HRN_TOOL_SOCK`, hooks,
+/// `AcpCredProxy`, `RunFile`, and `HRN_*` environment contracts.
+pub const IPC_PROTOCOL_VERSION: u32 = 1;
+
+pub(crate) const fn default_protocol_version() -> u32 {
+    IPC_PROTOCOL_VERSION
+}
+
 /// Response payload for `GET /v1/health`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthResponse {
@@ -16,6 +24,9 @@ pub struct HealthResponse {
     pub host_key: String,
     /// Number of known sessions.
     pub sessions: usize,
+    /// Wire protocol contract version (defaults to `1` for legacy daemons).
+    #[serde(default = "default_protocol_version")]
+    pub protocol_version: u32,
 }
 
 /// Compact session summary returned by `/v1/sessions`.

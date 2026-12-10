@@ -542,6 +542,9 @@ pub enum AgentEvent {
         /// Human-readable error message.
         message: String,
     },
+    /// Forward-compatible catch-all for newer event variants emitted by a newer daemon.
+    #[serde(other)]
+    Unknown,
 }
 
 #[cfg(test)]

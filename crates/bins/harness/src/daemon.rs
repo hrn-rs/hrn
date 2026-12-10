@@ -185,7 +185,7 @@ pub(crate) async fn run_daemon(
         .parent()
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let mux = Arc::new(crate::mux::MuxManager::new_with_config(
-        initial_runtime,
+        Arc::clone(&shared_runtime),
         data_dir,
         token.clone(),
         cfg.mux.clone(),
@@ -213,16 +213,7 @@ pub(crate) async fn run_daemon(
         .map(|cmd| crate::mux::turn_hook::spawn_turn_done_hook(mux.subscribe_events(), cmd.into()));
     let mut shutdown_rx = handle.subscribe_shutdown();
     let pid = std::process::id();
-    write_run_file(
-        run_file_path,
-        &RunFile {
-            pid,
-            addr: bound.to_string(),
-            token,
-            host_key: identity.fingerprint.clone(),
-            started_at_ms: now_unix_ms(),
-        },
-    )?;
+    write_daemon_run_file(run_file_path, pid, bound, token, &identity.fingerprint)?;
 
     let autostart_task = tokio::spawn(Arc::clone(&mux).auto_start_orchestrators(cwd.clone()));
     let mcp_slot: Arc<tokio::sync::Mutex<Option<McpManager>>> =
@@ -263,6 +254,26 @@ pub(crate) async fn run_daemon(
     }
     remove_run_file_if_owned(run_file_path, pid);
     Ok(())
+}
+
+fn write_daemon_run_file(
+    path: &Path,
+    pid: u32,
+    bound: SocketAddr,
+    token: String,
+    host_key: &str,
+) -> Result<()> {
+    write_run_file(
+        path,
+        &RunFile {
+            pid,
+            addr: bound.to_string(),
+            token,
+            host_key: host_key.to_owned(),
+            started_at_ms: now_unix_ms(),
+            protocol_version: hrn_edge_ipc::IPC_PROTOCOL_VERSION,
+        },
+    )
 }
 
 /// Ignore `SIGHUP` on Unix so a detached daemon survives its launching PTY or terminal closing.
