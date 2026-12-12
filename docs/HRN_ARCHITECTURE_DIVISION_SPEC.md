@@ -1,5 +1,7 @@
 # Architecture Spec: Разделение `hrn` на домены (Harness / Mux & Agents / Headless UI)
 
+> **English summary:** this is the original design spec (in Russian) for splitting `hrn` into the engine crates. Waves W0-W4 shipped in `v0.1.0`; W5 did not, and the desktop UI became the separate [hrn-desk](https://github.com/hrn-rs/hrn-desk) repository. For the architecture as shipped and where the code differs from this text (event names, `BackendCaps` fields, artifact paths), read [ARCHITECTURE.md](ARCHITECTURE.md). The daemon HTTP contract is in [DAEMON_HTTP_API.md](DAEMON_HTTP_API.md).
+
 > **Статус:** Согласованная финальная спецификация (0 открытых P0 после 2 раундов adversarial-ревью по реальной кодовой базе `hrn`).
 > **Дата:** 2026-12-10
 > **Базовая точка репозитория:** `28` крейтов, `~244k` LOC, release-бинарник `hrn.exe` = `15.96 MB` (теплый запуск `hrn --version`: `10-15 ms`), `edition = "2024"`, `rust-version = "1.97"`, `unsafe_code = "forbid"`, `panic = "abort"`, строгий 7-слойный граф в [`xtask/src/graph.rs`](../xtask/src/graph.rs).

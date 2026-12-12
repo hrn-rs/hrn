@@ -4,49 +4,53 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust 1.97+ (Edition 2024)](https://img.shields.io/badge/rust-1.97%2B%20%282024%29-orange.svg)](Cargo.toml)
 
-**Multi-agent terminal multiplexer (ConPTY) and modular Rust coding harness for Claude Code, Codex, AGY, and native LLM loops.**
+**Multi-agent orchestration daemon and CLI for Claude Code, Codex, Antigravity (AGY), `hrn` and shells.**
 
-`hrn` combines a Windows-first Rust terminal multiplexer (`hrn-mux`) with a standalone modular agent runtime (`hrn chat` / `hrn exec`). In `hrn-mux`, subscription CLIs (`claude`, `codex`, `agy`) run through their official interactive binaries inside live ConPTY panes (preserving vendor prompt caches and native UX), while high-volume API/local workloads and flat subagent fan-out run in an in-process Rust loop.
+`hrn` runs coding agents as tabs grouped into workspaces, under one daemon (`hrn-mux`) on loopback HTTP:
 
----
+- Each tab drives the vendor's own CLI either as a ConPTY terminal or over its machine protocol (`claude -p` stream-json, `codex app-server`, `agy acp`, `hrn acp-worker`). A live tab can switch between the two.
+- Every tab produces a typed, persisted event stream: tool calls with status and duration, file diffs, approval and ask requests answerable over HTTP, todos, token usage with context-window fill. PTY tabs get it by tailing the CLI's JSONL transcript.
+- Orchestration is built in: a Director, per-workspace Sub-directors with scoped tokens, flat leaf subagents (`hrn sub`), and wakeups that resume an idle orchestrator when delegated work finishes, at zero token cost while waiting.
+- Clients use the documented HTTP contract ([docs/DAEMON_HTTP_API.md](docs/DAEMON_HTTP_API.md)), with capability flags and a versioned protocol.
 
-## Core Modes
+Clients: the terminal UI (`hrn`, `hrn mux ...`) and [hrn-desk](https://github.com/hrn-rs/hrn-desk), a native desktop command center built on [gpui-hrn](https://github.com/hrn-rs/gpui-hrn).
 
-| Command | Mode | What It Does |
-| --- | --- | --- |
-| `hrn` | **`hrn-mux` (default)** | Starts or attaches to the background daemon and opens the multi-workspace ConPTY multiplexer + Monitor Dashboard |
-| `hrn chat` | **Standalone TUI** | Scrollback-native inline Ratatui coding session backed directly by `hrn`'s multi-provider LLM runtime |
-| `hrn exec "<prompt>"` | **Headless / CI** | Non-interactive single-shot or `--goal` agent run (`text` or line-delimited `json` on stdout) |
+The same binary also contains a standalone agent harness (`hrn chat`, `hrn exec`) with its own multi-provider LLM loop; it is one of the drivers the daemon can run, and is usable on its own.
 
-> Inside an `hrn-mux` shell pane, bare `hrn` automatically falls back to `hrn chat` so you never nest multiplexers accidentally.
+## Entry points
 
----
+| Command | What it does |
+| --- | --- |
+| `hrn` | Starts or attaches to the background daemon and opens the multiplexer TUI (Monitor Dashboard). |
+| `hrn mux <command>` | Scriptable control of workspaces, tabs, Directors and the daemon. |
+| `hrn chat` | Inline single-agent chat on `hrn`'s own LLM runtime. |
+| `hrn exec "<prompt>"` | One headless agent run; `--mode json` prints one event per line. |
 
-## `hrn-mux`: Multi-Agent ConPTY Multiplexer
+Inside an `hrn-mux` shell pane, bare `hrn` opens `hrn chat` instead of nesting the multiplexer.
 
-`hrn-mux` supervises heterogeneous coding CLIs behind one unified TUI, loopback HTTP+WS daemon, and CLI control plane.
+## `hrn-mux`
 
 ```mermaid
 flowchart TD
-    TUI["hrn TUI / Monitor Dashboard (auto-reconnect)"]
-    Daemon["hrn daemon (Loopback HTTP + WS · Hook Sink · Session Store)"]
-    L3["L3 · Director (#0 · HRN_HUB_ADMIN=1)"]
+    Clients["hrn TUI / hrn-desk / mobile PWA"]
+    Daemon["hrn daemon: loopback HTTP + SSE + WS, hook sink, session store"]
+    L3["L3 Director (tab 0, HRN_HUB_ADMIN=1)"]
 
-    subgraph WS1 ["Workspace A (e.g. backend)"]
-        L2A["L2 · Sub-director (HRN_WS_TOKEN · workspace-scoped)"]
-        L1A["L1 · Session Tab: claude / codex / agy / hrn (HRN_TAB_TOKEN)"]
-        L0A["L0 · Flat Leaf Subagents (depth=1 · HRN_SUB_LEAF=1 · no recursion)"]
+    subgraph WS1 ["Workspace A"]
+        L2A["L2 Sub-director (HRN_WS_TOKEN)"]
+        L1A["L1 session tab: claude / codex / agy / hrn / shell (HRN_TAB_TOKEN)"]
+        L0A["L0 leaf subagents (depth = 1, HRN_SUB_LEAF=1)"]
         L2A --> L1A
         L1A --> L0A
     end
 
-    subgraph WS2 ["Workspace B (e.g. frontend)"]
-        L2B["L2 · Sub-director (HRN_WS_TOKEN · workspace-scoped)"]
-        L1B["L1 · Session Tab: claude / codex / agy / hrn (HRN_TAB_TOKEN)"]
+    subgraph WS2 ["Workspace B"]
+        L2B["L2 Sub-director"]
+        L1B["L1 session tab"]
         L2B --> L1B
     end
 
-    TUI <--> Daemon
+    Clients <--> Daemon
     Daemon --> L3
     Daemon --> WS1
     Daemon --> WS2
@@ -54,171 +58,164 @@ flowchart TD
     L3 -. "cross-workspace dispatch" .-> WS2
 ```
 
-### Highlights
+What it does:
 
-- **4-tier hierarchy & token isolation:**
-  - **L3 Global Director (`#0`):** optional cross-workspace coordinator (`HRN_HUB_ADMIN=1`).
-  - **L2 Workspace Sub-directors:** strictly scoped to one workspace (`HRN_WS_TOKEN`; cannot see or touch sibling workspaces).
-  - **L1 Project Sessions:** isolated per-tab `Win32 Job Object` / process group (`HRN_TAB_TOKEN`, zero orphans on close).
-  - **L0 Flat Leaf Subagents (`depth = 1`):** `hrn sub batch|spawn|wait|result` (alias `show`) fans out Tier A (`hrn NativeLoop`), Tier B (native CLI subagents, passively tracked), or Tier C (child ConPTY panes across CLI families) while hard-blocking nested recursion (`HRN_SUB_LEAF=1`, stripped spawn tokens, disallowed subagent tools, and worktree salvage on tab close).
-- **Per-tab `hrn tool` loopback bridge:**
-  - Exposes `hrn`'s read-only workspace tools (`read`, `grep`, `glob`, `find`, `ast_*`, `lsp_*`, `web_*`) plus `check` (compacted test/lint runner) to external CLI tabs over a per-tab authenticated loopback socket (`HRN_TOOL_SOCK`) without adding MCP schema bloat. Read-only leaves receive read-only tools only.
-- **Verified native CLI drivers (`claude`, `codex`, `agy`, `hrn`, `shell`):**
-  - Dual-channel supervision: live interactive ConPTY (`portable-pty` + headless `vt100` screen buffer with touchpad/RDP scrollback; hold `Shift+drag` in TUI to select/copy terminal text) paired with a fast synchronous loopback hook sink (`hrn hook-sink`) and read-only JSONL transcript tailing.
-  - Zero user config mutation: ephemeral per-tab `--settings` for Claude/AGY and refcounted RAII merge/restore guards for shared hook files.
-  - Native Windows `codex.exe` auto-discovery (bypassing `codex.cmd` wrappers) and `codex queue` Turn 2+ injection.
-- **Zero-token coordination:**
-  - `hrn mux wait` sleeps at **0 API tokens** until target tabs finish their turn, change state, or exit.
-  - **Director Wakeup Inbox:** coalesced, debounced turn-completion notifications wake idle orchestrators automatically while respecting human takeover, subagent-aware turn confirmation, and hourly rate budgets.
-- **Persistent workspaces, sessions & auto-reconnect:**
-  - Open workspaces (`[[mux.workspaces]]` in `config.toml` with stable `ws_<slug>` IDs) and live tabs (`mux-sessions.json` with validated native `cli_session_id` / transcripts) restore across daemon restarts via each CLI's native `--resume` flag.
-  - Attached TUI clients detect `run.json` swaps and reconnect automatically without dropping the terminal.
-- **Per-provider native CLI statuslines (`hrn statusline`):**
-  - Injects a fast (~11 ms), Tokyo Night 256-color single-line statusline into `claude`, `codex`, and `agy` tabs without editing global CLI configs:
-    ```text
-    Claude Opus (1M) | ctx 22% (44.8k/200k) | main | 5h 82% (2h15m) 7d 65% (3d4h)
-    ```
-  - Reads `.git/HEAD` directly (including worktree `gitdir:` pointers, zero git subprocesses), adapts across 4 width tiers with ANSI-safe truncation, skips leaf subagents, respects `HRN_NO_STATUSLINE=1`, and **never overrides** an existing user statusline (such as `agy-kit` or custom `~/.claude/settings.json` / `~/.codex/config.toml` configs).
+- **Scoped tabs.** Workspaces group tabs. A tab's token only works for that tab, a Sub-director's only for its workspace, and only the Director sees everything. Each tab runs in its own Win32 Job Object / process group, so closing it leaves no orphans.
+- **PTY tabs.** The CLI runs in a ConPTY (`portable-pty` + a headless `vt100` screen). State comes from the CLI's own hooks through `hrn hook-sink` and from its JSONL transcript, never from screen scraping. Hooks are injected per tab without editing user config. Driver contracts and measurements: [docs/HRN_MUX_SPEC.md](docs/HRN_MUX_SPEC.md).
+- **Structured tabs.** The daemon can instead drive `hrn acp-worker` (ACP), `codex app-server`, `claude -p` stream-json or `agy acp`. Codex tabs default to this (falling back to PTY if the app-server is unavailable); the other drivers default to PTY and opt in with `hrn mux new --transport structured`. A live tab can switch between PTY and structured through `POST /v1/mux/tabs/{id}/switch-transport` without losing its id or history. AGY structured tabs have an idle watchdog (90 s) and an RSS watchdog (4 GiB).
+- **Tab events.** Structured tabs, and Claude/AGY PTY tabs through transcript tailing, produce a typed event stream: turns, assistant text and thinking, tool start/update/done with status and duration, file diffs, approvals and ask forms, todos, subagent activity, token usage with `context_window` / `context_used`. Events are stored in `tab_events.sqlite` and served as SSE at `GET /v1/mux/tabs/{id}/events` with `after_seq` / `Last-Event-ID` resume. Large outputs are spilled to artifacts.
+- **Flat subagents.** `hrn sub` fans out leaf agents from any tab: in-process `hrn` loops (Tier A), native CLI subagents tracked passively (Tier B), or child CLI panes of another family (Tier C). Leaves cannot spawn further leaves.
+- **`hrn tool` bridge.** External CLI tabs call the daemon's read-only tools (`read`, `grep`, `glob`, `find`, `lsp`, `web_fetch`, `web_search`, ...) and `check` over a per-tab loopback socket (`HRN_TOOL_SOCK`), with no MCP server per tab.
+- **Zero-token waiting.** `hrn mux wait` blocks without spending tokens until tabs go idle, change state or exit, and idle Directors/Sub-directors are woken when delegated tabs finish (rate-limited per hour).
+- **Persistence.** Workspaces (`[[mux.workspaces]]`) and open tabs (`mux-sessions.json`) are restored on daemon restart through each CLI's native resume. Attached TUIs reconnect by themselves.
+- **Statuslines.** `claude`, `codex` and `agy` tabs get a one-line statusline (model, context, branch, rate limits) unless the user already configured one or sets `HRN_NO_STATUSLINE=1`.
 
-### Common `hrn mux`, `hrn sub`, & `hrn tool` Commands
+The daemon's HTTP contract (routes, payloads, capability strings) is documented in [docs/DAEMON_HTTP_API.md](docs/DAEMON_HTTP_API.md).
+
+### Common commands
 
 ```bash
-# Workspaces & tabs
-hrn mux ws ls                                     # List workspaces & git branches
-hrn mux ws new /path/to/repo --name api           # Register a workspace
-hrn mux ls                                        # List live tabs & subagent counts
-hrn mux new --driver claude --cwd /path/to/repo   # Spawn a native CLI tab
-hrn mux send tab_2 "Run the test suite"           # Deliver a prompt (bracketed-paste safe)
-hrn mux wait tab_2 tab_3 --on idle                # Block at 0 tokens until tabs settle
-hrn mux screen tab_2                              # Snapshot a tab's virtual terminal screen
-hrn mux director                                  # Start, resume, or inspect L3 Global Director (#0)
-hrn mux subdirector --workspace ws_api            # Start, resume, or inspect L2 Sub-director
-hrn mux restart --driver agy                      # Restart/resume one tab or a driver/workspace group
-hrn mux config                                    # Inspect or update [mux] daemon settings
-hrn mux stop                                      # Gracefully save sessions & stop daemon
+# Workspaces and tabs
+hrn mux ws ls                                     # list workspaces and git branches
+hrn mux ws new /path/to/repo --name api           # register a workspace
+hrn mux ls                                        # list tabs and subagent counts
+hrn mux new claude --cwd /path/to/repo            # spawn a tab (driver: claude, codex, agy, hrn, shell)
+hrn mux new claude --transport structured         # spawn a structured claude -p tab
+hrn mux send tab_2 "Run the test suite"           # send a prompt
+hrn mux wait tab_2 tab_3 --on idle                # block until the tabs settle
+hrn mux screen tab_2                              # print a tab's screen
+hrn mux restart tab_2                             # restart a tab, resuming its CLI session
+hrn mux restart --driver agy                      # restart every agy tab
+hrn mux director                                  # start or resume the L3 Director (tab 0)
+hrn mux subdirector --workspace api               # start or resume a workspace Sub-director
+hrn mux config                                    # show or change [mux] settings
+hrn mux stop                                      # save sessions and stop the daemon
 
-# Flat (depth=1) leaf subagents from inside any tab
+# Leaf subagents, from inside a tab
 hrn sub spawn --role scout --prompt "Map all auth entry points" --wait
 hrn sub spawn --role implementer --worktree --check "cargo test" --apply --prompt "..." --wait
-hrn sub batch --wait --file tasks.json            # Fan out heterogeneous leaves in one turn
-hrn sub show sub_01                               # Alias for `hrn sub result sub_01`
+hrn sub batch --file tasks.json --wait            # or --json '[{"role":"scout","prompt":"..."}]'
+hrn sub show sub_01                               # alias for `hrn sub result sub_01`
 
-# Daemon-bridged workspace tools inside any hrn-mux tab (zero MCP overhead)
-hrn tool                                          # List tools allowed in this tab
-hrn tool check "cargo test -p hrn-kernel"         # Compact PASS/FAIL diagnostic runner
+# Daemon tools, from inside a tab
+hrn tool                                          # list the tools this tab may call
+hrn tool check --command "cargo test -p hrn-kernel"
 ```
 
-For empirical Windows ConPTY benchmarks, driver contracts, and teardown guarantees, see [docs/HRN_MUX_SPEC.md](docs/HRN_MUX_SPEC.md).
+### Daemon settings
 
----
+`[mux]` in `config.toml` (also editable with `hrn mux config`):
 
-## Standalone Harness (`hrn chat` & `hrn exec`)
-
-For a single-binary coding agent with low RAM (~25-30 MB) and no external CLI dependency:
-
-- **Multi-provider LLM routing & auth:** Anthropic Messages (prompt caching), OpenAI `/responses`, OpenAI-compatible `/chat/completions`, official Gemini Developer API, generic RFC 8252 PKCE OAuth2 (`hrn login <provider>`), built-in `<provider>/<id>` catalog (`models.yml`), semantic roles (`default`, `fast`, `plan`, `reviewer`), model preset bundles, fallback chains, and local Ollama discovery. Optional subscription login flows (`hrn login claude`, `hrn login chatgpt`, `hrn login kimi-code`) are also available for standalone mode; for subscription accounts, running official CLIs inside `hrn-mux` is recommended (check each provider's Terms of Service before using third-party OAuth clients). Guardrails refuse harvesting third-party CLI secret files and block consumer Google Gemini CLI / Antigravity OAuth client IDs.
-- **Scrollback-native Ratatui TUI:** Runs inline without taking over the alternate screen; supports themes, custom keybindings, clipboard image tray with inline previews, SQLite session DAG navigation (`/tree`, `/fork`), `/plan` mode, `/btw` side queries, live mid-turn steering, instant cancel, passive post-turn `/advisor` reviews, HTML `ask` forms, hashline `edit`, compacted `check`, and background PTY/subagent jobs (`proc://`, `agent://`).
-- **Layered discovery & extensibility:** Auto-discovers agents, `skills/*/SKILL.md`, `rules/*.md|.mdc`, custom slash commands (`commands/*.md`), hooks, custom tools, `models.yml`, and `mcp.json` across `~/.harness/`, `.harness/`, and compatibility directories (`.claude/`, `.codex/`, `.agents/`, `.cursor/`).
-- **Native MCP client & strict stdio server:** Cached server tool discovery, token-budgeted deferred loading via `tool_search`, and `hrn mcp serve` exposing `run_agent`, `spawn_agent`, `wait_agent`, `cancel_job`, and `list_jobs` under mechanical `ScopePolicy` / `ScopeGuardHook` enforcement.
-- **Git, worktrees & remoting:** Fullscreen git workbench (`hrn git`), session-attributed commits (`hrn commit`), isolated worktrees (`hrn worktree`), SSH-tunneled remote daemons (`hrn remote`), and SHA-256 verified self-updates (`hrn update`).
-
----
-
-## Architecture & Removable Modules
-
-The workspace enforces compile-time layer boundaries and feature isolation mechanically via `cargo xtask check` and [`deps.allow`](deps.allow) (`unsafe_code = "forbid"`, no `unwrap`/`expect`/`panic` in production code):
-
-| Layer | Crates | Responsibility |
+| Key | Default | Meaning |
 | --- | --- | --- |
-| **Kernel** | `hrn-kernel` | Zero-I/O canonical IR, event-sourced DAG types, and port traits (`LlmProvider`, `Tool`, `HarnessHook`, `ApprovalGate`, `AskHandler`, `SessionStore`) |
-| **Core Harness** | `hrn-harness` | Agent turn loop, parallel read-only tool batching, 3-tier overlay context compaction, extensibility discovery, unified `DelegationSpec`, and `ScopePolicy` / `ScopeGuardHook` |
-| **Edges** | `hrn-edge-{ast,http,ipc,llm,mcp,oauth,proc,rt,store,tools}` | Tree-sitter AST helpers, HTTP/SSE + loopback WS, `hrn-mux` IPC protocol + `hrn tool` bridge + daemon + SSH tunnel remoting, multi-provider LLM router, native MCP client/server, PKCE OAuth2, ConPTY `PtyPane` + `Win32 Job` supervision + git worktrees, runtime helpers, SQLite DAG store, and builtin tools |
-| **Modules** | `hrn-mod-{ast,browser,checkpoint,edit,find,fs,hooks,lsp,meta,shell,web}` | Removable feature modules implementing `pub fn register(&mut Registry)`. Managed exclusively through `cargo xtask module new|remove <id>` |
-| **Frontends & Binaries** | `hrn-tui`, `hrn` (`crates/bins/harness`), `hrn-ast` (`crates/bins/ast`), `hrn-relay` (`crates/bins/relay`) | Inline chat TUI + `hrn-mux` Monitor Dashboard & PTY viewport, main CLI/daemon/statusline binary, tree-sitter AST sidecar, and remote relay binary |
+| `startup` | `monitor` | What bare `hrn` opens: `monitor`, `director` or `last_session`. |
+| `default_session_driver` | `hrn` | Driver preselected for new tabs. |
+| `persist_workspaces` | `true` | Write workspace changes back to `[[mux.workspaces]]`. |
+| `persist_sessions` | `true` | Save open tabs and resume them on daemon start. |
+| `max_tabs_per_workspace` | `8` | `0` = unlimited. |
+| `max_total_tabs` | `24` | `0` = unlimited. |
+| `orchestrator_notify` | `true` | Wake idle Directors/Sub-directors when delegated tabs finish. |
+| `notify_max_per_hour` | `30` | Wakeups per orchestrator tab per hour, `0` = unlimited. |
+| `notify_sound` | `background` | Terminal bell: `off`, `background` or `all`. |
+| `[mux.director]`, `[mux.subdirector]` | driver `hrn` | `driver`, `model`, `auto_start` for the orchestrator roles. |
 
----
+Environment overrides: `HRN_CLAUDE_BIN`, `HRN_CODEX_BIN`, `HRN_AGY_BIN`, `HRN_SHELL_BIN` (driver binaries), `HRN_NO_STATUSLINE=1`, `HRN_APPROVAL_TIMEOUT_SECS` (auto-deny for structured approvals with no client attached, default 900). See [`hrn.example.toml`](hrn.example.toml).
 
-## Installation & Quick Start
+## Standalone harness (`hrn chat`, `hrn exec`)
 
-### Prerequisites
+- **Providers:** Anthropic Messages (with prompt caching), OpenAI `/responses`, OpenAI-compatible `/chat/completions`, the Gemini Developer API, local Ollama, and generic PKCE OAuth2 (`hrn login <provider>`). Models are named `<provider>/<id>`, with roles (`default`, `fast`, `plan`, `reviewer`), presets and fallback chains. Subscription logins (`hrn login claude`, `hrn login chatgpt`, `hrn login kimi-code`) exist for standalone use; for subscription accounts, running the official CLIs inside `hrn-mux` is recommended, and you should check each provider's terms before using third-party OAuth clients. `hrn` refuses to read other CLIs' credential files and blocks the consumer Gemini CLI / Antigravity OAuth clients.
+- **TUI:** inline (no alternate screen), with themes, keybindings, image paste, a session tree (`/tree`, `/fork`), `/plan`, `/btw` side questions, steering mid-turn, `/advisor` reviews, `ask` forms, hashline `edit`, `check`, and background jobs.
+- **Discovery:** agents, `skills/*/SKILL.md`, rules, slash commands, hooks, custom tools, `models.yml` and `mcp.json` from `~/.harness/`, `.harness/` and the `.claude/`, `.codex/`, `.agents/`, `.cursor/` directories.
+- **MCP:** client with cached discovery and deferred loading (`tool_search`); `hrn mcp serve` runs `hrn` as a stdio MCP server.
+- **Git and remote:** `hrn git` (fullscreen workbench), `hrn commit` (commit only this session's edits), `hrn worktree`, `hrn remote` (SSH-tunneled daemons, `hrn remote pair` for the mobile PWA).
 
-- **Rust stable** (Edition 2024, MSRV `1.97`; see [`Cargo.toml`](Cargo.toml))
-- Optional tools depending on drivers/modules you use: `claude`, `codex`, `agy`, `git`, Chrome/Edge/Brave (`browser`), language servers (`lsp`)
+## Architecture
 
-### Build & Install
+```text
+crates/kernel        hrn-kernel      IR, events, port traits; no I/O
+crates/harness       hrn-harness     native agent loop, subagents, compaction
+crates/edge/*        hrn-edge-*      I/O adapters; hrn-edge-ipc holds the daemon wire contract
+crates/engine/agents hrn-agents      structured protocol clients (ACP, codex app-server, claude stream-json)
+crates/engine/mux    hrn-mux         multiplexer engine, drivers, tab event store
+crates/modules/*     hrn-mod-*       removable tools: ast, browser, checkpoint, edit, find, fs, hooks, lsp, meta, shell, web
+crates/front/tui     hrn-tui         chat TUI and mux TUI client
+crates/bins/*        hrn, hrn-ast, hrn-relay
+```
+
+`cargo xtask check` enforces the layer rules: modules see only the kernel and edge crates, the engine crates never see modules or frontends, frontends see only the kernel and `hrn-edge-ipc`, and every external crate must be listed in [`deps.allow`](deps.allow). The binary connects to `hrn-mux` through the small `MuxHost` trait. The wire protocol is versioned (`protocol_version`, currently 1) with additive capability flags.
+
+Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). The original design spec for the engine split, in Russian: [docs/HRN_ARCHITECTURE_DIVISION_SPEC.md](docs/HRN_ARCHITECTURE_DIVISION_SPEC.md).
+
+## Install
+
+Needs Rust 1.97 or newer (edition 2024). Optional, depending on what you use: `claude`, `codex`, `agy`, `git`, Chrome/Edge/Brave (`browser` module), language servers (`lsp` module).
 
 ```bash
-# Install `hrn` onto PATH (~/.cargo/bin/hrn) straight from GitHub
+# From GitHub
 cargo install --git https://github.com/hrn-rs/hrn --tag v0.1.0 --locked hrn
 
-# Or from a clone
+# From a clone
 git clone https://github.com/hrn-rs/hrn && cd hrn
 cargo install --path crates/bins/harness --locked
-
-# Or build release binaries directly
-cargo build --release -p hrn --locked
 
 # Optional: tree-sitter sidecar for the `ast` module
 cargo build --release -p hrn-ast --locked
 
-# Optional: minimal core binary without optional modules
+# Optional: core binary without the optional modules
 cargo build --release -p hrn --no-default-features --locked
 ```
 
-### Configure & Run
+The `v0.1.0` release has no binary assets attached yet, so `hrn update` has nothing to install; build from source as above.
 
-Copy [`hrn.example.toml`](hrn.example.toml) to `~/.harness/config.toml` (or run `hrn setup` / `hrn login`):
+### Configure and run
+
+Copy [`hrn.example.toml`](hrn.example.toml) to `~/.harness/config.toml`, or run `hrn setup` / `hrn login`:
 
 ```bash
-# Linux / macOS
-mkdir -p ~/.harness
-cp hrn.example.toml ~/.harness/config.toml
+mkdir -p ~/.harness && cp hrn.example.toml ~/.harness/config.toml
 ```
 
 ```powershell
-# Windows (PowerShell)
 New-Item -ItemType Directory -Force "$HOME\.harness" | Out-Null
 Copy-Item hrn.example.toml "$HOME\.harness\config.toml"
 ```
 
 ```bash
-# Launch the multi-agent ConPTY multiplexer (default)
-hrn
-
-# Open a standalone inline chat session
-hrn chat
-
-# Run a headless single-shot task
+hrn                                         # multiplexer
+hrn chat                                    # inline chat
 hrn exec "Summarize the workspace architecture"
-hrn exec --model fast --json "List public structs in hrn-kernel"
-
-# Check config, auth, and installed native CLI drivers
-hrn doctor
+hrn exec --model fast --mode json "List public structs in hrn-kernel"
+hrn doctor                                  # config, credentials, agy health
 hrn auth status
 hrn config check
 ```
 
----
+## Development
 
-## Development & Verification
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for layer rules, cross-platform testing tips, and the PR checklist:
+The full check, same as CI, is `just ci`:
 
 ```bash
-cargo fmt --all -- --check
-cargo xtask check
-cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
-cargo check -p hrn --no-default-features --locked
-cargo test --workspace --all-features --locked
-cargo xtask removability   # verifies every optional module can be cleanly removed
+cargo fmt --all --check
+cargo xtask check                    # layer graph, deps.allow, module feature isolation
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo check -p hrn --no-default-features
+cargo test --workspace --all-features
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
+cargo xtask clean --auto             # prune target/debug once it passes 8 GiB
 ```
 
-## Credits & Inspiration
+`cargo xtask removability` (also `just removability`, and a separate CI job) builds and tests the binary with each module removed in turn. Add or remove a module only with `cargo xtask module new <id>` / `cargo xtask module remove <id>`.
 
-The standalone agent harness (`hrn chat` / `hrn exec`), including its hashline `edit` contract, HTML `ask` forms, `<provider>/<id>` model catalog, layered extensibility model, and checkpoint workflows, was originally inspired by [can1357/oh-my-pi](https://github.com/can1357/oh-my-pi). `hrn` is an independent Rust project and is not affiliated with or endorsed by upstream.
+The dev profile keeps line tables only for workspace crates and no debug info for dependencies, which keeps `target/debug` small; release builds use fat LTO, `opt-level = "s"` and `panic = "abort"`.
 
-## Security & License
+See [CONTRIBUTING.md](CONTRIBUTING.md) for layer rules, cross-platform test tips and the PR checklist.
 
-- Security disclosures & credential guardrail policy: see [SECURITY.md](SECURITY.md).
-- Licensed under the [MIT License](LICENSE).
+## Credits
+
+The standalone harness (`hrn chat` / `hrn exec`), including the hashline `edit` contract, `ask` forms, the `<provider>/<id>` model catalog, the layered extensibility model and checkpoints, was originally inspired by [can1357/oh-my-pi](https://github.com/can1357/oh-my-pi). `hrn` is an independent Rust project and is not affiliated with or endorsed by upstream.
+
+## Security and license
+
+- Security disclosures and the credential policy: [SECURITY.md](SECURITY.md).
+- [MIT License](LICENSE).
