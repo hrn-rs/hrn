@@ -217,6 +217,19 @@ fn window(text: &str, max_bytes: usize) -> Option<(&str, usize, &str)> {
     ))
 }
 
+/// Head + tail of an oversized diff; the trailer keeps the `+/-` counts of the lines cut out.
+fn cap_diff(diff: &str, max_bytes: usize) -> String {
+    let Some((head, omitted, tail)) = window(diff, max_bytes) else {
+        return diff.to_owned();
+    };
+    let (added, removed) = hrn_kernel::diff_line_counts(diff);
+    let sep = if tail.ends_with('\n') { "" } else { "\n" };
+    format!(
+        "{head}\n... [{omitted} bytes omitted] ...\n{tail}{sep}{}\n",
+        hrn_kernel::diff_stat_trailer(added, removed)
+    )
+}
+
 impl Default for ToolOutputCapHook {
     fn default() -> Self {
         Self::new(DEFAULT_OUTPUT_CAP_BYTES)
@@ -237,12 +250,7 @@ impl HarnessHook for ToolOutputCapHook {
         }
         // Diffs only feed the UI: capped inline, never spilled.
         let diff_cap = self.max_bytes.saturating_mul(DIFF_CAP_FACTOR);
-        output.diff = output.diff.map(|d| match window(&d, diff_cap) {
-            Some((head, omitted, tail)) => {
-                format!("{head}\n... [{omitted} bytes omitted] ...\n{tail}")
-            }
-            None => d,
-        });
+        output.diff = output.diff.map(|d| cap_diff(&d, diff_cap));
         Box::pin(async move { Ok(output) })
     }
 }
@@ -345,6 +353,21 @@ mod tests {
         assert!(capped.len() < big.len());
         let spilled = cap.cap_text(&big, &Ok(Some("local://3.log".to_owned())));
         assert!(spilled.contains("local://3.log:1-200"), "{spilled}");
+    }
+
+    #[test]
+    fn capped_diff_keeps_full_line_counts() {
+        use std::fmt::Write as _;
+        let mut diff = "--- a/big\n+++ b/big\n@@ -0,0 +1,2000 @@\n".to_owned();
+        for i in 0..2000 {
+            writeln!(diff, "+line-{i:05}-padding").expect("write to String");
+        }
+        let capped = cap_diff(&diff, 8 * 1024);
+        assert!(capped.len() < diff.len());
+        assert!(capped.contains("bytes omitted"));
+        assert_eq!(hrn_kernel::diff_line_counts(&capped), (2000, 0));
+        let small = "@@ -1 +1 @@\n-a\n+b\n";
+        assert_eq!(cap_diff(small, 8 * 1024), small);
     }
 
     #[test]

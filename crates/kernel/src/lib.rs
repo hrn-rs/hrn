@@ -7,6 +7,7 @@
 mod btw;
 mod caller;
 mod dag;
+mod diff;
 mod effect;
 mod error;
 mod form;
@@ -35,6 +36,7 @@ pub use dag::{
     ExitReason, NodeId, PendingToolCall, PermissionMode, SessionCommand, SessionId, SessionMeta,
     TodoItem, TodoPhase, TodoStatus, TurnId, turn_error_code,
 };
+pub use diff::{diff_line_counts, diff_stat_trailer};
 pub use effect::{GoalOp, RewindTo, SessionEffect};
 pub use error::{CancelFlag, Cancelled, HrnError, Result};
 pub use form::{Answer, Choice, Field, Form, Item, Kind, Spec, Submission, TextKind};
