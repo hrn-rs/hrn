@@ -41,6 +41,9 @@ pub struct RunFile {
     /// Wire protocol contract version (defaults to `1` for legacy run files).
     #[serde(default = "crate::protocol::default_protocol_version")]
     pub protocol_version: u32,
+    /// Additive feature flags (see [`crate::DAEMON_CAPABILITIES`]); empty for legacy run files.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 impl RunFile {
@@ -254,6 +257,7 @@ mod tests {
             host_key: id1.fingerprint.clone(),
             started_at_ms: 123,
             protocol_version: crate::IPC_PROTOCOL_VERSION,
+            capabilities: crate::daemon_capabilities(),
         };
         write_run_file(&run_path, &rf).expect("write");
         assert_eq!(read_run_file(&run_path).expect("read"), rf);
@@ -311,5 +315,6 @@ mod tests {
         let legacy = r#"{"pid":7,"addr":"127.0.0.1:4321","token":"abc","host_key":"SHA256:00","started_at_ms":1}"#;
         let parsed: RunFile = serde_json::from_str(legacy).expect("parse legacy run file");
         assert_eq!(parsed.protocol_version, crate::IPC_PROTOCOL_VERSION);
+        assert!(parsed.capabilities.is_empty());
     }
 }

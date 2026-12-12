@@ -11,6 +11,38 @@ pub(crate) const fn default_protocol_version() -> u32 {
     IPC_PROTOCOL_VERSION
 }
 
+/// Capability: `TabEvent::FileDiff` is emitted by structured backends.
+pub const CAP_FILE_DIFF: &str = "file_diff";
+/// Capability: `TabEvent::ToolDone.duration_ms` is populated when measurable.
+pub const CAP_TOOL_DURATION: &str = "tool_duration";
+/// Capability: tool lifecycle status (`is_error`, `exit_code`) is reported on tool events.
+pub const CAP_TOOL_STATUS: &str = "tool_status";
+/// Capability: interactive PTY tabs get a structured stream tailed from the CLI JSONL transcript.
+pub const CAP_PTY_JSONL_TRANSCRIPT: &str = "pty_jsonl_transcript";
+/// Capability: oversized payloads are served at `GET /v1/mux/tabs/{id}/artifacts/{artifact_id}`.
+pub const CAP_ARTIFACTS: &str = "artifacts";
+/// Capability: `GET /v1/mux/tabs/{id}/events` SSE stream is available.
+pub const CAP_TAB_EVENTS_SSE: &str = "tab_events_sse";
+
+/// Additive feature flags advertised by this daemon build on `/v1/health` and `run.json`.
+pub const DAEMON_CAPABILITIES: &[&str] = &[
+    CAP_FILE_DIFF,
+    CAP_TOOL_DURATION,
+    CAP_TOOL_STATUS,
+    CAP_PTY_JSONL_TRANSCRIPT,
+    CAP_ARTIFACTS,
+    CAP_TAB_EVENTS_SSE,
+];
+
+/// Owned copy of [`DAEMON_CAPABILITIES`] for wire payloads.
+#[must_use]
+pub fn daemon_capabilities() -> Vec<String> {
+    DAEMON_CAPABILITIES
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+
 /// Response payload for `GET /v1/health`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthResponse {
@@ -27,6 +59,9 @@ pub struct HealthResponse {
     /// Wire protocol contract version (defaults to `1` for legacy daemons).
     #[serde(default = "default_protocol_version")]
     pub protocol_version: u32,
+    /// Additive feature flags (see [`DAEMON_CAPABILITIES`]); empty for legacy daemons.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 /// Compact session summary returned by `/v1/sessions`.

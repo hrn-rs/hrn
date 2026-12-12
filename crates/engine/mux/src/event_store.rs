@@ -28,6 +28,12 @@ pub(crate) const TAB_EVENTS_FILENAME: &str = "tab_events.sqlite";
 pub(crate) const ARTIFACT_SPILL_THRESHOLD_BYTES: usize = 32 * 1024;
 /// Maximum preview bytes kept inline when a payload spills into an artifact file.
 const ARTIFACT_PREVIEW_BYTES: usize = 4 * 1024;
+/// Per-tab budget for spilled artifact files; oldest spills are pruned past this.
+pub(crate) const MAX_TAB_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
+/// Spilled artifacts older than this are pruned on the next spill into the same tab.
+pub(crate) const ARTIFACT_TTL: std::time::Duration = std::time::Duration::from_hours(24);
+/// File name prefixes produced by [`spill_content`] (only these are subject to pruning).
+const SPILL_PREFIXES: &[&str] = &["tool-", "diff-"];
 /// Default maximum rows returned in a single `read_after` replay batch.
 pub(crate) const DEFAULT_REPLAY_LIMIT: usize = 5_000;
 
@@ -88,6 +94,7 @@ impl TabEventStore {
                  ON tab_events (tab_id, seq);",
         )
         .map_err(|e| HrnError::Store(format!("initialize tab_events schema: {e}")))?;
+        init_transcript_schema(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             seq_cache: Mutex::new(HashMap::new()),
@@ -223,6 +230,125 @@ impl TabEventStore {
         Ok(out)
     }
 
+    /// Load the persisted PTY transcript tail cursor for `tab_id`.
+    pub(crate) fn load_transcript_cursor(&self, tab_id: &str) -> Option<TranscriptCursor> {
+        let conn = lock_unpoisoned(&self.conn);
+        conn.query_row(
+            "SELECT path, byte_offset, generation, state_json
+             FROM pty_transcript_cursors WHERE tab_id = ?1",
+            params![tab_id],
+            |row| {
+                Ok(TranscriptCursor {
+                    path: row.get(0)?,
+                    offset: u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
+                    generation: u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
+                    state_json: row.get(3)?,
+                })
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    /// Atomically append mapped transcript `entries` (skipping any whose `uuid` was already
+    /// ingested for `tab_id`) and advance the tail cursor in one transaction, so a crash can
+    /// neither drop nor duplicate events.
+    pub(crate) fn commit_transcript_batch(
+        &self,
+        tab_id: &str,
+        entries: Vec<TranscriptEntry>,
+        cursor: &TranscriptCursor,
+    ) -> Result<Vec<TabEventEnvelope>> {
+        let store_err = |what: &str, e: rusqlite::Error| {
+            HrnError::Store(format!("{what} transcript batch for `{tab_id}`: {e}"))
+        };
+        let mut conn = lock_unpoisoned(&self.conn);
+        let mut cache = lock_unpoisoned(&self.seq_cache);
+        let mut seq = match cache.get(tab_id) {
+            Some(&v) => v,
+            None => query_max_seq(&conn, tab_id)?,
+        };
+        let generation = i64::try_from(cursor.generation).unwrap_or(i64::MAX);
+        let tx = conn.transaction().map_err(|e| store_err("begin", e))?;
+        let mut out = Vec::new();
+        for entry in entries {
+            if let Some(uuid) = entry.uuid.as_deref() {
+                let fresh = tx
+                    .execute(
+                        "INSERT OR IGNORE INTO pty_transcript_seen (tab_id, entry_uuid)
+                         VALUES (?1, ?2)",
+                        params![tab_id, uuid],
+                    )
+                    .map_err(|e| store_err("dedupe", e))?;
+                if fresh == 0 {
+                    continue;
+                }
+            }
+            for (turn_id, event) in entry.events {
+                seq = seq.saturating_add(1);
+                let ts_ms = now_unix_ms();
+                let payload_json = serde_json::to_string(&event)?;
+                tx.execute(
+                    "INSERT INTO tab_events
+                     (tab_id, generation, seq, ts_ms, turn_id, step_id, sub_id, kind, payload_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL, ?6, ?7)",
+                    params![
+                        tab_id,
+                        generation,
+                        i64::try_from(seq).unwrap_or(i64::MAX),
+                        i64::try_from(ts_ms).unwrap_or(i64::MAX),
+                        turn_id.as_deref(),
+                        event.kind_tag(),
+                        payload_json,
+                    ],
+                )
+                .map_err(|e| store_err("insert", e))?;
+                out.push(TabEventEnvelope {
+                    tab_id: tab_id.to_owned(),
+                    seq,
+                    generation: cursor.generation,
+                    timestamp_ms: ts_ms,
+                    turn_id,
+                    step_id: None,
+                    sub_id: None,
+                    event,
+                });
+            }
+        }
+        tx.execute(
+            "INSERT INTO pty_transcript_cursors (tab_id, path, byte_offset, generation, state_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(tab_id) DO UPDATE SET path = excluded.path,
+                 byte_offset = excluded.byte_offset, generation = excluded.generation,
+                 state_json = excluded.state_json",
+            params![
+                tab_id,
+                cursor.path,
+                i64::try_from(cursor.offset).unwrap_or(i64::MAX),
+                generation,
+                cursor.state_json,
+            ],
+        )
+        .map_err(|e| store_err("save cursor", e))?;
+        tx.commit().map_err(|e| store_err("commit", e))?;
+        cache.insert(tab_id.to_owned(), seq);
+        Ok(out)
+    }
+
+    /// Forget the PTY transcript cursor and dedupe set for `tab_id` (on tab close).
+    pub(crate) fn delete_transcript_state(&self, tab_id: &str) {
+        let conn = lock_unpoisoned(&self.conn);
+        let _ = conn.execute(
+            "DELETE FROM pty_transcript_cursors WHERE tab_id = ?1",
+            params![tab_id],
+        );
+        let _ = conn.execute(
+            "DELETE FROM pty_transcript_seen WHERE tab_id = ?1",
+            params![tab_id],
+        );
+    }
+
     /// Delete persisted events for `tab_id` (used when cleaning up closed ephemeral tabs if desired).
     #[cfg(test)]
     pub(crate) fn delete_tab(&self, tab_id: &str) -> Result<()> {
@@ -232,6 +358,42 @@ impl TabEventStore {
         lock_unpoisoned(&self.seq_cache).remove(tab_id);
         Ok(())
     }
+}
+
+/// Persisted resume point for a PTY tab's JSONL transcript tail.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TranscriptCursor {
+    pub(crate) path: String,
+    /// Byte offset just past the last fully ingested line.
+    pub(crate) offset: u64,
+    pub(crate) generation: u64,
+    /// Serialized mapper state (open turn, pending tool calls).
+    pub(crate) state_json: String,
+}
+
+/// Events mapped from one transcript line, deduplicated by the line's `uuid` when present.
+#[derive(Clone, Debug)]
+pub(crate) struct TranscriptEntry {
+    pub(crate) uuid: Option<String>,
+    pub(crate) events: Vec<(Option<String>, TabEvent)>,
+}
+
+fn init_transcript_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS pty_transcript_cursors (
+             tab_id TEXT PRIMARY KEY,
+             path TEXT NOT NULL,
+             byte_offset INTEGER NOT NULL,
+             generation INTEGER NOT NULL,
+             state_json TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS pty_transcript_seen (
+             tab_id TEXT NOT NULL,
+             entry_uuid TEXT NOT NULL,
+             PRIMARY KEY (tab_id, entry_uuid)
+         );",
+    )
+    .map_err(|e| HrnError::Store(format!("initialize pty transcript schema: {e}")))
 }
 
 fn query_max_seq(conn: &Connection, tab_id: &str) -> Result<u64> {
@@ -333,9 +495,19 @@ pub(crate) fn spill_content(
     let id = format!("{prefix}-{}-{seq}.{ext}", now_unix_ms());
     let preview = truncate_utf8_preview(content, ARTIFACT_PREVIEW_BYTES);
     let bytes = u64::try_from(content.len()).unwrap_or(u64::MAX);
+    if bytes > MAX_TAB_ARTIFACT_BYTES {
+        return (preview, None);
+    }
     if std::fs::create_dir_all(artifacts_dir).is_ok()
         && std::fs::write(artifacts_dir.join(&id), content).is_ok()
     {
+        prune_tab_artifacts(
+            artifacts_dir,
+            &id,
+            MAX_TAB_ARTIFACT_BYTES,
+            ARTIFACT_TTL,
+            std::time::SystemTime::now(),
+        );
         (
             preview,
             Some(ArtifactRef {
@@ -346,6 +518,72 @@ pub(crate) fn spill_content(
         )
     } else {
         (preview, None)
+    }
+}
+
+/// Enforce the per-tab spill budget: drop spills older than `ttl`, then the oldest spills until
+/// the total fits `max_total_bytes`. `keep` (the spill just written) is never removed.
+pub(crate) fn prune_tab_artifacts(
+    artifacts_dir: &Path,
+    keep: &str,
+    max_total_bytes: u64,
+    ttl: std::time::Duration,
+    now: std::time::SystemTime,
+) {
+    let Ok(rd) = std::fs::read_dir(artifacts_dir) else {
+        return;
+    };
+    let mut spills: Vec<(std::time::SystemTime, String, u64)> = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !SPILL_PREFIXES.iter().any(|p| name.starts_with(p)) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(now);
+        let expired = now.duration_since(mtime).is_ok_and(|age| age > ttl);
+        if expired && name != keep {
+            let _ = std::fs::remove_file(entry.path());
+            continue;
+        }
+        spills.push((mtime, name, meta.len()));
+    }
+    let mut total: u64 = spills.iter().map(|(_, _, len)| *len).sum();
+    if total <= max_total_bytes {
+        return;
+    }
+    spills.sort();
+    for (_, name, len) in spills {
+        if total <= max_total_bytes {
+            break;
+        }
+        if name == keep {
+            continue;
+        }
+        if std::fs::remove_file(artifacts_dir.join(&name)).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
+/// MIME type for an artifact file name served over HTTP.
+pub(crate) fn artifact_mime(artifact_id: &str) -> &'static str {
+    let ext = Path::new(artifact_id)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "diff" | "patch" => "text/x-diff",
+        "txt" | "log" => "text/plain; charset=utf-8",
+        "md" => "text/markdown; charset=utf-8",
+        "json" => "application/json",
+        _ => "application/octet-stream",
     }
 }
 

@@ -273,6 +273,7 @@ fn write_daemon_run_file(
             host_key: host_key.to_owned(),
             started_at_ms: now_unix_ms(),
             protocol_version: hrn_edge_ipc::IPC_PROTOCOL_VERSION,
+            capabilities: hrn_edge_ipc::daemon_capabilities(),
         },
     )
 }
