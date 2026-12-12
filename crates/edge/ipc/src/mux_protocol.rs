@@ -877,42 +877,7 @@ pub enum ToolStatus {
     Unknown,
 }
 
-/// Count `(added, removed)` lines in a unified diff, ignoring `+++` / `---` file headers.
-#[must_use]
-pub fn diff_line_counts(unified_diff: &str) -> (u64, u64) {
-    let mut added = 0u64;
-    let mut removed = 0u64;
-    let mut old_left = 0u64;
-    let mut new_left = 0u64;
-    for line in unified_diff.lines() {
-        if old_left == 0 && new_left == 0 {
-            if let Some((o, n)) = parse_hunk_header(line) {
-                old_left = o;
-                new_left = n;
-            }
-            continue;
-        }
-        if line.starts_with('+') {
-            added += 1;
-            new_left = new_left.saturating_sub(1);
-        } else if line.starts_with('-') {
-            removed += 1;
-            old_left = old_left.saturating_sub(1);
-        } else if !line.starts_with('\\') {
-            old_left = old_left.saturating_sub(1);
-            new_left = new_left.saturating_sub(1);
-        }
-    }
-    (added, removed)
-}
-
-fn parse_hunk_header(line: &str) -> Option<(u64, u64)> {
-    let rest = line.strip_prefix("@@ -")?;
-    let (ranges, _) = rest.split_once(" @@")?;
-    let (old, new) = ranges.split_once(" +")?;
-    let len = |r: &str| r.split_once(',').map_or(Some(1), |(_, n)| n.parse().ok());
-    Some((len(old)?, len(new)?))
-}
+pub use hrn_kernel::diff_line_counts;
 
 /// Severity of a backend diagnostic message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2602,15 +2567,6 @@ mod tests {
             serde_json::from_value::<OldTabEvent>(diff).expect("old de"),
             OldTabEvent::FileDiff { path, .. } if path == "a.rs"
         ));
-    }
-
-    #[test]
-    fn diff_line_counts_skip_headers_across_files() {
-        let diff = "--- a/x\n+++ b/x\n@@ -1,3 +1,3 @@\n ctx\n--- old dashes\n+++ new pluses\n ctx\n\
-                    --- a/y\n+++ b/y\n@@ -0,0 +1,2 @@\n+one\n+two\n\\ No newline at end of file\n";
-        assert_eq!(diff_line_counts(diff), (3, 1));
-        assert_eq!(diff_line_counts("@@ -1 +1 @@\n-a\n+b\n"), (1, 1));
-        assert_eq!(diff_line_counts(""), (0, 0));
     }
 
     #[test]
