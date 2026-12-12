@@ -214,7 +214,7 @@ description = "Automatically append a changelog entry under `[Unreleased]` in `C
 key = "update.repo"
 type = "string"
 tab = "update"
-default = "lunateque/harness"
+default = "hrn-rs/hrn"
 operator_no_loosen = true
 description = "GitHub `owner/repo` slug queried by `hrn update` (operator-only; ignored from project configs)."
 

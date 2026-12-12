@@ -32,7 +32,7 @@ impl Default for CommitConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct UpdateConfig {
-    /// GitHub `owner/repo` slug queried for releases (default `"lunateque/harness"`).
+    /// GitHub `owner/repo` slug queried for releases (default `"hrn-rs/hrn"`).
     #[serde(default = "default_update_repo")]
     pub(crate) repo: String,
     /// Release channel: `"stable"` (default) or `"canary"`.
@@ -41,7 +41,7 @@ pub(crate) struct UpdateConfig {
 }
 
 fn default_update_repo() -> String {
-    "lunateque/harness".to_owned()
+    "hrn-rs/hrn".to_owned()
 }
 
 fn default_update_channel() -> String {

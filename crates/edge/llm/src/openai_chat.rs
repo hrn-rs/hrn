@@ -61,7 +61,7 @@ pub(crate) fn build_headers(
         if !has_hdr("HTTP-Referer") {
             headers.push((
                 "HTTP-Referer".to_owned(),
-                "https://github.com/lunateque/hrn".to_owned(),
+                "https://github.com/hrn-rs/hrn".to_owned(),
             ));
         }
     }

@@ -7780,7 +7780,7 @@ Neon (XHigh) │ ctx 2% │ ◎ Opus\n";
         ));
         assert!(is_screen_interactive_ready(
             AgentDriverKind::Shell,
-            "PS C:\\Users\\Anek> "
+            "PS C:\\Users\\dev> "
         ));
         assert!(!is_screen_interactive_ready(
             AgentDriverKind::Shell,
@@ -7868,7 +7868,7 @@ Do you want to proceed?\n\
         // Shell never uses Working -> Idle fallback
         assert!(!is_screen_idle_after_work(
             AgentDriverKind::Shell,
-            "PS C:\\Users\\Anek> \n"
+            "PS C:\\Users\\dev> \n"
         ));
     }
 

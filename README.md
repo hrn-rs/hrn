@@ -1,6 +1,6 @@
 # `hrn`
 
-[![CI](https://github.com/lunateque/hrn/actions/workflows/ci.yml/badge.svg)](https://github.com/lunateque/hrn/actions/workflows/ci.yml)
+[![CI](https://github.com/hrn-rs/hrn/actions/workflows/ci.yml/badge.svg)](https://github.com/hrn-rs/hrn/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust 1.97+ (Edition 2024)](https://img.shields.io/badge/rust-1.97%2B%20%282024%29-orange.svg)](Cargo.toml)
 
@@ -148,7 +148,11 @@ The workspace enforces compile-time layer boundaries and feature isolation mecha
 ### Build & Install
 
 ```bash
-# Install `hrn` onto PATH (~/.cargo/bin/hrn)
+# Install `hrn` onto PATH (~/.cargo/bin/hrn) straight from GitHub
+cargo install --git https://github.com/hrn-rs/hrn --tag v0.1.0 --locked hrn
+
+# Or from a clone
+git clone https://github.com/hrn-rs/hrn && cd hrn
 cargo install --path crates/bins/harness --locked
 
 # Or build release binaries directly
