@@ -589,6 +589,7 @@ mod tests {
                 host_key: "SHA256:restarted".to_owned(),
                 sessions: 0,
                 protocol_version: hrn_edge_ipc::IPC_PROTOCOL_VERSION,
+                capabilities: Vec::new(),
             })
             .expect("json");
             let resp = format!(
@@ -619,6 +620,7 @@ mod tests {
                 host_key: "SHA256:restarted".to_owned(),
                 started_at_ms: 1,
                 protocol_version: hrn_edge_ipc::IPC_PROTOCOL_VERSION,
+                capabilities: Vec::new(),
             },
         )
         .expect("write run.json");

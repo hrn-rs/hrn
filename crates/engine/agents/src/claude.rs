@@ -993,7 +993,9 @@ fn extract_claude_tool_targets(input: &Value) -> Vec<String> {
     out
 }
 
-fn parse_claude_todo_write(args: &Value) -> Option<Vec<TodoPhase>> {
+/// Map Claude `TodoWrite` tool input (`{"todos": [...]}`) to unified [`TodoPhase`]s.
+#[must_use]
+pub fn parse_claude_todo_write(args: &Value) -> Option<Vec<TodoPhase>> {
     let arr = args.get("todos")?.as_array()?;
     let mut tasks = Vec::with_capacity(arr.len());
     for item in arr {
