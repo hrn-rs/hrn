@@ -1,0 +1,340 @@
+# `hrn daemon` HTTP API
+
+This is the loopback HTTP contract that `hrn` clients use: the `hrn mux` TUI, `hrn sub`, `hrn hook-sink`, `hrn acp`, and the desktop client [hrn-desk](https://github.com/hrn-rs/hrn-desk). It describes `protocol_version` 1 as shipped in `v0.1.0`.
+
+The wire types live in `hrn-edge-ipc`:
+
+- [`crates/edge/ipc/src/protocol.rs`](../crates/edge/ipc/src/protocol.rs): `HealthResponse`, capability strings, `/v1/sessions/*` DTOs.
+- [`crates/edge/ipc/src/mux_protocol.rs`](../crates/edge/ipc/src/mux_protocol.rs): tabs, workspaces, `TabEvent`, `MuxEvent`, request bodies.
+- [`crates/edge/ipc/src/auth.rs`](../crates/edge/ipc/src/auth.rs): `RunFile`.
+- Routing: [`server.rs`](../crates/edge/ipc/src/server.rs) and [`mux_server.rs`](../crates/edge/ipc/src/mux_server.rs).
+
+If this page and those files disagree, the code wins.
+
+## Discovery
+
+A running daemon writes `run.json` into the per-user data directory:
+
+| Platform | Default path |
+| --- | --- |
+| Windows | `%LOCALAPPDATA%\harness\run.json` |
+| Linux / macOS | `$XDG_DATA_HOME/harness/run.json`, else `~/.local/share/harness/run.json` |
+
+With a profile (`HRN_PROFILE=<name>` or `--profile <name>`) the directory is `<data dir>/profiles/<name>/`. On Unix the file is mode `0600`.
+
+```json
+{
+  "pid": 12345,
+  "addr": "127.0.0.1:53111",
+  "token": "<64 hex chars>",
+  "host_key": "SHA256:<hex>",
+  "started_at_ms": 1765600000000,
+  "protocol_version": 1,
+  "capabilities": ["file_diff", "tool_duration", "..."]
+}
+```
+
+`addr` is always a loopback address. `protocol_version` and `capabilities` default to `1` and `[]` when absent (older daemons).
+
+## Transport rules
+
+- Plain HTTP/1.1 on `127.0.0.1`. The `Host` header must be a loopback host, and any request carrying an `Origin` header is rejected with `403`. Browser pages cannot talk to the daemon directly.
+- JSON bodies in and out. Errors are `{"error": "<message>"}` with a 4xx/5xx status: `401` bad or missing token, `403` token for another tab/workspace, `400` invalid request or config error, `404` unknown tab/route, `409` transport switch conflict, `501` mux disabled on this daemon.
+- Unknown fields are ignored and every enum on the wire has an `unknown` fallback (`#[serde(other)]`), so a client built for protocol 1 keeps parsing payloads from a newer daemon. New fields are additive and optional.
+
+## Authentication
+
+| Scope | Token | Accepted on |
+| --- | --- | --- |
+| Admin | `run.json` `token` | everything below |
+| Workspace (L2) | `HRN_WS_TOKEN` of that workspace | `/v1/ws/{ws_id}/*` |
+| Tab (L1) | `HRN_TAB_TOKEN` of that tab | `/v1/tabs/{tab_id}/sub/*`, `/v1/tabs/{tab_id}/hooks` |
+| Hook | per-tab hook token (`HRN_HOOK_TOKEN`) | `POST /api/hooks/{tab_id}[/{sub_id}]` |
+
+Send it as `Authorization: Bearer <token>`. The PTY WebSocket (`GET /v1/mux/panes/{pane_id}/ws`) also accepts `?token=<token>` because browsers cannot set headers on a WebSocket upgrade.
+
+Tab and hook tokens are rotated when a tab restarts or switches transport; requests from the previous process then fail.
+
+## Health
+
+`GET /v1/health` (admin):
+
+```json
+{
+  "status": "ok",
+  "pid": 12345,
+  "version": "0.1.0",
+  "host_key": "SHA256:<hex>",
+  "sessions": 0,
+  "protocol_version": 1,
+  "capabilities": ["file_diff", "tool_duration", "tool_status", "pty_jsonl_transcript", "artifacts", "tab_events_sse", "context_window"]
+}
+```
+
+`sessions` counts native `/v1/sessions` sessions, not mux tabs. Capabilities are additive feature flags; a client should check for a string before relying on the feature:
+
+| Capability | Meaning |
+| --- | --- |
+| `tab_events_sse` | `GET /v1/mux/tabs/{id}/events` is available. |
+| `file_diff` | Structured backends emit `file_diff` events. |
+| `tool_duration` | `tool_done.duration_ms` is filled in when it can be measured. |
+| `tool_status` | Tool events report `is_error` / `exit_code`, and `tool_update` carries a status. |
+| `pty_jsonl_transcript` | Interactive Claude and AGY PTY tabs also get a `TabEvent` stream, tailed from the CLI's JSONL transcript. |
+| `artifacts` | Large payloads are spilled and served at `GET /v1/mux/tabs/{id}/artifacts/{artifact_id}`. |
+| `context_window` | `llm_call` and `turn_done` carry `context_window` (and `context_used`) when known. |
+
+`POST /v1/shutdown` (admin) stops the daemon. `hrn mux stop` uses it.
+
+## Mux routes (admin token)
+
+All paths below are under `/v1/mux` and need the admin token.
+
+### Workspaces
+
+| Method and path | Body | Response |
+| --- | --- | --- |
+| `GET /workspaces` | - | `WorkspaceDto[]` |
+| `POST /workspaces` | `{"cwd": "...", "name"?: "..."}` | `201` `WorkspaceDto` |
+| `POST /workspaces/{id}/rename` | `{"name": "..."}` | `WorkspaceDto` |
+| `POST /workspaces/{id}/close`, `DELETE /workspaces/{id}` | - | `{"ok": true}` |
+
+`WorkspaceDto`: `id`, `index`, `name`, `cwd`, `git_branch?`, `created_at_ms`, `updated_at_ms`.
+
+### Tabs
+
+| Method and path | Body | Response |
+| --- | --- | --- |
+| `GET /tabs` | - | `TabDto[]` |
+| `GET /tabs/{id}` | - | `TabDto` |
+| `POST /tabs` | `CreateTabRequest` | `201` `TabDto` |
+| `POST /tabs/{id}/rename` | `{"title": "..."}` | `TabDto` |
+| `POST /tabs/{id}/prompt` | `SendPromptRequest` | `202` `{"ok": true}` |
+| `POST /tabs/{id}/cancel` | - | `{"ok": true}` |
+| `POST /tabs/{id}/restart` | `RestartTabRequest` | `TabDto` |
+| `POST /tabs/restart` | `RestartTabsRequest` | `{"restarted": TabDto[], "failed": [{"tab_id", "error"}]}` |
+| `POST /tabs/prune` | - | `{"pruned_tab_ids": [...]}` |
+| `POST /tabs/wait` | `WaitTabsRequest` | `{"timed_out", "matched_tab_ids", "tabs"}` |
+| `POST /tabs/{id}/close`, `DELETE /tabs/{id}` | - | `{"ok": true}` |
+| `GET /tabs/{id}/events` | - | SSE, see [Tab events](#tab-events) |
+| `GET /tabs/{id}/artifacts/{artifact_id}` | - | raw bytes |
+| `POST /tabs/{id}/approve` | `{"id": "...", "decision": ApprovalDecision}` | `{"ok": true}` |
+| `POST /tabs/{id}/ask` | `{"id": "...", "answers"?: {...}}` | `{"ok": true}` |
+| `POST /tabs/{id}/command` | `TabSessionActionRequest` | `{"ok": true}` |
+| `POST /tabs/{id}/switch-transport` | `{"transport": TabTransport, "force"?: bool}` | `TabDto` |
+
+`approve`, `ask` and `command` only work on structured tabs; the backend's `capabilities` says which actions it supports.
+
+`CreateTabRequest`:
+
+```json
+{
+  "driver": "claude",
+  "cwd": "C:/src/project",
+  "workspace_id": "ws_project",
+  "title": "review",
+  "model": "opus",
+  "role": "session",
+  "cols": 120,
+  "rows": 40,
+  "initial_prompt": "...",
+  "notify_tab_id": "tab_0",
+  "resume_session_id": "<native session id>",
+  "fresh": false,
+  "transport": {"kind": "structured", "protocol": "claude_stream_json"}
+}
+```
+
+Only `driver` and `cwd` are required. `driver` is one of `claude`, `codex`, `agy`, `hrn`, `shell`; `role` is `session` (default), `subdirector` or `director`. Without `transport` the daemon picks the driver default: `codex` starts on `codex_app_server` (falling back to PTY if the app-server cannot start), every other driver starts on PTY.
+
+`SendPromptRequest`: `{"prompt": "...", "notify_tab_id"?: "...", "client_msg_id"?: "..."}`. `client_msg_id` comes back on the matching `turn_start` event so a client can reconcile an optimistic echo; the last 64 ids per tab are remembered and a repeated id is not sent twice.
+
+`TabSessionActionRequest` is tagged by `action`:
+
+```json
+{"action": "fork", "from_id": "...", "label": "..."}
+{"action": "rewind", "target_id": "...", "turns": 1}
+{"action": "compact"}
+{"action": "set_model", "model": "..."}
+{"action": "set_mode", "mode": "plan"}
+```
+
+`ApprovalDecision` (from `hrn-kernel`) is tagged by `decision`:
+
+```json
+{"decision": "approve", "scope": "once"}
+{"decision": "deny"}
+{"decision": "deny_and_send", "message": "use the other file"}
+```
+
+`scope` is `once`, `file`, `directory`, `tool_session` or `persistent`.
+
+### Switching transport
+
+`POST /v1/mux/tabs/{id}/switch-transport` moves a tab between PTY and its structured protocol while keeping `tab_id`, workspace and event history:
+
+- The target must be `{"kind": "pty"}` or the structured protocol that belongs to the tab's driver (`hrn` -> `hrn_acp`, `codex` -> `codex_app_server`, `claude` -> `claude_stream_json`, `agy` -> `agy_acp`).
+- Switching a structured tab to PTY requires `capabilities.switch_to_pty`. It is `false` for `agy_acp`.
+- The tab needs a `cli_session_id` to resume. A `working` tab returns `409` unless `force: true`, which cancels the turn first.
+- The daemon stops the old process tree, increments the transport generation, rotates the tab tokens, resumes the native session on the new transport and emits a `transport_switched` event.
+
+There is no `hrn mux` subcommand for this route yet.
+
+### Panes (PTY)
+
+| Method and path | Body | Response |
+| --- | --- | --- |
+| `GET /panes/{pane_id}/snapshot` | - | `PaneSnapshotDto` |
+| `POST /panes/{pane_id}/input` | `{"data_base64"?, "text"?, "bracketed_paste"?, "submit_enter"?}` | `{"ok": true}` |
+| `POST /panes/{pane_id}/resize` | `{"cols": 120, "rows": 40}` | `{"ok": true}` |
+| `GET /panes/{pane_id}/ws` | WebSocket upgrade, optional `?cols=&rows=` | binary PTY stream |
+
+`PaneSnapshotDto`: `pane_id`, `cols`, `rows`, `cursor_row`, `cursor_col`, `alive`, `screen_text`, `state_ansi_base64`.
+
+On the WebSocket the daemon first sends the current screen state as one binary frame, then raw PTY output (coalesced up to 64 KiB per frame). If the client falls behind, the daemon sends a fresh screen snapshot. The client writes raw input as binary frames or sends JSON text frames `{"type": "input", "data": "..."}` and `{"type": "resize", "cols": 120, "rows": 40}`. Structured tabs have a read-only virtual pane; input to it is ignored.
+
+### Config and the global event bus
+
+| Method and path | Body | Response |
+| --- | --- | --- |
+| `GET /config` | - | `MuxConfigDto` |
+| `PUT /config` or `POST /config` | `MuxConfigDto` | saved `MuxConfigDto` |
+| `GET /events` | - | SSE `event: mux`, `MuxEventEnvelope` |
+| `GET /acp/bridge` | WebSocket upgrade | `hrn acp` bridge (Zed) |
+
+`MuxEventEnvelope` is `{"seq", "timestamp_ms", "event"}` where `event.type` is one of `workspace_created`, `workspace_updated`, `workspace_closed`, `tab_created`, `tab_updated`, `tab_closed`, `subagent_updated`, `chat_message`, `hook_received`, `config_updated`. The global bus has no replay; after reconnecting, re-read `GET /v1/mux/tabs`.
+
+## `TabDto`
+
+```json
+{
+  "id": "tab_3",
+  "index": 3,
+  "workspace_id": "ws_project",
+  "title": "review",
+  "driver": "codex",
+  "transport": {"kind": "structured", "protocol": "codex_app_server"},
+  "cwd": "C:/src/project",
+  "pane_id": "pane_tab_3",
+  "is_conductor": false,
+  "role": "session",
+  "status": "idle",
+  "model": "<model>",
+  "cli_session_id": "<native id>",
+  "transcript_path": "...",
+  "last_message": "...",
+  "chat_history": [],
+  "capabilities": {
+    "structured": true,
+    "streaming_thinking": true,
+    "tool_approvals": true,
+    "fork": true,
+    "rewind": true,
+    "compact": true,
+    "ask_form": false,
+    "images": true,
+    "switch_to_pty": true
+  },
+  "last_seq": 42,
+  "pending_approvals": 0,
+  "attention": "approval",
+  "cols": 120,
+  "rows": 40,
+  "created_at_ms": 1765600000000,
+  "updated_at_ms": 1765600000000,
+  "turn_done_at_ms": 1765600000000,
+  "subagents": []
+}
+```
+
+- `transport` is omitted for PTY tabs. Other values: `{"kind": "structured", "protocol": "hrn_acp" | "codex_app_server" | "claude_stream_json" | "agy_acp"}` and `{"kind": "acp", "client": "zed"}` for a tab bridged from an IDE.
+- `status`: `starting`, `idle`, `working`, `waiting_input`, `exited`, `error`.
+- `attention` (omitted when `none`): `approval`, `ask`, `error`, `stalled`. It lets a client show an inbox without opening every tab's event stream.
+- `capabilities` is present on structured tabs and absent on plain PTY tabs.
+- `last_seq` and `pending_approvals` are omitted when zero; `chat_history` is omitted when empty; `exit_code` appears once the main process has exited.
+- `subagents` lists `SubagentPaneDto` entries (`id`, `role`, `runtime`, `tier`, `status`, `summary?`, `artifact_path?`, ...).
+
+## Tab events
+
+`GET /v1/mux/tabs/{id}/events` streams `TabEventEnvelope`s as Server-Sent Events:
+
+```text
+id: 42
+event: tab
+data: {"tab_id":"tab_3","seq":42,"generation":1,"timestamp_ms":1765600000000,"turn_id":"t1","event":{"type":"tool_done", ...}}
+
+event: tab
+data: {"tab_id":"tab_3","seq":0,"generation":1,"timestamp_ms":1765600000001,"event":{"type":"text_delta","delta":"Hel"}}
+
+: ping
+```
+
+- Persisted events have `seq >= 1`, strictly increasing per tab across restarts and transport generations. They are written to `tab_events.sqlite` before they are broadcast.
+- `text_delta`, `thinking_delta` and `tool_delta` are live-only: `seq` is `0` and the frame has no `id:` line. They are never replayed; the finished text arrives as `assistant_message` / `turn_done`.
+- Resume with `?after_seq=N` or the `Last-Event-ID` header (the query wins). The daemon replays persisted events with `seq > N`, then switches to live events without gaps or duplicates.
+- `: ping` comments arrive every 15 s. A `: lagged <n> events` comment means live events were dropped for a slow reader; reconnect with the last seen `seq` to refill from SQLite.
+- Structured tabs and Claude/AGY PTY tabs (with `pty_jsonl_transcript`) produce events. Other tabs return a stream with only the replay.
+
+Event types (`event.type`):
+
+| Type | Fields |
+| --- | --- |
+| `turn_start` | `turn_id`, `user_text`, `client_msg_id?` |
+| `thinking_delta` | `delta`, `block_id?` (live only) |
+| `text_delta` | `delta`, `block_id?` (live only) |
+| `assistant_message` | `text`, `thinking?` |
+| `tool_start` | `call_id`, `name`, `arguments` (JSON string) |
+| `tool_delta` | `call_id`, `delta`, `block_id?` (live only) |
+| `tool_update` | `call_id`, `status` (`pending`, `running`, `ok`, `error`), `title?`, `kind?` |
+| `tool_done` | `call_id`, `name`, `output`, `is_error`, `duration_ms?`, `exit_code?`, `artifact?` |
+| `file_diff` | `call_id`, `path`, `unified_diff`, `state` (`proposed`, `applied`, `rejected`), `artifact?`, `added?`, `removed?` |
+| `approval_requested` | `request` (`id`, `session_id`, `call_id?`, `tool_name`, `summary`, `diff?`, `reason?`, `targets?`) |
+| `approval_resolved` | `id`, `decision`, `resolved_by?` |
+| `ask_requested` | `request` (`hrn_kernel::AskRequest` form) |
+| `ask_resolved` | `id`, `answered`, `resolved_by?` |
+| `todos_updated` | `phases`: `[{"name", "tasks": [{"content", "status"}]}]` |
+| `subagent_activity` | `sub_id`, `role`, `status`, `tier?`, `parent_call_id?`, `summary?` |
+| `llm_call` | `model`, `first_token_ms?`, `duration_ms`, `finish_reason`, `usage?`, `context_window?`, `context_used?` |
+| `turn_done` | `turn_id`, `model?`, `text`, `usage?`, `context_window?`, `context_used?` |
+| `turn_error` | `turn_id`, `code`, `message` |
+| `diagnostic` | `severity` (`info`, `warning`, `error`), `message`, `artifact?` |
+| `transport_switched` | `from`, `to`, `generation` |
+
+Readers must skip types they do not know; they decode as `unknown`.
+
+Notes on specific fields:
+
+- `tool_update` follows ACP `tool_call_update`; the daemon also emits `running` right after `tool_start`.
+- `duration_ms` on `tool_done` is measured by the daemon from `tool_start` when the backend does not report it.
+- `usage` is `{"prompt_tokens", "completion_tokens", "total_tokens", "cache_read_tokens"?, "cache_write_tokens"?, "reasoning_tokens"?, "cost_micros"?}`. On `turn_done` it is the turn total. `context_used` is the size of the last request's prompt (including cache reads and writes), which is what a context meter should show; `context_window` is the model's window.
+- `approval_resolved.resolved_by` is `user`, `policy`, `timeout` or `cancel`. With no client attached to a tab's event stream, a pending approval is denied after 15 minutes (`HRN_APPROVAL_TIMEOUT_SECS` overrides).
+
+## Artifacts
+
+`tool_done.output` and `file_diff.unified_diff` larger than 32 KiB are cut to a 4 KiB preview and the full text is stored under `<data dir>/mux-artifacts/<tab_id>/`. The event then carries `artifact: {"id", "bytes", "mime"}` (`text/plain` or `text/x-diff`).
+
+`GET /v1/mux/tabs/{tab_id}/artifacts/{artifact_id}` returns the raw bytes with that MIME type, `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. Ids are plain file names (`[A-Za-z0-9._-]`, at most 128 characters, no leading dot); anything else is `400`. Each new spill prunes the tab's artifacts older than 24 hours and keeps the directory under 64 MiB, so an old `artifact` reference can return `404`.
+
+## Scoped routes
+
+These are used by agents inside tabs, not by UI clients.
+
+Workspace scope (`HRN_WS_TOKEN` or admin), used by Sub-directors:
+
+- `GET|POST /v1/ws/{ws_id}/tabs`, `GET|DELETE /v1/ws/{ws_id}/tabs/{tab_id}`
+- `POST /v1/ws/{ws_id}/tabs/{tab_id}/{prompt|rename|restart|close}`
+- `POST /v1/ws/{ws_id}/tabs/{restart|prune|wait}`
+- `GET /v1/ws/{ws_id}/panes/{pane_id}/snapshot`
+
+Tab scope (`HRN_TAB_TOKEN` or admin), used by `hrn sub`:
+
+- `GET /v1/tabs/{tab_id}/sub`, `GET /v1/tabs/{tab_id}/sub/{sub_id}`
+- `POST /v1/tabs/{tab_id}/sub/{spawn|batch|wait}`
+- `POST /v1/tabs/{tab_id}/hooks`
+
+Hook ingestion (hook token), used by `hrn hook-sink`:
+
+- `POST /api/hooks/{tab_id}` and `POST /api/hooks/{tab_id}/{sub_id}` with `{"driver", "event", "payload"}`.
+
+## Native sessions
+
+`/v1/sessions/*` serves `hrn` NativeLoop sessions (used by `hrn attach` and `hrn remote`): `GET /v1/sessions`, `POST /v1/sessions`, `GET /v1/sessions/{id}/events` (SSE `event: agent`), and `POST /v1/sessions/{id}/{turns|steer|interrupt|approve|restore}`. It is separate from the mux tab model.

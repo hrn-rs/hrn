@@ -102,16 +102,14 @@ All role definitions live centrally in `hrn` subagent profiles ([`crates/harness
 - **Inside `hrn` tabs:** Built-in `task` tool ([`crates/harness/src/subagent.rs`](../crates/harness/src/subagent.rs)), extended to route Tier C profiles alongside `AgentRuntime`.
 - **Inside external CLI tabs (`claude` / `codex` / `agy`):** Daemon injects `HRN_TAB_ID`, scoped `HRN_TAB_TOKEN` (valid ONLY for its own tab), `HRN_MUX_URL`, and `HRN_ARTIFACTS_DIR`:
   ```bash
-  # Single-turn parallel fan-out across heterogeneous runtimes:
-  hrn sub batch --wait <<'JSON'
-  [
+  # Single-turn parallel fan-out across heterogeneous runtimes (or --file tasks.json):
+  hrn sub batch --wait --json '[
     {"role": "scout", "prompt": "map all worktree call sites"},
     {"role": "codex", "worktree": true, "prompt": "add tests for module X"},
-    {"role": "agy-neon", "prompt": "audit races in artifacts/plan.md"}
-  ]
-  JSON
+    {"role": "agy", "prompt": "audit races in artifacts/plan.md"}
+  ]'
   ```
-  Async equivalents: `hrn sub spawn --role <role> [--worktree] --detach "<prompt>"`, `hrn sub wait <ids...>`, `hrn sub result <id>`. Large outputs are stored under `.hrn/tabs/<tab_id>/artifacts/<sub_id>.md`; only a concise summary + path returns to parent context.
+  Async equivalents: `hrn sub spawn --role <role> [--worktree] --prompt "<prompt>"` (returns at once unless `--wait`), `hrn sub wait <ids...>`, `hrn sub result <id>` (alias `show`), `hrn sub list`. Each leaf writes its full output to a markdown artifact in the tab's artifacts directory (`HRN_ARTIFACTS_DIR`); only a concise summary + path returns to parent context.
 
 ---
 
@@ -184,11 +182,13 @@ OSC titles and `BEL` are unreliable across CLIs (`agy` emits none; `codex` leaks
 | Capability | Implemented Location | Summary |
 |---|---|---|
 | **PTY & Win32 Jobs** | [`crates/edge/proc/src/pty_pane.rs`](../crates/edge/proc/src/pty_pane.rs), [`crates/edge/proc/src/terminal_query.rs`](../crates/edge/proc/src/terminal_query.rs), [`crates/edge/proc/src/tree_guard.rs`](../crates/edge/proc/src/tree_guard.rs) | `PtyPane` (`portable-pty 0.9` + synchronous DSR `6n`/DA1 `c` responder + `vt100 0.18` screen state + per-tab `win32job::Job` lifecycle) |
-| **Mux Daemon, Drivers & IPC** | [`crates/bins/harness/src/mux/`](../crates/bins/harness/src/mux/) (`manager.rs`, `drivers.rs`, `hooks.rs`, `bootstrap.rs`, `config_store.rs`, `tool_bridge.rs`), [`crates/edge/ipc/src/mux_protocol.rs`](../crates/edge/ipc/src/mux_protocol.rs) | 4-tier token isolation (`Director` / `Sub-director` / `Session` / `Leaf`), stable `ws_<slug>` workspace IDs, per-tab `hrn tool` loopback bridge (`HRN_TOOL_SOCK`), refcounted hook merge/restore guards, loopback `/api/hooks/{tab_id}` + `/ws/pty/{pane_id}`, session caps & auto-prune |
-| **Zero-Token Coordination** | [`crates/bins/harness/src/mux/notify.rs`](../crates/bins/harness/src/mux/notify.rs), [`crates/bins/harness/src/mux/bootstrap.rs`](../crates/bins/harness/src/mux/bootstrap.rs) | `hrn mux wait` (0 API tokens) and Director/Sub-director Wakeup Inbox with coalescing, debounce, human-takeover protection, subagent-aware turn hold, and hourly delivery caps |
-| **Session Persistence & Auto-Reconnect** | [`crates/bins/harness/src/mux/session_store.rs`](../crates/bins/harness/src/mux/session_store.rs), [`crates/bins/harness/src/mux/tui_client.rs`](../crates/bins/harness/src/mux/tui_client.rs) | Atomic `mux-sessions.json` persistence with validated per-driver native `--resume` on daemon boot and automatic `run.json` swap/reconnect in attached TUI clients |
-| **Native CLI Statuslines** | [`crates/bins/harness/src/mux/statusline.rs`](../crates/bins/harness/src/mux/statusline.rs), [`crates/bins/harness/src/mux/drivers.rs`](../crates/bins/harness/src/mux/drivers.rs) | Synchronous `hrn statusline --driver <auto\|claude\|agy>` Tokyo Night renderer + per-tab injection for `claude`, `codex`, and `agy` (respecting existing user configs and skipping leaf subagents) |
-| **Flat Leaf Subagents & Worktrees** | [`crates/bins/harness/src/mux/subagents.rs`](../crates/bins/harness/src/mux/subagents.rs), [`crates/bins/harness/src/sub_cmd.rs`](../crates/bins/harness/src/sub_cmd.rs), [`crates/edge/proc/src/worktree.rs`](../crates/edge/proc/src/worktree.rs) | `hrn sub {batch,spawn,wait,result}` routing Tier A (`hrn NativeLoop`), Tier B (passive native), and Tier C (child ConPTY) under strict `depth = 1` isolation |
+| **Mux Engine, Drivers & IPC** | [`crates/engine/mux/src/`](../crates/engine/mux/src/) (`manager.rs`, `drivers.rs`, `hooks.rs`, `config_store.rs`, `tool_bridge.rs`), [`crates/bins/harness/src/mux/bootstrap.rs`](../crates/bins/harness/src/mux/bootstrap.rs) (CLI and daemon startup), [`crates/edge/ipc/src/mux_protocol.rs`](../crates/edge/ipc/src/mux_protocol.rs) | 4-tier token isolation (`Director` / `Sub-director` / `Session` / `Leaf`), stable `ws_<slug>` workspace IDs, per-tab `hrn tool` loopback bridge (`HRN_TOOL_SOCK`), refcounted hook merge/restore guards, loopback `/api/hooks/{tab_id}` + `/ws/pty/{pane_id}`, session caps & auto-prune |
+| **Zero-Token Coordination** | [`crates/engine/mux/src/notify.rs`](../crates/engine/mux/src/notify.rs), [`crates/bins/harness/src/mux/bootstrap.rs`](../crates/bins/harness/src/mux/bootstrap.rs) | `hrn mux wait` (0 API tokens) and Director/Sub-director Wakeup Inbox with coalescing, debounce, human-takeover protection, subagent-aware turn hold, and hourly delivery caps |
+| **Session Persistence & Auto-Reconnect** | [`crates/engine/mux/src/session_store.rs`](../crates/engine/mux/src/session_store.rs), [`crates/bins/harness/src/mux/tui_client.rs`](../crates/bins/harness/src/mux/tui_client.rs) | Atomic `mux-sessions.json` persistence with validated per-driver native `--resume` on daemon boot and automatic `run.json` swap/reconnect in attached TUI clients |
+| **Native CLI Statuslines** | [`crates/bins/harness/src/mux/statusline.rs`](../crates/bins/harness/src/mux/statusline.rs), [`crates/engine/mux/src/drivers.rs`](../crates/engine/mux/src/drivers.rs) | Synchronous `hrn statusline --driver <auto\|claude\|agy>` Tokyo Night renderer + per-tab injection for `claude`, `codex`, and `agy` (respecting existing user configs and skipping leaf subagents) |
+| **Flat Leaf Subagents & Worktrees** | [`crates/engine/mux/src/subagents.rs`](../crates/engine/mux/src/subagents.rs), [`crates/bins/harness/src/sub_cmd.rs`](../crates/bins/harness/src/sub_cmd.rs), [`crates/edge/proc/src/worktree.rs`](../crates/edge/proc/src/worktree.rs) | `hrn sub {batch,spawn,wait,result}` routing Tier A (`hrn NativeLoop`), Tier B (passive native), and Tier C (child ConPTY) under strict `depth = 1` isolation |
+| **Structured Transports** | [`crates/engine/agents/src/`](../crates/engine/agents/src/) (`hrn_acp.rs`, `codex.rs`, `claude.rs`, `agy.rs`), [`crates/engine/mux/src/structured.rs`](../crates/engine/mux/src/structured.rs) | Daemon-managed `hrn acp-worker`, `codex app-server`, `claude -p` stream-json and `agy acp` tabs, live `switch-transport`; see [ARCHITECTURE.md](ARCHITECTURE.md#tab-transports) |
+| **Tab Event Stream** | [`crates/engine/mux/src/event_store.rs`](../crates/engine/mux/src/event_store.rs), [`crates/engine/mux/src/pty_transcript.rs`](../crates/engine/mux/src/pty_transcript.rs) | `tab_events.sqlite`, `GET /v1/mux/tabs/{id}/events` SSE with `after_seq` replay, artifact spilling, and Claude/AGY PTY transcript tailing; see [DAEMON_HTTP_API.md](DAEMON_HTTP_API.md) |
 | **TUI Multiplexer UI** | [`crates/front/tui/src/mux.rs`](../crates/front/tui/src/mux.rs), [`crates/front/tui/src/mux_draw_monitor.rs`](../crates/front/tui/src/mux_draw_monitor.rs), [`crates/front/tui/src/term.rs`](../crates/front/tui/src/term.rs) | Bare `hrn` launches the multiplexer (auto-starting/attaching to daemon), Monitor Dashboard + collapsible workspace/tab/subagent tree, live PTY attach with touchpad/RDP scrollback |
 
 ---
@@ -200,4 +200,5 @@ OSC titles and `BEL` are unreliable across CLIs (`agy` emits none; `codex` leaks
 3. **Phase 2 — Verified CLI Drivers & 4-Tier Hierarchy (Shipped · PR #6–#7):** `claude`, native `codex.exe`, `agy`, `hrn`, and `shell` drivers with refcounted hook guards, L3 Director / L2 Sub-director / L1 Session / L0 Leaf scoping, session caps & prune, and touchpad/RDP scrollback.
 4. **Phase 3 — Zero-Token Coordination (Shipped · PR #8–#9):** `hrn mux wait` and Director/Sub-director Wakeup Inbox with subagent-aware turn gating and persistent autonomous watch.
 5. **Phase 4 — Persistent Sessions & Auto-Reconnect (Shipped · PR #10):** Atomic `mux-sessions.json` persistence, validated native `--resume` across restarts, and automatic TUI reconnect on daemon restart.
-6. **Phase 5 — Per-Provider Native Statuslines (Shipped · PR #11):** Fast synchronous `hrn statusline` renderer and non-destructive per-tab injection for `claude`, `codex`, and `agy`.
+6. **Phase 5 - Per-Provider Native Statuslines (Shipped · PR #11):** Fast synchronous `hrn statusline` renderer and non-destructive per-tab injection for `claude`, `codex`, and `agy`.
+7. **Engine split and structured transports (Shipped in `v0.1.0`):** `hrn-mux` and `hrn-agents` moved to `crates/engine/`, structured transports for all four agent drivers, `tab_events.sqlite` and the per-tab event stream. See [ARCHITECTURE.md](ARCHITECTURE.md).
