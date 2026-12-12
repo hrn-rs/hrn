@@ -529,11 +529,11 @@ mod tests {
     fn missing_or_corrupt_store_falls_back_to_empty_state() {
         let dir = temp_dir("corrupt");
         let empty = load_persisted_sessions(&dir);
-        assert!(empty.tabs.is_empty());
+        assert!(empty.tabs.is_empty(), "{:?}", empty.tabs);
 
         std::fs::write(session_store_path(&dir), "{ not valid json").expect("write corrupt");
         let recovered = load_persisted_sessions(&dir);
-        assert!(recovered.tabs.is_empty());
+        assert!(recovered.tabs.is_empty(), "{:?}", recovered.tabs);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

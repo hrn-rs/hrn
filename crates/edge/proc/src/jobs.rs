@@ -522,7 +522,8 @@ mod tests {
         let out = job.read(0, 4096);
         let text = String::from_utf8_lossy(&out.bytes);
         assert!(text.contains("bg-hello") && text.contains("bg-second"));
-        assert!(job.read(out.next_offset, 4096).bytes.is_empty());
+        let rest = job.read(out.next_offset, 4096).bytes;
+        assert!(rest.is_empty(), "{rest:?}");
         assert!(job.tail(8).len() <= 8);
     }
 

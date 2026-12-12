@@ -323,7 +323,8 @@ fn persistent_grants_survive_new_cache_and_clear_forgets_both() {
     // `/forget-approvals` clears both session memory and persistent store.
     cache2.clear().expect("clear");
     assert!(!cache2.covers("read", ToolTier::Read, std::slice::from_ref(&target)));
-    assert!(store.list_approval_grants().expect("list").is_empty());
+    let grants = store.list_approval_grants().expect("list");
+    assert!(grants.is_empty(), "{grants:?}");
 }
 
 #[test]

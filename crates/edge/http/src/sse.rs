@@ -125,7 +125,7 @@ mod tests {
     fn parses_chunked_crlf_and_multiline_events() {
         let mut p = SseParser::default();
         let a = p.push(b"event: message_start\r\ndata: {\"a\":");
-        assert!(a.is_empty());
+        assert!(a.is_empty(), "{a:?}");
         let b = p.push(b"1}\r\n\r\ndata: line1\ndata: line2\n\n");
         assert_eq!(b.len(), 2);
         assert_eq!(b.first(), Some(&ev(Some("message_start"), "{\"a\":1}")));

@@ -592,7 +592,8 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, "scout");
         // Fixed-root stores do not participate in `<data_dir>/sessions/*` orphan pruning.
-        assert!(tab_store.scan_orphans(&[]).unwrap().is_empty());
+        let orphans = tab_store.scan_orphans(&[]).unwrap();
+        assert!(orphans.is_empty(), "{orphans:?}");
         assert_eq!(tab_store.prune_orphans(&[]).unwrap(), 0);
 
         let custom = ArtifactStore::at_root(dir.join("custom-artifacts"));

@@ -2427,7 +2427,11 @@ mod tests {
         let parsed_health: crate::HealthResponse =
             serde_json::from_str(legacy_health).expect("decode legacy health");
         assert_eq!(parsed_health.protocol_version, crate::IPC_PROTOCOL_VERSION);
-        assert!(parsed_health.capabilities.is_empty());
+        assert!(
+            parsed_health.capabilities.is_empty(),
+            "{:?}",
+            parsed_health.capabilities
+        );
     }
 
     #[test]

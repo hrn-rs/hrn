@@ -310,6 +310,7 @@ mod tests {
         job.feed("hit\n").unwrap();
         job.finish(false);
         tokio::time::sleep(BATCH_WINDOW * 2).await;
-        assert!(inbox.take("s").is_empty());
+        let taken = inbox.take("s");
+        assert!(taken.is_empty(), "{taken:?}");
     }
 }

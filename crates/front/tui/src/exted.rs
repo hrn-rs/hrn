@@ -80,6 +80,6 @@ mod tests {
             ("nano".to_owned(), Vec::new())
         );
         let (exe, _) = command_from(None, None);
-        assert!(!exe.is_empty());
+        assert!(!exe.is_empty(), "no default editor");
     }
 }

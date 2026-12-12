@@ -242,12 +242,12 @@ mod tests {
             resolve_shell_with(Some("/env/bash".to_owned()), Some("/cfg/bash".to_owned()))
                 .expect("env wins");
         assert_eq!(env_wins.program, "/env/bash");
-        assert!(env_wins.args.is_empty());
+        assert!(env_wins.args.is_empty(), "{:?}", env_wins.args);
 
         let cfg_wins = resolve_shell_with(Some("   ".to_owned()), Some("/cfg/bash".to_owned()))
             .expect("configured wins when env blank");
         assert_eq!(cfg_wins.program, "/cfg/bash");
-        assert!(cfg_wins.args.is_empty());
+        assert!(cfg_wins.args.is_empty(), "{:?}", cfg_wins.args);
 
         let cfg_only =
             resolve_shell_with(None, Some("/opt/bin/bash".to_owned())).expect("configured");

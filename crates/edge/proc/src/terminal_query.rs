@@ -229,7 +229,8 @@ mod tests {
         let mut scanner = TerminalQueryScanner::new();
         let replies = scanner.scan_with_cursor(b"hello\x1b[6nworld", || (12, 34));
         assert_eq!(replies, b"\x1b[12;34R");
-        assert!(scanner.take_replies().is_empty());
+        let replies = scanner.take_replies();
+        assert!(replies.is_empty(), "{replies:?}");
 
         // Zero coordinates clamp to valid 1-based ANSI coordinates.
         let clamped = scanner.scan_with_cursor(b"\x1b[6n", || (0, 0));
@@ -298,7 +299,8 @@ mod tests {
         let mut scanner = TerminalQueryScanner::new();
         scanner.feed(b"\x1b[16n\x1b[?6n\x1b[5n\x1b[>c\x1b[=c\x1b[?2025$p\x1b[?2026p");
         scanner.feed(b"\x1b[00000000000000000000c");
-        assert!(scanner.take_replies().is_empty());
+        let replies = scanner.take_replies();
+        assert!(replies.is_empty(), "{replies:?}");
     }
 
     #[test]

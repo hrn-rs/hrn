@@ -301,7 +301,8 @@ fn park_after_ttl_keeps_artifact() {
     assert!(rec.snapshot().artifact_path.expect("artifact").is_file());
 
     h.clock.advance(i64::try_from(ttl).unwrap() - 1);
-    assert!(h.rt.agents().sweep_idle().is_empty());
+    let swept = h.rt.agents().sweep_idle();
+    assert!(swept.is_empty(), "{swept:?}");
     assert_eq!(rec.snapshot().status, JobStatus::Idle);
 
     h.clock.advance(1);

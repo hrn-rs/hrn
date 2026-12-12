@@ -118,8 +118,9 @@ async fn worktree_branch_patch_capture_commit_and_apply() {
     let sha = commit_worktree_branch(&info.path, "task alpha changes")
         .await
         .expect("commit");
-    assert!(!sha.is_empty());
-    assert!(changed_files(&info.path).await.unwrap().is_empty());
+    assert!(!sha.is_empty(), "commit returned no sha");
+    let changed = changed_files(&info.path).await.unwrap();
+    assert!(changed.is_empty(), "{changed:?}");
 
     apply_patch(&repo.0, &diff).await.expect("apply patch");
     assert_eq!(

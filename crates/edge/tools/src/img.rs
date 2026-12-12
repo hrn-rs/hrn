@@ -178,7 +178,7 @@ mod tests {
         let att = encode_rgba_png(40, 20, rgba, Some("test.png".into()), 20).expect("encode");
         assert_eq!(att.media_type, "image/png");
         assert_eq!((att.width, att.height), (Some(20), Some(10)));
-        assert!(!att.data_base64.is_empty());
+        assert!(!att.data_base64.is_empty(), "encoded png is empty");
         let raw = B64.decode(&att.data_base64).expect("b64");
         assert!(looks_like_image_bytes(&raw));
     }

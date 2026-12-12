@@ -128,7 +128,7 @@ mod tests {
         assert_eq!(moonshot.key_envs, ["MOONSHOT_API_KEY", "KIMI_API_KEY"]);
         assert_eq!(moonshot.base_url_envs, ["MOONSHOT_BASE_URL"]);
         let ollama = rule_for("ollama").expect("ollama rule");
-        assert!(ollama.key_envs.is_empty());
+        assert!(ollama.key_envs.is_empty(), "{:?}", ollama.key_envs);
         assert_eq!(ollama.base_url_envs, ["OLLAMA_BASE_URL", "OLLAMA_HOST"]);
     }
 

@@ -330,11 +330,12 @@ mod tests {
             },
             "additionalProperties": false
         });
-        assert!(validate_json(&schema, &json!({"ok": true, "count": 3})).is_empty());
-        assert!(
-            validate_json(&schema, &json!({"ok": false, "count": 10, "note": null})).is_empty()
-        );
-        assert!(validate_json(&schema, &json!({"ok": true, "count": 1, "note": "hi"})).is_empty());
+        let errors = validate_json(&schema, &json!({"ok": true, "count": 3}));
+        assert!(errors.is_empty(), "{errors:?}");
+        let errors = validate_json(&schema, &json!({"ok": false, "count": 10, "note": null}));
+        assert!(errors.is_empty(), "{errors:?}");
+        let errors = validate_json(&schema, &json!({"ok": true, "count": 1, "note": "hi"}));
+        assert!(errors.is_empty(), "{errors:?}");
 
         let errs = validate_json(
             &schema,
@@ -400,7 +401,8 @@ mod tests {
             "either": true,
             "both": 50
         });
-        assert!(validate_json(&schema, &good).is_empty());
+        let errors = validate_json(&schema, &good);
+        assert!(errors.is_empty(), "{errors:?}");
 
         let bad = json!({
             "status": "maybe",

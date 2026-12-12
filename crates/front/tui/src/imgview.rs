@@ -567,7 +567,8 @@ mod tests {
 
         tray.sync_pending_with_text("plain text without image");
         assert!(!tray.has_pending());
-        assert!(tray.pending_labels().is_empty());
+        let pending = tray.pending_labels();
+        assert!(pending.is_empty(), "{pending:?}");
 
         tray.sync_pending_with_text("[Image #2] and [Image #1] and [Image #99]");
         assert_eq!(

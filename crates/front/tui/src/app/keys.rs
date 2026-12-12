@@ -785,7 +785,8 @@ mod tests {
             return_to_setup: None,
         });
         app.paste("sk-test-12345");
-        assert!(app.editor.text().is_empty());
+        let text = app.editor.text();
+        assert!(text.is_empty(), "{text:?}");
         app.press(plain_key(KeyCode::Enter));
         let received = login_submissions
             .lock()

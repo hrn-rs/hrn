@@ -909,7 +909,7 @@ mod tests {
         assert!(events.iter().all(|(t, _)| t.as_deref() == Some("u1")));
         match &events[1].1 {
             TabEvent::AssistantMessage { text, thinking } => {
-                assert!(text.is_empty());
+                assert!(text.is_empty(), "{text:?}");
                 assert_eq!(thinking.as_deref(), Some("let me look"));
             }
             other => panic!("expected thinking block, got {other:?}"),
@@ -1071,11 +1071,8 @@ mod tests {
             kinds(&first),
             vec!["turn_start", "assistant_message", "tool_start"]
         );
-        assert!(
-            poll_transcript(&store, &mut slot, &t)
-                .expect("idle")
-                .is_empty()
-        );
+        let events = poll_transcript(&store, &mut slot, &t).expect("idle");
+        assert!(events.is_empty(), "{events:?}");
 
         // Simulated daemon restart: fresh store handle and no in-memory tail.
         drop(slot);
@@ -1120,11 +1117,8 @@ mod tests {
             f.write_all(head.as_bytes()).expect("write head");
         }
         let mut slot = None;
-        assert!(
-            poll_transcript(&store, &mut slot, &t)
-                .expect("poll")
-                .is_empty()
-        );
+        let events = poll_transcript(&store, &mut slot, &t).expect("poll");
+        assert!(events.is_empty(), "{events:?}");
         assert_eq!(
             store.load_transcript_cursor("tab_7").map(|c| c.offset),
             Some(0)
@@ -1174,11 +1168,8 @@ mod tests {
 
         // Truncation of the same file re-reads from 0 and still dedupes.
         std::fs::write(&t2.path, format!("{}\n", lines[0])).expect("truncate");
-        assert!(
-            poll_transcript(&store, &mut slot, &t2)
-                .expect("poll trunc")
-                .is_empty()
-        );
+        let events = poll_transcript(&store, &mut slot, &t2).expect("poll trunc");
+        assert!(events.is_empty(), "{events:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1197,11 +1188,8 @@ mod tests {
 
         append_lines(&t1.path, &lines[2..4]);
         let t1g2 = target(&dir, "s1.jsonl", 2);
-        assert!(
-            poll_transcript(&store, &mut slot, &t1g2)
-                .expect("switch")
-                .is_empty()
-        );
+        let events = poll_transcript(&store, &mut slot, &t1g2).expect("switch");
+        assert!(events.is_empty(), "{events:?}");
         append_lines(&t1.path, &[user("u5", "2026-01-01T00:02:00Z", "new")]);
         let envs = poll_transcript(&store, &mut slot, &t1g2).expect("after switch");
         assert_eq!(kinds(&envs), vec!["turn_start"]);

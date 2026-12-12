@@ -235,7 +235,7 @@ fn no_title_flag_no_request() {
         "--no-title must suppress all title model requests"
     );
     let updated = store.get_session(&session.id).expect("get").expect("some");
-    assert!(updated.title.is_empty());
+    assert!(updated.title.is_empty(), "{:?}", updated.title);
     assert_eq!(updated.title_source, None);
 }
 
@@ -375,7 +375,7 @@ fn trivial_russian_greetings_skip_auto_title_but_substantive_prompts_run() {
             "greeting `{greeting}` must not trigger an auto-title LLM call"
         );
         let updated = store.get_session(&session.id).expect("get").expect("some");
-        assert!(updated.title.is_empty());
+        assert!(updated.title.is_empty(), "{:?}", updated.title);
     }
 
     let (rt, llm, store) = make_runtime(
@@ -657,5 +657,5 @@ fn background_auto_title_timeout_cancels_without_blocking() {
     // Cancelled by `cancel_after` before any title LLM request was even sent.
     assert_eq!(llm.requests.lock().expect("reqs").len(), 1);
     let updated = store.get_session(&session.id).expect("get").expect("some");
-    assert!(updated.title.is_empty());
+    assert!(updated.title.is_empty(), "{:?}", updated.title);
 }

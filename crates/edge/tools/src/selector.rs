@@ -314,7 +314,8 @@ mod tests {
         let sel = split("f:10-20,15-30,5-6,-3").unwrap().1;
         assert_eq!(sel.windows(100, 300), vec![(5, 6), (10, 30), (98, 100)]);
         let past = split("f:500-600").unwrap().1;
-        assert!(past.windows(100, 300).is_empty());
+        let windows = past.windows(100, 300);
+        assert!(windows.is_empty(), "{windows:?}");
         let open = split("f:10-").unwrap().1;
         assert_eq!(open.windows(1000, 300), vec![(10, 309)]);
         assert_eq!(Selector::default().windows(1000, 300), vec![(1, 300)]);

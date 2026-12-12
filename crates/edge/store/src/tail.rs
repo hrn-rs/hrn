@@ -1398,12 +1398,12 @@ mod tests {
         let mut parser = ClaudeTailParser::new();
 
         // Sidechain and malformed lines are ignored.
-        assert!(parser.parse_line("not json").is_empty());
-        assert!(
-            parser
-                .parse_line(r#"{"type":"user","isSidechain":true,"message":{"role":"user","content":"hidden"}}"#)
-                .is_empty()
+        let events = parser.parse_line("not json");
+        assert!(events.is_empty(), "{events:?}");
+        let events = parser.parse_line(
+            r#"{"type":"user","isSidechain":true,"message":{"role":"user","content":"hidden"}}"#,
         );
+        assert!(events.is_empty(), "{events:?}");
 
         let user_ev = parser.parse_line(
             r#"{"type":"user","timestamp":"2026-04-01T10:00:00Z","message":{"role":"user","content":"Check tests"}}"#,
@@ -1538,19 +1538,18 @@ mod tests {
             TailEventKind::Usage { model: Some(m), usage }
                 if m == "o4-mini" && usage.total_tokens == 620 && usage.reasoning_tokens == Some(30)
         ));
-        assert!(parser.parse_line(r#"{"type":"unknown_event"}"#).is_empty());
+        let events = parser.parse_line(r#"{"type":"unknown_event"}"#);
+        assert!(events.is_empty(), "{events:?}");
     }
 
     #[test]
     fn agy_tail_parser_handles_full_transcript_and_ignores_unknowns() {
         let mut parser = AgyTailParser::new();
 
-        assert!(parser.parse_line("corrupt {").is_empty());
-        assert!(
-            parser
-                .parse_line(r#"{"type":"debug_ping","x":1}"#)
-                .is_empty()
-        );
+        let events = parser.parse_line("corrupt {");
+        assert!(events.is_empty(), "{events:?}");
+        let events = parser.parse_line(r#"{"type":"debug_ping","x":1}"#);
+        assert!(events.is_empty(), "{events:?}");
 
         let user = parser.parse_line(
             r#"{"type":"user","timestamp":"2026-04-02T08:00:00Z","content":"Summarize diff"}"#,
@@ -1638,7 +1637,8 @@ mod tests {
         let mut parser = TranscriptTailParser::new(TailSource::Agy);
 
         // Missing file returns empty cleanly.
-        assert!(tailer.poll_events(&mut parser).unwrap().is_empty());
+        let events = tailer.poll_events(&mut parser).unwrap();
+        assert!(events.is_empty(), "{events:?}");
 
         // Write one complete line + half of a second line.
         {
@@ -1657,7 +1657,8 @@ mod tests {
             }
         );
         assert!(tailer.has_partial());
-        assert!(tailer.poll_events(&mut parser).unwrap().is_empty());
+        let events = tailer.poll_events(&mut parser).unwrap();
+        assert!(events.is_empty(), "{events:?}");
 
         // Append the rest of the second line + newline.
         {

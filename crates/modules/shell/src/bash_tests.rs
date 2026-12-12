@@ -239,7 +239,8 @@ async fn bad_names_and_regexes_are_refused_before_anything_starts() {
     ] {
         assert!(bash.execute(&ctx, args.clone()).await.is_err(), "{args}");
     }
-    assert!(ProcSource::entries(&*jobs).is_empty());
+    let entries = ProcSource::entries(&*jobs);
+    assert!(entries.is_empty(), "{entries:?}");
     assert_eq!(ctx.inbox.pending(&ctx.session_id), 0);
 }
 

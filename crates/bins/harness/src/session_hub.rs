@@ -642,6 +642,7 @@ mod tests {
         let pending_cancel = gate.await_decision(sample_approval("a2"), cancel.clone());
         cancel.cancel();
         assert!(matches!(pending_cancel.await, Err(HrnError::Cancelled)));
-        assert!(chan.prompts.pending_approvals().is_empty());
+        let pending = chan.prompts.pending_approvals();
+        assert!(pending.is_empty(), "{pending:?}");
     }
 }

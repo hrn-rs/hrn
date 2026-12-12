@@ -81,7 +81,7 @@ async fn commands_cannot_steal_the_protocol_stream() {
     assert_eq!(cat.run.exit_code, Some(0));
     let syntax = run(&mut session, "if", &cwd).await;
     assert_ne!(syntax.run.exit_code, Some(0));
-    assert!(!syntax.run.stderr.is_empty());
+    assert!(!syntax.run.stderr.is_empty(), "{:?}", syntax.run);
     let after = run(&mut session, "echo still-here", &cwd).await;
     assert_eq!(after.run.stdout.trim_end(), "still-here");
     assert!(!after.restarted);
@@ -136,7 +136,7 @@ async fn exiting_shell_is_reported_and_replaced() {
     let gone = run(&mut session, "echo bye; exit 3", &cwd).await;
     assert_eq!(gone.run.exit_code, Some(3), "{:?}", gone.run);
     assert!(gone.run.stdout.contains("bye"));
-    assert!(!gone.run.warnings.is_empty());
+    assert!(!gone.run.warnings.is_empty(), "{:?}", gone.run);
     let next = run(&mut session, "echo new", &cwd).await;
     assert!(next.restarted);
     assert_eq!(next.run.stdout.trim_end(), "new");

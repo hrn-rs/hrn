@@ -762,7 +762,7 @@ async fn mux_cli_guards_sub_isolation_and_rollback_on_spawn_error() -> Result<()
         .sub_list(&tab1.id)
         .await
         .map_err(|e| format!("admin sub_list: {e}"))?;
-    assert!(subs.is_empty());
+    assert!(subs.is_empty(), "{subs:?}");
 
     // 6. Workspace CRUD + Shell tab + rename CLI roundtrip.
     verify_workspace_and_rename_cli(&env, &admin_client).await?;

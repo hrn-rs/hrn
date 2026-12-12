@@ -345,7 +345,11 @@ default = "opus"
 fn approval_mode_and_policy_parse() {
     let default_cfg = Config::parse(GOOD).expect("default");
     assert_eq!(default_cfg.approval_mode, hrn_kernel::PermissionMode::Yolo);
-    assert!(default_cfg.approval_policy.restricted_folders.is_empty());
+    assert!(
+        default_cfg.approval_policy.restricted_folders.is_empty(),
+        "{:?}",
+        default_cfg.approval_policy.restricted_folders
+    );
     assert!(default_cfg.approval_policy.tool_policies.is_empty());
 
     let toml = format!(

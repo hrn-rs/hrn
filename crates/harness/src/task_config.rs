@@ -274,7 +274,11 @@ mod tests {
         assert!(!raw.steps);
         assert!(!raw.enable_effort);
         assert_eq!(raw.per_call_model, "off");
-        assert!(raw.per_call_model_allow.is_empty());
+        assert!(
+            raw.per_call_model_allow.is_empty(),
+            "{:?}",
+            raw.per_call_model_allow
+        );
         assert!(raw.agent_models.is_empty());
         let mut expected_steps = BTreeMap::new();
         expected_steps.insert("scout".to_owned(), 100usize);
@@ -288,7 +292,7 @@ mod tests {
         assert!(!raw.isolation.enabled);
         assert_eq!(raw.isolation.merge, "patch");
         assert!(!raw.isolation.apply);
-        assert!(raw.disabled_agents.is_empty());
+        assert!(raw.disabled_agents.is_empty(), "{:?}", raw.disabled_agents);
 
         let cfg = TaskConfig::default();
         assert_eq!(cfg.hard_request_budget(), 300);
