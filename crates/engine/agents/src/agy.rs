@@ -26,7 +26,7 @@ use crate::supervise::{
 };
 use hrn_edge_ipc::{
     BackendCaps, DiagnosticSeverity, StructuredProtocol, TabEvent, TabSessionActionKind,
-    TabSessionActionRequest, TabStatus,
+    TabSessionActionRequest, TabStatus, model_context_window,
 };
 use hrn_edge_proc::ProcessJob;
 use hrn_edge_rt::lock_unpoisoned;
@@ -488,10 +488,10 @@ impl AgentSession for AgyAcpSession {
                                 sub_id: None,
                                 event: TabEvent::TurnDone {
                                     turn_id,
+                                    context_window: model.as_deref().and_then(model_context_window),
                                     model,
                                     text: String::new(),
                                     usage: None,
-                                    context_window: None,
                                 },
                                 replaying: false,
                             });

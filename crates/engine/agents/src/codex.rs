@@ -16,7 +16,7 @@ use crate::session::{AgentSession, AgentSessionUpdate};
 use crate::supervise::StderrRing;
 use hrn_edge_ipc::{
     BackendCaps, DiagnosticSeverity, DiffState, StructuredProtocol, TabEvent, TabSessionActionKind,
-    TabSessionActionRequest, TabStatus, ToolStatus,
+    TabSessionActionRequest, TabStatus, ToolStatus, model_context_window,
 };
 use hrn_edge_proc::ProcessJob;
 use hrn_edge_rt::lock_unpoisoned;
@@ -256,6 +256,7 @@ struct CodexInner {
     client: Arc<AcpSessionClient>,
     thread_id: Mutex<String>,
     model: Mutex<Option<String>>,
+    context_window: Mutex<Option<u64>>,
     active_turn_id: Mutex<Option<String>>,
     pending_approvals: Mutex<HashMap<String, PendingCodexApproval>>,
     pending_inputs: Mutex<HashMap<String, PendingCodexUserInput>>,
@@ -312,6 +313,7 @@ impl CodexAppServerSession {
             client: Arc::clone(&client),
             thread_id: Mutex::new(String::new()),
             model: Mutex::new(cfg.model.clone()),
+            context_window: Mutex::new(None),
             active_turn_id: Mutex::new(None),
             pending_approvals: Mutex::new(HashMap::new()),
             pending_inputs: Mutex::new(HashMap::new()),
@@ -586,7 +588,15 @@ fn handle_codex_notification(inner: &CodexInner, method: &str, params: Option<&V
             }
         }
         "thread/tokenUsage/updated" => {
-            if let Some(ev) = map_codex_token_usage(inner, p) {
+            let model = lock_unpoisoned(&inner.model).clone();
+            if let Some(ev) = map_codex_token_usage(model, p) {
+                if let TabEvent::LlmCall {
+                    context_window: Some(w),
+                    ..
+                } = &ev
+                {
+                    *lock_unpoisoned(&inner.context_window) = Some(*w);
+                }
                 emit_ev(inner, turn_id, ev);
             }
         }
@@ -816,7 +826,7 @@ fn map_codex_plan_to_todos(params: &Value) -> Option<Vec<TodoPhase>> {
     }])
 }
 
-fn map_codex_token_usage(inner: &CodexInner, params: &Value) -> Option<TabEvent> {
+fn map_codex_token_usage(model: Option<String>, params: &Value) -> Option<TabEvent> {
     let usage_obj = params.get("tokenUsage").or_else(|| params.get("usage"))?;
     let last = usage_obj.get("last").or_else(|| usage_obj.get("total"))?;
     let prompt_tokens = last.get("inputTokens").and_then(Value::as_u64).unwrap_or(0);
@@ -833,10 +843,11 @@ fn map_codex_token_usage(inner: &CodexInner, params: &Value) -> Option<TabEvent>
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let reasoning_tokens = last.get("reasoningOutputTokens").and_then(Value::as_u64);
-    let context_window = usage_obj.get("modelContextWindow").and_then(Value::as_u64);
-    let model = lock_unpoisoned(&inner.model)
-        .clone()
-        .unwrap_or_else(|| "codex".to_owned());
+    let model = model.unwrap_or_else(|| "codex".to_owned());
+    let context_window = usage_obj
+        .get("modelContextWindow")
+        .and_then(Value::as_u64)
+        .or_else(|| model_context_window(&model));
     Some(TabEvent::LlmCall {
         model,
         first_token_ms: None,
@@ -853,6 +864,17 @@ fn map_codex_token_usage(inner: &CodexInner, params: &Value) -> Option<TabEvent>
         }),
         context_window,
     })
+}
+
+fn codex_turn_done(turn_id: String, model: Option<String>, reported: Option<u64>) -> TabEvent {
+    let context_window = reported.or_else(|| model.as_deref().and_then(model_context_window));
+    TabEvent::TurnDone {
+        turn_id,
+        model,
+        text: String::new(),
+        usage: None,
+        context_window,
+    }
 }
 
 fn handle_codex_turn_completed(inner: &CodexInner, params: &Value, turn_id: Option<String>) {
@@ -894,16 +916,11 @@ fn handle_codex_turn_completed(inner: &CodexInner, params: &Value, turn_id: Opti
             );
         }
         _ => {
+            let reported = *lock_unpoisoned(&inner.context_window);
             emit_ev(
                 inner,
                 Some(tid.clone()),
-                TabEvent::TurnDone {
-                    turn_id: tid,
-                    model,
-                    text: String::new(),
-                    usage: None,
-                    context_window: None,
-                },
+                codex_turn_done(tid, model, reported),
             );
         }
     }
@@ -1372,5 +1389,50 @@ mod tests {
         assert_eq!(phases[0].tasks[0].status, TodoStatus::Completed);
         assert_eq!(phases[0].tasks[1].status, TodoStatus::InProgress);
         assert_eq!(phases[0].tasks[2].status, TodoStatus::Pending);
+    }
+
+    #[test]
+    fn codex_context_window_comes_from_reported_value() {
+        let params = json!({
+            "tokenUsage": {
+                "last": { "inputTokens": 1000, "outputTokens": 10 },
+                "modelContextWindow": 272_000
+            }
+        });
+        let ev = map_codex_token_usage(Some("gpt-5-codex".to_owned()), &params).expect("llm");
+        assert!(matches!(
+            ev,
+            TabEvent::LlmCall {
+                context_window: Some(272_000),
+                ..
+            }
+        ));
+        let unreported = json!({ "tokenUsage": { "last": { "inputTokens": 1 } } });
+        assert!(matches!(
+            map_codex_token_usage(Some("gpt-5-codex".to_owned()), &unreported),
+            Some(TabEvent::LlmCall {
+                context_window: None,
+                ..
+            })
+        ));
+
+        assert!(matches!(
+            codex_turn_done(
+                "t1".to_owned(),
+                Some("gpt-5-codex".to_owned()),
+                Some(272_000)
+            ),
+            TabEvent::TurnDone {
+                context_window: Some(272_000),
+                ..
+            }
+        ));
+        assert!(matches!(
+            codex_turn_done("t1".to_owned(), Some("gpt-5-codex".to_owned()), None),
+            TabEvent::TurnDone {
+                context_window: None,
+                ..
+            }
+        ));
     }
 }
