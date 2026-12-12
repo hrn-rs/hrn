@@ -2664,6 +2664,15 @@ impl MuxManager {
                      close it in the IDE or resume in TUI via `{hint}`"
                 )));
             }
+            // Checked before `restarting_tabs` and the watchers are touched: for a structured
+            // tab `exit_watcher` is the event loop, and the guard that clears the flag only
+            // exists once this function returns `Ok`.
+            if tab.backing.as_pty().is_none() {
+                return Err(HrnError::Config(format!(
+                    "tab `{tab_id}` is not backed by a local PTY and cannot be restarted in place; \
+                     use switch-transport, or close it and resume with `resume_session_id`"
+                )));
+            }
             (
                 tab.cwd.clone(),
                 tab.dto.effective_role(),
@@ -2731,8 +2740,9 @@ impl MuxManager {
         tab.sub_order.clear();
 
         let Some((old_pane_ref, old_job_ref)) = tab.backing.as_pty() else {
-            return Err(HrnError::Config(format!(
-                "tab `{tab_id}` is not backed by a local PTY and cannot be restarted in place"
+            guard.restarting_tabs.remove(tab_id);
+            return Err(HrnError::Internal(format!(
+                "tab `{tab_id}` lost its PTY backing while restarting"
             )));
         };
         let (old_cols, old_rows) = old_pane_ref.size();
@@ -2828,7 +2838,7 @@ impl MuxManager {
                 .tabs
                 .values()
                 .filter(|t| {
-                    !t.backing.is_acp()
+                    t.backing.as_pty().is_some()
                         && (scope_workspace.is_none() || t.dto.effective_role() == TabRole::Session)
                         && matches_filters(t)
                 })
@@ -9402,6 +9412,52 @@ Do you want to proceed?\n\
         guard.panes.insert(pane_id, PaneHandle::Virtual(pane));
         guard.tabs.insert(tab_id.to_owned(), entry);
         (mock, tx)
+    }
+
+    #[tokio::test]
+    async fn rejected_structured_restart_leaves_tab_usable() {
+        let (mgr, base) = make_test_manager("structured-restart-reject", MuxConfigDto::default());
+        let work_dir = base.join("work");
+        std::fs::create_dir_all(&work_dir).expect("work dir");
+        let (mock, _tx) = insert_mock_structured_tab(&mgr, "tab_1", 1, TabRole::Session, &work_dir);
+
+        for _ in 0..2 {
+            let err = mgr
+                .prepare_tab_restart("tab_1")
+                .err()
+                .expect("structured tab restart must be rejected");
+            assert!(
+                err.to_string().contains("not backed by a local PTY"),
+                "{err}"
+            );
+        }
+        {
+            let guard = lock_unpoisoned(&mgr.state);
+            assert!(!guard.restarting_tabs.contains("tab_1"));
+            let tab = &guard.tabs["tab_1"];
+            assert!(
+                tab.exit_watcher.as_ref().is_some_and(|w| !w.is_finished()),
+                "the structured event loop must keep running"
+            );
+        }
+        let targets = mgr
+            .select_restart_targets(None, &RestartTabsRequest::default())
+            .expect("targets");
+        assert!(targets.is_empty(), "bulk restart must skip structured tabs");
+
+        MuxBackendHandle(Arc::clone(&mgr))
+            .send_prompt(
+                "tab_1".to_owned(),
+                SendPromptRequest {
+                    prompt: "still alive".to_owned(),
+                    notify_tab_id: None,
+                    client_msg_id: None,
+                },
+            )
+            .await
+            .expect("send_prompt after rejected restart");
+        assert_eq!(lock_unpoisoned(&mock.prompts).len(), 1);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]
