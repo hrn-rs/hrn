@@ -53,6 +53,7 @@ struct HrnAcpInner {
     session_id: Mutex<String>,
     model: Mutex<Option<String>>,
     context_window: Mutex<Option<u64>>,
+    context_used: Mutex<Option<u64>>,
     caps: Mutex<BackendCaps>,
     active_turn_id: Mutex<Option<String>>,
     replaying: AtomicBool,
@@ -105,6 +106,7 @@ impl HrnAcpSession {
             session_id: Mutex::new(String::new()),
             model: Mutex::new(cfg.model.clone()),
             context_window: Mutex::new(None),
+            context_used: Mutex::new(None),
             caps: Mutex::new(backend_caps.clone()),
             active_turn_id: Mutex::new(None),
             replaying: AtomicBool::new(false),
@@ -254,11 +256,17 @@ async fn run_hrn_event_pump(
                     let turn_id = lock_unpoisoned(&inner.active_turn_id).clone();
                     for event in mapped.events {
                         if let TabEvent::LlmCall {
-                            context_window: Some(w),
+                            context_window,
+                            context_used,
                             ..
                         } = &event
                         {
-                            *lock_unpoisoned(&inner.context_window) = Some(*w);
+                            if context_window.is_some() {
+                                *lock_unpoisoned(&inner.context_window) = *context_window;
+                            }
+                            if context_used.is_some() {
+                                *lock_unpoisoned(&inner.context_used) = *context_used;
+                            }
                         }
                         let _ = inner.updates_tx.send(AgentSessionUpdate::Event {
                             turn_id: turn_id.clone(),
@@ -442,6 +450,7 @@ impl AgentSession for HrnAcpSession {
                                 model,
                                 text: String::new(),
                                 usage: None,
+                                context_used: *lock_unpoisoned(&done_inner.context_used),
                             },
                             replaying: false,
                         });

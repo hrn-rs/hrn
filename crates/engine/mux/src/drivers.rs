@@ -848,6 +848,41 @@ fn env_dir_path(key: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// `model` from Claude Code settings, highest precedence first: project `settings.local.json`,
+/// project `settings.json`, then user settings (`$CLAUDE_CONFIG_DIR` or `~/.claude`).
+pub(crate) fn claude_settings_model(cwd: &Path) -> Option<String> {
+    claude_settings_model_in(
+        cwd,
+        StdWorkspaceFs.home_dir().as_deref(),
+        env_dir_path("CLAUDE_CONFIG_DIR").as_deref(),
+    )
+}
+
+fn claude_settings_model_in(
+    cwd: &Path,
+    home: Option<&Path>,
+    config_dir_override: Option<&Path>,
+) -> Option<String> {
+    let user = config_dir_override
+        .map(|d| d.join("settings.json"))
+        .or_else(|| home.map(|h| h.join(".claude").join("settings.json")));
+    [
+        Some(cwd.join(".claude").join("settings.local.json")),
+        Some(cwd.join(".claude").join("settings.json")),
+        user,
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|path| {
+        let val = serde_json::from_slice::<Value>(&std::fs::read(path).ok()?).ok()?;
+        val.get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned)
+    })
+}
+
 fn json_file_has_statusline(path: &Path) -> bool {
     let Ok(bytes) = std::fs::read(path) else {
         return false;
@@ -1950,6 +1985,56 @@ mod tests {
             build_agy_args_with_statusline(verbatim, &agy_ctx, true, true).expect("leaf");
         let parsed_leaf: Value = serde_json::from_str(&agy_leaf[1]).expect("agy leaf json");
         assert!(parsed_leaf.get("statusLine").is_none());
+    }
+
+    #[test]
+    fn claude_settings_model_prefers_local_then_project_then_user() {
+        let base = std::env::temp_dir().join(format!(
+            "hrn-mux-settings-model-{}-{}",
+            std::process::id(),
+            TEMP_JSON_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let home = base.join("home");
+        let cwd = base.join("project");
+        std::fs::create_dir_all(home.join(".claude")).expect("home");
+        std::fs::create_dir_all(cwd.join(".claude")).expect("cwd");
+        assert_eq!(claude_settings_model_in(&cwd, Some(&home), None), None);
+
+        let write = |path: PathBuf, body: &str| std::fs::write(path, body).expect("write");
+        write(
+            home.join(".claude").join("settings.json"),
+            r#"{"model": "opus[1m]"}"#,
+        );
+        assert_eq!(
+            claude_settings_model_in(&cwd, Some(&home), None).as_deref(),
+            Some("opus[1m]")
+        );
+        write(
+            cwd.join(".claude").join("settings.json"),
+            r#"{"model": "sonnet"}"#,
+        );
+        assert_eq!(
+            claude_settings_model_in(&cwd, Some(&home), None).as_deref(),
+            Some("sonnet")
+        );
+        write(
+            cwd.join(".claude").join("settings.local.json"),
+            r#"{"model": " haiku "}"#,
+        );
+        assert_eq!(
+            claude_settings_model_in(&cwd, Some(&home), None).as_deref(),
+            Some("haiku")
+        );
+        let cfg = base.join("cfg");
+        std::fs::create_dir_all(&cfg).expect("cfg");
+        write(cfg.join("settings.json"), r#"{"model": "sonnet[1m]"}"#);
+        std::fs::remove_file(cwd.join(".claude").join("settings.local.json")).expect("rm");
+        std::fs::remove_file(cwd.join(".claude").join("settings.json")).expect("rm");
+        assert_eq!(
+            claude_settings_model_in(&cwd, Some(&home), Some(&cfg)).as_deref(),
+            Some("sonnet[1m]")
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
