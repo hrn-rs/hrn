@@ -242,6 +242,18 @@ async fn connect_loopback(addr: SocketAddr) -> TcpStream {
     panic!("connect {addr}: {}", last.unwrap_or_default());
 }
 
+async fn connect_ws_retrying(url: &str) -> hrn_edge_http::WsStream {
+    let mut last = String::new();
+    for attempt in 0..5u32 {
+        match connect_ws(url).await {
+            Ok(ws) => return ws,
+            Err(e) => last = e.to_string(),
+        }
+        tokio::time::sleep(Duration::from_millis(50 << attempt)).await;
+    }
+    panic!("ws connect {url}: {last}");
+}
+
 async fn send_http(
     addr: SocketAddr,
     method: Method,
@@ -1008,9 +1020,8 @@ async fn mux_pty_websocket_enforces_view_readonly_and_control_rw() {
     let ctrl = pair_as(&handle, MobileRole::Control).await;
 
     // View PTY WebSocket receives initial state + live output, but input/resize are ignored.
-    let mut view_ws = connect_ws(&format!("ws://{addr}/ws/pty/pane_1?token={}", view.token))
-        .await
-        .expect("view ws");
+    let mut view_ws =
+        connect_ws_retrying(&format!("ws://{addr}/ws/pty/pane_1?token={}", view.token)).await;
     let init = view_ws.recv_binary().await.expect("init").expect("bytes");
     assert_eq!(init, b"\x1b[32minit\x1b[0m");
     let _ = mux
@@ -1035,9 +1046,8 @@ async fn mux_pty_websocket_enforces_view_readonly_and_control_rw() {
     let _ = view_ws.send_close().await;
 
     // Control PTY WebSocket receives initial state and forwards binary input + JSON resize.
-    let mut ctrl_ws = connect_ws(&format!("ws://{addr}/ws/pty/pane_1?token={}", ctrl.token))
-        .await
-        .expect("ctrl ws");
+    let mut ctrl_ws =
+        connect_ws_retrying(&format!("ws://{addr}/ws/pty/pane_1?token={}", ctrl.token)).await;
     let _ = ctrl_ws.recv_binary().await.expect("init");
     ctrl_ws.send_binary(b"ls\r").await.expect("send bin");
     ctrl_ws
@@ -1050,11 +1060,19 @@ async fn mux_pty_websocket_enforces_view_readonly_and_control_rw() {
         )
         .await
         .expect("send resize");
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    {
-        let st = mux.state.lock().expect("lock");
-        assert_eq!(st.inputs, vec![("pane_1".to_owned(), b"ls\r".to_vec())]);
-        assert_eq!(st.resizes, vec![("pane_1".to_owned(), 100, 30)]);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        {
+            let st = mux.state.lock().expect("lock");
+            if (!st.inputs.is_empty() && !st.resizes.is_empty())
+                || tokio::time::Instant::now() >= deadline
+            {
+                assert_eq!(st.inputs, vec![("pane_1".to_owned(), b"ls\r".to_vec())]);
+                assert_eq!(st.resizes, vec![("pane_1".to_owned(), 100, 30)]);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let _ = ctrl_ws.send_close().await;
 
