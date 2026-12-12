@@ -366,7 +366,11 @@ impl IpcClient {
     }
 }
 
-async fn collect_body(mut body: Incoming, max_bytes: usize, timeout: Duration) -> Result<Vec<u8>> {
+pub(crate) async fn collect_body(
+    mut body: Incoming,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     let read = async {
         while let Some(frame) = body.frame().await {
