@@ -18,8 +18,8 @@ use crate::acp_client::{
 };
 use crate::rpc::RPC_METHOD_NOT_FOUND;
 use crate::session::{
-    AgentSession, AgentSessionUpdate, acp_permission_response, map_acp_session_update,
-    parse_acp_permission_request,
+    AgentSession, AgentSessionUpdate, PendingPermission, acp_permission_response,
+    map_acp_session_update, parse_acp_permission_options, parse_acp_permission_request,
 };
 use crate::supervise::{
     DEFAULT_AGY_IDLE_WATCHDOG, DEFAULT_AGY_RSS_LIMIT_BYTES, IdleWatchdog, RssWatchdog, StderrRing,
@@ -106,7 +106,7 @@ struct AgyInner {
     active_turn_id: Mutex<Option<String>>,
     replaying: AtomicBool,
     turn_seq: AtomicU64,
-    pending_permissions: Mutex<HashMap<String, Value>>,
+    pending_permissions: Mutex<HashMap<String, PendingPermission>>,
     idle_watchdog: Mutex<IdleWatchdog>,
     rss_watchdog: Mutex<RssWatchdog>,
     watchdog_cancel: CancelFlag,
@@ -384,7 +384,14 @@ fn handle_agy_reverse_request(inner: &AgyInner, id: Value, method: &str, params:
         let sid = lock_unpoisoned(&inner.session_id).clone();
         let prompt_id = format!("perm-{}", crate::rpc::rpc_id_key(&id));
         let request = parse_acp_permission_request(&sid, prompt_id.clone(), params);
-        lock_unpoisoned(&inner.pending_permissions).insert(prompt_id, id);
+        let options = parse_acp_permission_options(params);
+        lock_unpoisoned(&inner.pending_permissions).insert(
+            prompt_id,
+            PendingPermission {
+                rpc_id: id,
+                options,
+            },
+        );
         let turn_id = lock_unpoisoned(&inner.active_turn_id).clone();
         let _ = inner.updates_tx.send(AgentSessionUpdate::Event {
             turn_id,
@@ -521,13 +528,15 @@ impl AgentSession for AgyAcpSession {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             lock_unpoisoned(&inner.idle_watchdog).on_turn_end();
-            let pending: Vec<(String, Value)> = lock_unpoisoned(&inner.pending_permissions)
-                .drain()
-                .collect();
-            for (prompt_id, rpc_id) in pending {
-                let _ = inner
-                    .client
-                    .respond_ok(rpc_id, acp_permission_response(&ApprovalDecision::Deny));
+            let pending: Vec<(String, PendingPermission)> =
+                lock_unpoisoned(&inner.pending_permissions)
+                    .drain()
+                    .collect();
+            for (prompt_id, p) in pending {
+                let _ = inner.client.respond_ok(
+                    p.rpc_id,
+                    acp_permission_response(&ApprovalDecision::Deny, &p.options),
+                );
                 let _ = inner.updates_tx.send(AgentSessionUpdate::Event {
                     turn_id: lock_unpoisoned(&inner.active_turn_id).clone(),
                     step_id: None,
@@ -553,13 +562,14 @@ impl AgentSession for AgyAcpSession {
     fn resolve_approval(&self, id: String, decision: ApprovalDecision) -> BoxFuture<Result<()>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
-            let rpc_id = lock_unpoisoned(&inner.pending_permissions)
+            let pending = lock_unpoisoned(&inner.pending_permissions)
                 .remove(&id)
                 .ok_or_else(|| HrnError::Store(format!("unknown pending approval `{id}`")))?;
             lock_unpoisoned(&inner.idle_watchdog).on_activity(Instant::now());
-            inner
-                .client
-                .respond_ok(rpc_id, acp_permission_response(&decision))?;
+            inner.client.respond_ok(
+                pending.rpc_id,
+                acp_permission_response(&decision, &pending.options),
+            )?;
             let _ = inner.updates_tx.send(AgentSessionUpdate::Event {
                 turn_id: lock_unpoisoned(&inner.active_turn_id).clone(),
                 step_id: None,

@@ -36,8 +36,9 @@ pub use rpc::{
     read_ndjson_line, rpc_id_key, spawn_ndjson_writer,
 };
 pub use session::{
-    AgentSession, AgentSessionUpdate, MappedAcpUpdate, acp_permission_response,
-    map_acp_session_update, parse_acp_permission_request,
+    AcpPermissionOption, AgentSession, AgentSessionUpdate, MappedAcpUpdate,
+    acp_permission_response, map_acp_session_update, parse_acp_permission_options,
+    parse_acp_permission_request,
 };
 pub use supervise::{
     DEFAULT_AGY_IDLE_WATCHDOG, DEFAULT_AGY_RSS_LIMIT_BYTES, IdleWatchdog, RssWatchdog, StderrRing,

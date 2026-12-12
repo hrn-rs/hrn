@@ -544,15 +544,64 @@ pub fn parse_acp_permission_request(
     }
 }
 
-/// Convert an [`ApprovalDecision`] into an ACP `session/request_permission` response payload.
+/// One entry of the `options` an agent offers in `session/request_permission`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcpPermissionOption {
+    /// Agent-defined id to echo back as `optionId`.
+    pub option_id: String,
+    /// ACP option kind (`allow_once`, `allow_always`, `reject_once`, `reject_always`).
+    pub kind: String,
+}
+
+/// A `session/request_permission` reverse request awaiting the user's decision.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingPermission {
+    pub(crate) rpc_id: Value,
+    pub(crate) options: Vec<AcpPermissionOption>,
+}
+
+/// Read the `options` of a `session/request_permission` request.
 #[must_use]
-pub fn acp_permission_response(decision: &ApprovalDecision) -> Value {
-    let option_id = match decision {
+pub fn parse_acp_permission_options(params: Option<&Value>) -> Vec<AcpPermissionOption> {
+    params
+        .and_then(|p| p.get("options"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|o| {
+            Some(AcpPermissionOption {
+                option_id: o.get("optionId")?.as_str()?.to_owned(),
+                kind: o.get("kind")?.as_str()?.to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// Convert an [`ApprovalDecision`] into an ACP `session/request_permission` response payload.
+/// The `optionId` is taken from the offered option of the matching kind; agents such as
+/// Antigravity use their own ids and read an unknown id as a rejection.
+#[must_use]
+pub fn acp_permission_response(
+    decision: &ApprovalDecision,
+    options: &[AcpPermissionOption],
+) -> Value {
+    let (preferred, fallback) = match decision {
         ApprovalDecision::Approve {
             scope: hrn_kernel::ApprovalGrantScope::Once,
-        } => "allow_once",
-        ApprovalDecision::Approve { .. } => "allow_always",
-        ApprovalDecision::Deny | ApprovalDecision::DenyAndSend { .. } => "reject_once",
+        } => ("allow_once", "allow_always"),
+        ApprovalDecision::Approve { .. } => ("allow_always", "allow_once"),
+        ApprovalDecision::Deny | ApprovalDecision::DenyAndSend { .. } => {
+            ("reject_once", "reject_always")
+        }
+    };
+    let offered = [preferred, fallback]
+        .iter()
+        .find_map(|k| options.iter().find(|o| o.kind == *k))
+        .map(|o| o.option_id.as_str());
+    let option_id = match offered {
+        Some(id) => id,
+        None if options.is_empty() => preferred,
+        None => return serde_json::json!({ "outcome": { "outcome": "cancelled" } }),
     };
     serde_json::json!({
         "outcome": {
@@ -566,6 +615,44 @@ pub fn acp_permission_response(decision: &ApprovalDecision) -> Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn permission_response_echoes_offered_option_ids() {
+        let params = json!({
+            "toolCall": { "toolCallId": "c1", "title": "echo hi" },
+            "options": [
+                { "optionId": "proceed_once", "name": "Allow", "kind": "allow_once" },
+                { "optionId": "proceed_always", "name": "Always", "kind": "allow_always" },
+                { "optionId": "cancel", "name": "Deny", "kind": "reject_once" },
+                { "name": "broken entry" }
+            ]
+        });
+        let options = parse_acp_permission_options(Some(&params));
+        assert_eq!(options.len(), 3);
+        let picked = |d: &ApprovalDecision| acp_permission_response(d, &options)["outcome"].clone();
+        assert_eq!(
+            picked(&ApprovalDecision::once())["optionId"],
+            "proceed_once"
+        );
+        assert_eq!(
+            picked(&ApprovalDecision::tool_session())["optionId"],
+            "proceed_always"
+        );
+        assert_eq!(picked(&ApprovalDecision::Deny)["optionId"], "cancel");
+
+        let only_always = [AcpPermissionOption {
+            option_id: "yes".to_owned(),
+            kind: "allow_always".to_owned(),
+        }];
+        assert_eq!(
+            acp_permission_response(&ApprovalDecision::Deny, &only_always)["outcome"]["outcome"],
+            "cancelled"
+        );
+        assert_eq!(
+            acp_permission_response(&ApprovalDecision::once(), &[])["outcome"]["optionId"],
+            "allow_once"
+        );
+    }
 
     #[test]
     fn map_acp_session_update_maps_plan_deltas_tools_and_llm_call() {

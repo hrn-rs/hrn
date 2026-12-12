@@ -6,8 +6,8 @@ use crate::acp_client::{
 };
 use crate::rpc::RPC_METHOD_NOT_FOUND;
 use crate::session::{
-    AgentSession, AgentSessionUpdate, acp_permission_response, map_acp_session_update,
-    parse_acp_permission_request,
+    AgentSession, AgentSessionUpdate, PendingPermission, acp_permission_response,
+    map_acp_session_update, parse_acp_permission_options, parse_acp_permission_request,
 };
 use crate::supervise::StderrRing;
 use hrn_edge_ipc::{
@@ -58,7 +58,7 @@ struct HrnAcpInner {
     active_turn_id: Mutex<Option<String>>,
     replaying: AtomicBool,
     turn_seq: AtomicU64,
-    pending_permissions: Mutex<HashMap<String, Value>>,
+    pending_permissions: Mutex<HashMap<String, PendingPermission>>,
     pending_asks: Mutex<HashMap<String, Value>>,
     updates_tx: mpsc::UnboundedSender<AgentSessionUpdate>,
 }
@@ -334,7 +334,9 @@ fn handle_hrn_reverse_request(
             let prompt_id = format!("apr_{}", *prompt_seq);
             *prompt_seq = prompt_seq.saturating_add(1);
             let request = parse_acp_permission_request(&session_id, prompt_id.clone(), params);
-            lock_unpoisoned(&inner.pending_permissions).insert(prompt_id, rpc_id);
+            let options = parse_acp_permission_options(params);
+            lock_unpoisoned(&inner.pending_permissions)
+                .insert(prompt_id, PendingPermission { rpc_id, options });
             let _ = inner
                 .updates_tx
                 .send(AgentSessionUpdate::Status(TabStatus::WaitingInput));
@@ -503,13 +505,15 @@ impl AgentSession for HrnAcpSession {
         Box::pin(async move {
             let session_id = lock_unpoisoned(&inner.session_id).clone();
             // Reject any open permission/ask prompts first so the turn cannot deadlock waiting.
-            let pending_aprs: Vec<(String, Value)> = lock_unpoisoned(&inner.pending_permissions)
-                .drain()
-                .collect();
-            for (apr_id, rpc_id) in pending_aprs {
-                let _ = inner
-                    .client
-                    .respond_ok(rpc_id, acp_permission_response(&ApprovalDecision::Deny));
+            let pending_aprs: Vec<(String, PendingPermission)> =
+                lock_unpoisoned(&inner.pending_permissions)
+                    .drain()
+                    .collect();
+            for (apr_id, p) in pending_aprs {
+                let _ = inner.client.respond_ok(
+                    p.rpc_id,
+                    acp_permission_response(&ApprovalDecision::Deny, &p.options),
+                );
                 let _ = inner.updates_tx.send(AgentSessionUpdate::Event {
                     turn_id: lock_unpoisoned(&inner.active_turn_id).clone(),
                     step_id: None,
@@ -552,12 +556,13 @@ impl AgentSession for HrnAcpSession {
     fn resolve_approval(&self, id: String, decision: ApprovalDecision) -> BoxFuture<Result<()>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
-            let rpc_id = lock_unpoisoned(&inner.pending_permissions)
+            let pending = lock_unpoisoned(&inner.pending_permissions)
                 .remove(&id)
                 .ok_or_else(|| HrnError::Store(format!("no pending approval `{id}`")))?;
-            inner
-                .client
-                .respond_ok(rpc_id, acp_permission_response(&decision))?;
+            inner.client.respond_ok(
+                pending.rpc_id,
+                acp_permission_response(&decision, &pending.options),
+            )?;
             let _ = inner.updates_tx.send(AgentSessionUpdate::Event {
                 turn_id: lock_unpoisoned(&inner.active_turn_id).clone(),
                 step_id: None,
