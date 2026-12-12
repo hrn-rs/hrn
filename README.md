@@ -15,6 +15,14 @@
 
 Clients: the terminal UI (`hrn`, `hrn mux ...`) and [hrn-desk](https://github.com/hrn-rs/hrn-desk), a native desktop command center built on [gpui-hrn](https://github.com/hrn-rs/gpui-hrn).
 
+![hrn-desk: structured transcript with subagent activity and an inline ask form](docs/assets/hrn_01_transcript_framed.png)
+
+| Command palette (Ctrl+K) | Daemon settings (Ctrl+,) |
+| --- | --- |
+| ![hrn-desk command palette](docs/assets/hrn_03_palette_framed.png) | ![hrn-desk settings](docs/assets/hrn_04_settings_framed.png) |
+
+Screenshots show hrn-desk with `--mock` data.
+
 The same binary also contains a standalone agent harness (`hrn chat`, `hrn exec`) with its own multi-provider LLM loop; it is one of the drivers the daemon can run, and is usable on its own.
 
 ## Entry points
