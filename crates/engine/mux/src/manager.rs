@@ -4480,13 +4480,13 @@ impl MuxManager {
                 .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
             match &tab.backing {
                 TabBacking::Structured { runtime, .. } => Ok(Arc::clone(runtime)),
-                TabBacking::Pty { pane, .. } => Err(Some(Arc::clone(pane))),
+                TabBacking::Pty { pane, .. } => Err(Some((Arc::clone(pane), tab.dto.driver))),
                 TabBacking::ExternalAcp { .. } => Err(None),
             }
         };
         match backing {
             Ok(runtime) => runtime.session.cancel().await,
-            Err(Some(pty)) => pty.write_input(b"\x03"),
+            Err(Some((pty, driver))) => pty.write_input(pty_interrupt_bytes(driver)),
             Err(None) => Err(HrnError::Config(format!(
                 "tab `{tab_id}` is managed by an external ACP host"
             ))),
@@ -6100,6 +6100,18 @@ struct TabSpawnSpec<'a> {
     hook_token: &'a str,
     tool_sock: Option<&'a str>,
     role: TabLaunchRole,
+}
+
+/// Key that interrupts a running turn in the driver's TUI. `hrn chat` maps Ctrl+C to
+/// clear-input / quit-on-second-press and interrupts on Esc.
+const fn pty_interrupt_bytes(driver: AgentDriverKind) -> &'static [u8] {
+    match driver {
+        AgentDriverKind::Hrn => b"\x1b",
+        AgentDriverKind::Claude
+        | AgentDriverKind::Codex
+        | AgentDriverKind::Agy
+        | AgentDriverKind::Shell => b"\x03",
+    }
 }
 
 fn tab_hook_url(base_url: &str, tab_id: &str) -> String {
@@ -9412,6 +9424,19 @@ Do you want to proceed?\n\
         guard.panes.insert(pane_id, PaneHandle::Virtual(pane));
         guard.tabs.insert(tab_id.to_owned(), entry);
         (mock, tx)
+    }
+
+    #[test]
+    fn pty_cancel_sends_the_driver_interrupt_key() {
+        assert_eq!(pty_interrupt_bytes(AgentDriverKind::Hrn), b"\x1b");
+        for driver in [
+            AgentDriverKind::Claude,
+            AgentDriverKind::Codex,
+            AgentDriverKind::Agy,
+            AgentDriverKind::Shell,
+        ] {
+            assert_eq!(pty_interrupt_bytes(driver), b"\x03", "{driver:?}");
+        }
     }
 
     #[tokio::test]
