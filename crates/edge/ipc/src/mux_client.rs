@@ -2,7 +2,7 @@
 //! horizontally-scoped `hrn sub` calls, and graceful daemon shutdown.
 
 use crate::auth::ct_eq;
-use crate::client::{IpcClient, parse_error_response};
+use crate::client::{IpcClient, collect_body, parse_error_response};
 use crate::mux_protocol::{
     AcpBridgeEvent, AcpBridgeRegister, AcpDaemonMessage, CreateTabRequest, CreateWorkspaceRequest,
     MAX_WAIT_TIMEOUT_SECS, MuxConfigDto, MuxEventEnvelope, PaneSnapshotDto, PruneTabsResponse,
@@ -11,6 +11,7 @@ use crate::mux_protocol::{
     SubResultDto, SubSpawnRequest, SubWaitRequest, SubagentPaneDto, TabDto, TabEventEnvelope,
     WaitTabsRequest, WaitTabsResponse, WorkspaceDto,
 };
+use crate::mux_protocol::{TabArtifact, is_valid_artifact_id};
 use crate::protocol::OkResponse;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use bytes::Bytes;
@@ -28,6 +29,7 @@ const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RESTART_TIMEOUT: Duration = Duration::from_mins(1);
 const MAX_WS_HEAD_BYTES: usize = 32 * 1024;
 const WAIT_HTTP_GRACE_SECS: u64 = 15;
+const MAX_ARTIFACT_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
 
 const fn wait_http_timeout(requested_secs: Option<u64>, default_secs: u64) -> Duration {
     let clamped = match requested_secs {
@@ -696,6 +698,33 @@ impl IpcClient {
             pending: VecDeque::new(),
             eof: false,
         })
+    }
+
+    /// Fetch the full body of a spilled tab artifact (`GET /v1/mux/tabs/{id}/artifacts/{aid}`).
+    pub async fn tab_artifact(&self, tab_id: &str, artifact_id: &str) -> Result<TabArtifact> {
+        if !is_valid_artifact_id(tab_id) || !is_valid_artifact_id(artifact_id) {
+            return Err(HrnError::Config(format!(
+                "invalid tab or artifact id `{tab_id}`/`{artifact_id}`"
+            )));
+        }
+        let path = format!("/v1/mux/tabs/{tab_id}/artifacts/{artifact_id}");
+        let resp = self.send_raw(Method::GET, &path, Bytes::new()).await?;
+        if !resp.status().is_success() {
+            return Err(parse_error_response(resp).await);
+        }
+        let mime = resp
+            .headers()
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_owned();
+        let bytes = collect_body(
+            resp.into_body(),
+            MAX_ARTIFACT_RESPONSE_BYTES,
+            Duration::from_mins(1),
+        )
+        .await?;
+        Ok(TabArtifact { mime, bytes })
     }
 
     /// Open an authenticated loopback RFC 6455 binary PTY WebSocket to `pane_id`.

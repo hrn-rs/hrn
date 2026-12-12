@@ -63,6 +63,8 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
+mod pty_events;
+
 const MUX_EVENT_CAPACITY: usize = 512;
 const MAX_CHAT_HISTORY: usize = 200;
 const GRACEFUL_CLOSE_WAIT: Duration = Duration::from_millis(1500);
@@ -457,6 +459,8 @@ pub struct MuxManager {
     dispatcher_cancel: CancelFlag,
     shutting_down: AtomicBool,
     restoring_sessions: AtomicBool,
+    transcript_tailer_started: AtomicBool,
+    pty_event_txs: Mutex<HashMap<String, broadcast::Sender<TabEventEnvelope>>>,
 }
 
 impl Drop for MuxManager {
@@ -517,11 +521,14 @@ impl MuxManager {
             dispatcher_cancel: CancelFlag::new(),
             shutting_down: AtomicBool::new(false),
             restoring_sessions: AtomicBool::new(false),
+            transcript_tailer_started: AtomicBool::new(false),
+            pty_event_txs: Mutex::new(HashMap::new()),
         }
     }
 
     /// Ensure the background orchestrator wakeup dispatcher is running (idempotent, leak-free).
     pub fn ensure_notification_dispatcher(self: &Arc<Self>) {
+        self.ensure_transcript_tailer();
         if self
             .dispatcher_started
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -2419,6 +2426,7 @@ impl MuxManager {
             }
         }
         let _ = std::fs::remove_dir_all(&artifacts_dir);
+        self.forget_transcript_tab(&tab_id);
 
         self.emit(MuxEvent::TabClosed { tab_id });
         self.persist_live_sessions();
@@ -4418,6 +4426,8 @@ impl MuxManager {
                 .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
             if let Some(rt) = tab.backing.as_structured() {
                 rt.live_tx.subscribe()
+            } else if let Some(rx) = self.pty_live_subscribe(tab) {
+                rx
             } else {
                 let (tx, rx) = broadcast::channel(1);
                 drop(tx);
@@ -6021,6 +6031,15 @@ impl MuxBackend for MuxBackendHandle {
     ) -> BoxFuture<Result<TabEventsAttachment>> {
         let res = self.0.subscribe_tab_events_inner(&tab_id, after_seq);
         Box::pin(async move { res })
+    }
+
+    fn read_tab_artifact(
+        &self,
+        tab_id: String,
+        artifact_id: String,
+    ) -> BoxFuture<Result<hrn_edge_ipc::TabArtifact>> {
+        let this = Arc::clone(&self.0);
+        Box::pin(async move { this.read_tab_artifact_inner(&tab_id, &artifact_id).await })
     }
 
     fn approve_tab(&self, tab_id: String, req: TabApproveRequest) -> BoxFuture<Result<()>> {
@@ -7972,7 +7991,7 @@ Do you want to proceed?\n\
         }
     }
 
-    fn make_test_manager(tag: &str, cfg: MuxConfigDto) -> (Arc<MuxManager>, PathBuf) {
+    pub(super) fn make_test_manager(tag: &str, cfg: MuxConfigDto) -> (Arc<MuxManager>, PathBuf) {
         let base = std::env::temp_dir().join(format!(
             "hrn-mux-mgr-acp-{tag}-{}-{}",
             std::process::id(),
@@ -8218,7 +8237,7 @@ Do you want to proceed?\n\
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    fn insert_virtual_tab(
+    pub(super) fn insert_virtual_tab(
         mgr: &MuxManager,
         tab_id: &str,
         index: usize,

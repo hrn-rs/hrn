@@ -1027,6 +1027,27 @@ impl JsonlTailer {
         }
     }
 
+    /// Create a tailer for `path` resuming at byte `offset`, which should sit on a line boundary
+    /// (as returned by [`Self::committed_offset`]).
+    #[must_use]
+    pub fn with_offset(path: PathBuf, offset: u64) -> Self {
+        Self {
+            offset,
+            ..Self::new(path)
+        }
+    }
+
+    /// Byte offset just past the last complete line returned so far (excludes a buffered partial
+    /// trailing line), suitable for persisting and passing back to [`Self::with_offset`].
+    #[must_use]
+    pub fn committed_offset(&self) -> u64 {
+        if self.discarding_overlong {
+            return self.offset;
+        }
+        self.offset
+            .saturating_sub(u64::try_from(self.partial.len()).unwrap_or(u64::MAX))
+    }
+
     /// Override the maximum buffered byte length for a single line.
     #[must_use]
     pub const fn with_max_line_bytes(mut self, max_line_bytes: usize) -> Self {

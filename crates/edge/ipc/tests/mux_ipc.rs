@@ -660,6 +660,22 @@ impl MuxBackend for MockMuxBackend {
         Box::pin(async move { Ok(hrn_edge_ipc::TabEventsAttachment { replay, live_rx }) })
     }
 
+    fn read_tab_artifact(
+        &self,
+        tab_id: String,
+        artifact_id: String,
+    ) -> BoxFuture<Result<hrn_edge_ipc::TabArtifact>> {
+        let res = if tab_id == "tab_1" && artifact_id == "tool-1-1.txt" {
+            Ok(hrn_edge_ipc::TabArtifact {
+                mime: "text/plain; charset=utf-8".to_owned(),
+                bytes: b"full tool output".to_vec(),
+            })
+        } else {
+            Err(HrnError::Store(format!("unknown artifact `{artifact_id}`")))
+        };
+        Box::pin(async move { res })
+    }
+
     fn switch_tab_transport(
         &self,
         tab_id: String,
@@ -1236,6 +1252,91 @@ async fn tab_events_sse_replay_dedup_and_ephemeral_deltas() {
             protocol: hrn_edge_ipc::StructuredProtocol::ClaudeStreamJson,
         }
     );
+
+    handle.shutdown().await;
+}
+
+async fn raw_get_status(addr: SocketAddr, path: &str, token: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    sock.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), sock.read_to_end(&mut buf)).await;
+    let text = String::from_utf8_lossy(&buf);
+    text.lines().next().unwrap_or_default().to_owned()
+}
+
+#[tokio::test]
+async fn tab_artifact_route_serves_body_and_enforces_auth_and_ids() {
+    let mux = Arc::new(MockMuxBackend::new());
+    let listen = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let handle = DaemonServer::bind_with_mux(
+        listen,
+        "admin-secret".to_owned(),
+        "host-fp".to_owned(),
+        Arc::new(DummyDaemonBackend),
+        Some(Arc::clone(&mux) as Arc<dyn MuxBackend>),
+    )
+    .await
+    .expect("bind daemon with mux");
+    let client = IpcClient::new(
+        handle.addr(),
+        "admin-secret".to_owned(),
+        Some("host-fp".to_owned()),
+    )
+    .expect("ipc client");
+
+    let art = client
+        .tab_artifact("tab_1", "tool-1-1.txt")
+        .await
+        .expect("artifact 200");
+    assert_eq!(art.bytes, b"full tool output");
+    assert_eq!(art.mime, "text/plain; charset=utf-8");
+
+    let missing = client
+        .tab_artifact("tab_1", "tool-9-9.txt")
+        .await
+        .expect_err("unknown artifact must 404");
+    assert!(matches!(missing, HrnError::Store(_)), "got {missing:?}");
+
+    let bad_client = IpcClient::new(
+        handle.addr(),
+        "wrong-token".to_owned(),
+        Some("host-fp".to_owned()),
+    )
+    .expect("bad client");
+    let denied = bad_client
+        .tab_artifact("tab_1", "tool-1-1.txt")
+        .await
+        .expect_err("wrong token must be rejected");
+    assert!(matches!(denied, HrnError::Auth(_)), "got {denied:?}");
+
+    // A tab token is not an admin token.
+    let status = raw_get_status(
+        handle.addr(),
+        "/v1/mux/tabs/tab_1/artifacts/tool-1-1.txt",
+        "tab-tok-1",
+    )
+    .await;
+    assert!(status.contains(" 401"), "tab token status: {status}");
+    for path in [
+        "/v1/mux/tabs/tab_1/artifacts/..",
+        "/v1/mux/tabs/tab_1/artifacts/..%2F..%2Ftab_events.sqlite",
+        "/v1/mux/tabs/tab_1/artifacts/.hidden",
+    ] {
+        let status = raw_get_status(handle.addr(), path, "admin-secret").await;
+        assert!(status.contains(" 400"), "{path}: {status}");
+    }
+    let status = raw_get_status(
+        handle.addr(),
+        "/v1/mux/tabs/tab_1/artifacts/tool-1-1.txt",
+        "admin-secret",
+    )
+    .await;
+    assert!(status.contains(" 200"), "admin status: {status}");
 
     handle.shutdown().await;
 }

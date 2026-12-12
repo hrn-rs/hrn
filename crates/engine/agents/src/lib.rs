@@ -22,7 +22,7 @@ pub use agy::{
 };
 pub use claude::{
     ClaudeStreamJsonLaunchConfig, ClaudeStreamJsonSession, build_claude_stream_json_args,
-    claude_caps,
+    claude_caps, parse_claude_todo_write,
 };
 pub use codex::{
     CodexAppServerLaunchConfig, CodexAppServerSession, build_codex_app_server_args,

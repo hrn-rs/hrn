@@ -9,6 +9,7 @@ pub(crate) mod hooks;
 pub mod host;
 pub(crate) mod manager;
 pub(crate) mod notify;
+pub(crate) mod pty_transcript;
 pub(crate) mod session_store;
 pub(crate) mod structured;
 pub(crate) mod subagents;

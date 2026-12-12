@@ -280,6 +280,7 @@ async fn route_daemon_v1(
                     host_key: state.host_key.clone(),
                     sessions: sessions.len(),
                     protocol_version: crate::IPC_PROTOCOL_VERSION,
+                    capabilities: crate::daemon_capabilities(),
                 },
             ),
             Err(err) => err_to_response(PROFILE, &err),

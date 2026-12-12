@@ -1201,6 +1201,30 @@ pub struct TabEventsAttachment {
     pub live_rx: broadcast::Receiver<TabEventEnvelope>,
 }
 
+/// Full artifact body served by `GET /v1/mux/tabs/{id}/artifacts/{artifact_id}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabArtifact {
+    /// MIME type (matches [`ArtifactRef::mime`]).
+    pub mime: String,
+    /// Raw artifact bytes.
+    pub bytes: Vec<u8>,
+}
+
+/// Maximum accepted length of an artifact identifier.
+pub const MAX_ARTIFACT_ID_LEN: usize = 128;
+
+/// Returns `true` when `id` is a single safe file name (`[A-Za-z0-9._-]`, no leading dot), so it
+/// can never escape the tab artifact directory.
+#[must_use]
+pub fn is_valid_artifact_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_ARTIFACT_ID_LEN
+        && !id.starts_with('.')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 /// Request body for `POST /v1/mux/tabs/{id}/approve`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TabApproveRequest {
@@ -2160,6 +2184,18 @@ pub trait MuxBackend: Send + Sync + 'static {
             ))
         })
     }
+    /// Read a spilled tab artifact (`GET /v1/mux/tabs/{id}/artifacts/{artifact_id}`).
+    fn read_tab_artifact(
+        &self,
+        _tab_id: String,
+        _artifact_id: String,
+    ) -> BoxFuture<Result<TabArtifact>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Store(
+                "tab artifacts are not supported by this backend".to_owned(),
+            ))
+        })
+    }
     /// Resolve a pending tool approval prompt on a structured tab.
     fn approve_tab(&self, _tab_id: String, _req: TabApproveRequest) -> BoxFuture<Result<()>> {
         Box::pin(async {
@@ -2343,5 +2379,44 @@ mod tests {
         let parsed_health: crate::HealthResponse =
             serde_json::from_str(legacy_health).expect("decode legacy health");
         assert_eq!(parsed_health.protocol_version, crate::IPC_PROTOCOL_VERSION);
+        assert!(parsed_health.capabilities.is_empty());
+    }
+
+    #[test]
+    fn health_capabilities_roundtrip_and_old_clients_ignore_them() {
+        #[derive(serde::Deserialize)]
+        struct LegacyHealth {
+            status: String,
+            sessions: usize,
+        }
+        let health = crate::HealthResponse {
+            status: "ok".to_owned(),
+            pid: 1,
+            version: "0.1.0".to_owned(),
+            host_key: "SHA256:00".to_owned(),
+            sessions: 2,
+            protocol_version: crate::IPC_PROTOCOL_VERSION,
+            capabilities: crate::daemon_capabilities(),
+        };
+        let raw = serde_json::to_string(&health).expect("encode health");
+        for cap in [
+            "file_diff",
+            "tool_duration",
+            "tool_status",
+            "pty_jsonl_transcript",
+            "artifacts",
+            "tab_events_sse",
+        ] {
+            assert!(
+                raw.contains(&format!("\"{cap}\"")),
+                "missing {cap} in {raw}"
+            );
+        }
+        let back: crate::HealthResponse = serde_json::from_str(&raw).expect("decode health");
+        assert_eq!(back, health);
+        let legacy: LegacyHealth = serde_json::from_str(&raw).expect("legacy decode");
+        assert_eq!(legacy.status, "ok");
+        assert_eq!(legacy.sessions, 2);
+        assert_eq!(crate::IPC_PROTOCOL_VERSION, 1);
     }
 }

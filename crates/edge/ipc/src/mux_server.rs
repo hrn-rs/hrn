@@ -7,6 +7,7 @@ use crate::http_util::{
     json_error, json_ok, read_json, sse_stream_response, sse_stream_response_with_replay,
     upgrade_websocket,
 };
+use crate::mux_protocol::is_valid_artifact_id;
 use crate::mux_protocol::{
     AcpBridgeEvent, AcpBridgeRegister, AcpDaemonMessage, CreateTabRequest, CreateWorkspaceRequest,
     HookIngestBody, MuxBackend, MuxConfigDto, MuxPtyAttachment, PtyInputRequest, PtyResizeRequest,
@@ -581,6 +582,9 @@ pub(crate) async fn handle_mux_admin_request(
         (&Method::GET, ["v1", "mux", "tabs", id, "events"]) => {
             handle_tab_events_sse(mux, shutdown_rx, id, &req).await
         }
+        (&Method::GET, ["v1", "mux", "tabs", id, "artifacts", artifact_id]) => {
+            handle_tab_artifact(mux, id, artifact_id).await
+        }
         (&Method::POST, ["v1", "mux", "tabs", id, "approve"]) => {
             handle_tab_approve(mux, id, req).await
         }
@@ -643,6 +647,34 @@ async fn handle_tab_events_sse(
             },
             |env| env.seq,
         ),
+        Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+    }
+}
+
+async fn handle_tab_artifact(
+    mux: &Arc<dyn MuxBackend>,
+    tab_id: &str,
+    artifact_id: &str,
+) -> Response<RespBody> {
+    if !is_valid_artifact_id(artifact_id) || !is_valid_artifact_id(tab_id) {
+        return json_error(
+            LOOPBACK_PROFILE,
+            StatusCode::BAD_REQUEST,
+            "invalid tab or artifact id",
+        );
+    }
+    match mux
+        .read_tab_artifact(tab_id.to_owned(), artifact_id.to_owned())
+        .await
+    {
+        Ok(art) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, art.mime)
+            .header(header::CONTENT_LENGTH, art.bytes.len())
+            .header(header::CACHE_CONTROL, "no-store")
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+            .body(RespBody::bytes(art.bytes))
+            .unwrap_or_else(|_| Response::new(RespBody::empty())),
         Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
     }
 }
