@@ -860,6 +860,60 @@ pub enum DiffState {
     Rejected,
 }
 
+/// Lifecycle status carried by [`TabEvent::ToolUpdate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolStatus {
+    /// Tool call announced but not yet executing (e.g. awaiting approval).
+    Pending,
+    /// Tool call is executing.
+    Running,
+    /// Tool call finished successfully.
+    Ok,
+    /// Tool call failed or was rejected.
+    Error,
+    /// Forward-compatible catch-all for newer statuses.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Count `(added, removed)` lines in a unified diff, ignoring `+++` / `---` file headers.
+#[must_use]
+pub fn diff_line_counts(unified_diff: &str) -> (u64, u64) {
+    let mut added = 0u64;
+    let mut removed = 0u64;
+    let mut old_left = 0u64;
+    let mut new_left = 0u64;
+    for line in unified_diff.lines() {
+        if old_left == 0 && new_left == 0 {
+            if let Some((o, n)) = parse_hunk_header(line) {
+                old_left = o;
+                new_left = n;
+            }
+            continue;
+        }
+        if line.starts_with('+') {
+            added += 1;
+            new_left = new_left.saturating_sub(1);
+        } else if line.starts_with('-') {
+            removed += 1;
+            old_left = old_left.saturating_sub(1);
+        } else if !line.starts_with('\\') {
+            old_left = old_left.saturating_sub(1);
+            new_left = new_left.saturating_sub(1);
+        }
+    }
+    (added, removed)
+}
+
+fn parse_hunk_header(line: &str) -> Option<(u64, u64)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let (ranges, _) = rest.split_once(" @@")?;
+    let (old, new) = ranges.split_once(" +")?;
+    let len = |r: &str| r.split_once(',').map_or(Some(1), |(_, n)| n.parse().ok());
+    Some((len(old)?, len(new)?))
+}
+
 /// Severity of a backend diagnostic message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1007,6 +1061,12 @@ pub enum TabEvent {
         /// Artifact reference when full diff exceeded the inline spill threshold.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         artifact: Option<ArtifactRef>,
+        /// Number of added lines in the full diff, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        added: Option<u64>,
+        /// Number of removed lines in the full diff, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        removed: Option<u64>,
     },
     /// Backend requested interactive user approval before executing a tool.
     ApprovalRequested {
@@ -1123,6 +1183,20 @@ pub enum TabEvent {
         /// New monotonically incremented transport generation.
         generation: u64,
     },
+    /// Tool call lifecycle status change (ACP `tool_call_update` status, or `running` right after
+    /// `ToolStart`). Older readers decode this as [`TabEvent::Unknown`].
+    ToolUpdate {
+        /// Tool call identifier.
+        call_id: String,
+        /// New lifecycle status.
+        status: ToolStatus,
+        /// Updated human-readable tool title, when the backend supplied one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        /// Backend tool kind (ACP `kind`: `read`, `edit`, `execute`, ...), when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+    },
     /// Forward-compatible catch-all for newer event variants emitted by a newer daemon.
     #[serde(other)]
     Unknown,
@@ -1161,6 +1235,7 @@ impl TabEvent {
             Self::TurnError { .. } => "turn_error",
             Self::Diagnostic { .. } => "diagnostic",
             Self::TransportSwitched { .. } => "transport_switched",
+            Self::ToolUpdate { .. } => "tool_update",
             Self::Unknown => "unknown",
         }
     }
@@ -2343,5 +2418,115 @@ mod tests {
         let parsed_health: crate::HealthResponse =
             serde_json::from_str(legacy_health).expect("decode legacy health");
         assert_eq!(parsed_health.protocol_version, crate::IPC_PROTOCOL_VERSION);
+    }
+
+    #[test]
+    fn tool_update_and_file_diff_counts_round_trip() {
+        let upd = TabEvent::ToolUpdate {
+            call_id: "c1".to_owned(),
+            status: ToolStatus::Running,
+            title: Some("Edit a.rs".to_owned()),
+            kind: Some("edit".to_owned()),
+        };
+        let json = serde_json::to_value(&upd).expect("ser");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "tool_update",
+                "call_id": "c1",
+                "status": "running",
+                "title": "Edit a.rs",
+                "kind": "edit"
+            })
+        );
+        assert_eq!(serde_json::from_value::<TabEvent>(json).expect("de"), upd);
+        assert_eq!(upd.kind_tag(), "tool_update");
+        assert!(!upd.is_ephemeral());
+        for (status, tag) in [
+            (ToolStatus::Pending, "pending"),
+            (ToolStatus::Running, "running"),
+            (ToolStatus::Ok, "ok"),
+            (ToolStatus::Error, "error"),
+        ] {
+            assert_eq!(serde_json::to_value(status).expect("ser"), tag);
+        }
+        let future: ToolStatus = serde_json::from_value(serde_json::json!("paused")).expect("de");
+        assert_eq!(future, ToolStatus::Unknown);
+
+        let diff = TabEvent::FileDiff {
+            call_id: "c1".to_owned(),
+            path: "a.rs".to_owned(),
+            unified_diff: "@@ -1 +1 @@\n-a\n+b\n".to_owned(),
+            state: DiffState::Applied,
+            artifact: None,
+            added: Some(1),
+            removed: Some(1),
+        };
+        let json = serde_json::to_value(&diff).expect("ser");
+        assert_eq!(json["added"], 1);
+        assert_eq!(serde_json::from_value::<TabEvent>(json).expect("de"), diff);
+        let legacy: TabEvent = serde_json::from_value(serde_json::json!({
+            "type": "file_diff", "call_id": "c", "path": "p", "unified_diff": "", "state": "proposed"
+        }))
+        .expect("legacy file_diff");
+        assert!(matches!(
+            legacy,
+            TabEvent::FileDiff {
+                added: None,
+                removed: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn old_reader_decodes_tool_update_as_unknown_and_ignores_diff_counts() {
+        // Mirrors the pre-ToolUpdate TabEvent wire shape (internally tagged + `serde(other)`).
+        #[derive(Debug, PartialEq, Eq, Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum OldTabEvent {
+            FileDiff {
+                call_id: String,
+                path: String,
+                unified_diff: String,
+                state: DiffState,
+            },
+            #[serde(other)]
+            Unknown,
+        }
+        let upd = serde_json::to_value(TabEvent::ToolUpdate {
+            call_id: "c1".to_owned(),
+            status: ToolStatus::Error,
+            title: None,
+            kind: None,
+        })
+        .expect("ser");
+        assert_eq!(
+            serde_json::from_value::<OldTabEvent>(upd).expect("old de"),
+            OldTabEvent::Unknown
+        );
+        let diff = serde_json::to_value(TabEvent::FileDiff {
+            call_id: "c1".to_owned(),
+            path: "a.rs".to_owned(),
+            unified_diff: "d".to_owned(),
+            state: DiffState::Applied,
+            artifact: None,
+            added: Some(3),
+            removed: Some(0),
+        })
+        .expect("ser");
+        assert!(matches!(
+            serde_json::from_value::<OldTabEvent>(diff).expect("old de"),
+            OldTabEvent::FileDiff { path, .. } if path == "a.rs"
+        ));
+    }
+
+    #[test]
+    fn diff_line_counts_skip_headers_across_files() {
+        let diff = "--- a/x\n+++ b/x\n@@ -1,3 +1,3 @@\n ctx\n--- old dashes\n+++ new pluses\n ctx\n\
+                    --- a/y\n+++ b/y\n@@ -0,0 +1,2 @@\n+one\n+two\n\\ No newline at end of file\n";
+        assert_eq!(diff_line_counts(diff), (3, 1));
+        assert_eq!(diff_line_counts("@@ -1 +1 @@\n-a\n+b\n"), (1, 1));
+        assert_eq!(diff_line_counts(""), (0, 0));
     }
 }

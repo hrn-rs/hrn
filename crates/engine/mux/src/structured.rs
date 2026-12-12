@@ -19,7 +19,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc};
 
 /// Per-tab live broadcast capacity for typed [`TabEventEnvelope`] streams (isolated from the
@@ -33,6 +33,9 @@ const DEFAULT_UNATTACHED_APPROVAL_TIMEOUT_SECS: u64 = 15 * 60;
 /// Maximum remembered `client_msg_id` entries per tab for optimistic-send idempotency.
 const MAX_SEEN_CLIENT_MSG_IDS: usize = 64;
 
+/// Maximum in-flight `ToolStart` timestamps remembered per tab for `ToolDone.duration_ms`.
+const MAX_TRACKED_TOOL_TIMERS: usize = 256;
+
 /// Runtime state attached to a `TabBacking::Structured` tab.
 pub(crate) struct StructuredTabRuntime {
     pub(crate) session: Arc<dyn AgentSession>,
@@ -43,6 +46,7 @@ pub(crate) struct StructuredTabRuntime {
     pub(crate) pending_approvals: Mutex<HashMap<String, ApprovalRequest>>,
     pub(crate) pending_asks: Mutex<HashMap<String, AskRequest>>,
     pub(crate) seen_client_msg_ids: Mutex<VecDeque<String>>,
+    tool_started_at: Mutex<HashMap<String, Instant>>,
 }
 
 impl StructuredTabRuntime {
@@ -58,6 +62,7 @@ impl StructuredTabRuntime {
             pending_approvals: Mutex::new(HashMap::new()),
             pending_asks: Mutex::new(HashMap::new()),
             seen_client_msg_ids: Mutex::new(VecDeque::new()),
+            tool_started_at: Mutex::new(HashMap::new()),
         }
     }
 
@@ -144,6 +149,56 @@ impl StructuredTabRuntime {
     /// Whether any live UI client is currently subscribed to this tab's SSE event stream.
     pub(crate) fn has_live_subscribers(&self) -> bool {
         self.live_tx.receiver_count() > 0
+    }
+
+    /// Fill daemon-measured fields drivers left empty before an event is persisted:
+    /// `ToolDone.duration_ms` from the matching `ToolStart`, and `FileDiff` line counts.
+    pub(crate) fn enrich_event(&self, event: &mut TabEvent) {
+        match event {
+            TabEvent::ToolStart { call_id, .. } => {
+                let mut timers = lock_unpoisoned(&self.tool_started_at);
+                if timers.len() >= MAX_TRACKED_TOOL_TIMERS
+                    && !timers.contains_key(call_id.as_str())
+                    && let Some(oldest) = timers
+                        .iter()
+                        .min_by_key(|(_, at)| **at)
+                        .map(|(id, _)| id.clone())
+                {
+                    timers.remove(&oldest);
+                }
+                timers.insert(call_id.clone(), Instant::now());
+            }
+            TabEvent::ToolDone {
+                call_id,
+                duration_ms,
+                ..
+            } => {
+                let started = lock_unpoisoned(&self.tool_started_at).remove(call_id.as_str());
+                if duration_ms.is_none() {
+                    *duration_ms = started
+                        .map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX));
+                }
+            }
+            TabEvent::TurnDone { .. } | TabEvent::TurnError { .. } => {
+                lock_unpoisoned(&self.tool_started_at).clear();
+            }
+            TabEvent::FileDiff {
+                unified_diff,
+                added,
+                removed,
+                ..
+            } if added.is_none() && removed.is_none() => {
+                let (a, r) = hrn_edge_ipc::diff_line_counts(unified_diff);
+                *added = Some(a);
+                *removed = Some(r);
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_tool_timer_count(&self) -> usize {
+        lock_unpoisoned(&self.tool_started_at).len()
     }
 
     /// Take any accumulated streaming assistant prose/thinking buffers for block persistence.

@@ -14,6 +14,7 @@ hrn-edge-rt.workspace = true
 hrn-kernel.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+similar.workspace = true
 tokio.workspace = true
 
 [lints]

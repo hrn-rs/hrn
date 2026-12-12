@@ -16,7 +16,7 @@ use crate::session::{AgentSession, AgentSessionUpdate};
 use crate::supervise::StderrRing;
 use hrn_edge_ipc::{
     BackendCaps, DiagnosticSeverity, DiffState, StructuredProtocol, TabEvent, TabSessionActionKind,
-    TabSessionActionRequest, TabStatus,
+    TabSessionActionRequest, TabStatus, ToolStatus,
 };
 use hrn_edge_proc::ProcessJob;
 use hrn_edge_rt::lock_unpoisoned;
@@ -526,7 +526,11 @@ fn handle_codex_notification(inner: &CodexInner, method: &str, params: Option<&V
         }
         "item/started" => {
             if let Some(ev) = map_codex_item_started(p.get("item")) {
-                emit_ev(inner, turn_id, ev);
+                let running = running_update_for(&ev);
+                emit_ev(inner, turn_id.clone(), ev);
+                if let Some(upd) = running {
+                    emit_ev(inner, turn_id, upd);
+                }
             }
         }
         "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
@@ -570,6 +574,8 @@ fn handle_codex_notification(inner: &CodexInner, method: &str, params: Option<&V
                         unified_diff: diff.to_owned(),
                         state: DiffState::Applied,
                         artifact: None,
+                        added: None,
+                        removed: None,
                     },
                 );
             }
@@ -631,6 +637,18 @@ fn emit_ev(inner: &CodexInner, turn_id: Option<String>, event: TabEvent) {
         event,
         replaying: false,
     });
+}
+
+fn running_update_for(ev: &TabEvent) -> Option<TabEvent> {
+    match ev {
+        TabEvent::ToolStart { call_id, .. } => Some(TabEvent::ToolUpdate {
+            call_id: call_id.clone(),
+            status: ToolStatus::Running,
+            title: None,
+            kind: None,
+        }),
+        _ => None,
+    }
 }
 
 fn map_codex_item_started(item: Option<&Value>) -> Option<TabEvent> {
@@ -732,6 +750,8 @@ fn map_codex_item_completed(item: Option<&Value>) -> Vec<TabEvent> {
                         unified_diff: diff,
                         state,
                         artifact: None,
+                        added: None,
+                        removed: None,
                     });
                 }
             }

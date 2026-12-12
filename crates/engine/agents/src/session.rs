@@ -1,7 +1,9 @@
 //! Unified [`AgentSession`] trait and shared ACP/structured event mapping helpers.
 
+use crate::diff::{path_from_diff_header, synth_unified_diff};
 use hrn_edge_ipc::{
     BackendCaps, DiffState, StructuredProtocol, TabEvent, TabSessionActionRequest, TabStatus,
+    ToolStatus,
 };
 use hrn_kernel::{
     ApprovalDecision, BoxFuture, FinishReason, Result, TodoItem, TodoPhase, TodoStatus, Usage,
@@ -154,10 +156,25 @@ pub fn map_acp_session_update(params: &Value) -> MappedAcpUpdate {
                 .map(|v| serde_json::to_string(v).unwrap_or_default())
                 .unwrap_or_default();
             out.events.push(TabEvent::ToolStart {
-                call_id,
+                call_id: call_id.clone(),
                 name,
                 arguments,
             });
+            let raw_status = update.get("status").and_then(Value::as_str);
+            if let Some(status) = raw_status.and_then(map_acp_tool_status) {
+                out.events.push(TabEvent::ToolUpdate {
+                    call_id: call_id.clone(),
+                    status,
+                    title: None,
+                    kind: str_field(update, "kind"),
+                });
+            }
+            push_acp_content_diffs(
+                update,
+                &call_id,
+                acp_diff_state(raw_status.unwrap_or("")),
+                &mut out.events,
+            );
         }
         "tool_call_update" => map_acp_tool_call_update(update, &mut out.events),
         "plan" => {
@@ -212,19 +229,127 @@ fn extract_content_text(content: Option<&Value>) -> Option<String> {
     None
 }
 
+/// Map an ACP `ToolCallStatus` (`pending` / `in_progress` / `completed` / `failed`).
+fn map_acp_tool_status(raw: &str) -> Option<ToolStatus> {
+    match raw {
+        "pending" => Some(ToolStatus::Pending),
+        "in_progress" | "inProgress" => Some(ToolStatus::Running),
+        "completed" => Some(ToolStatus::Ok),
+        "failed" => Some(ToolStatus::Error),
+        _ => None,
+    }
+}
+
+fn acp_diff_state(raw_status: &str) -> DiffState {
+    match raw_status {
+        "completed" => DiffState::Applied,
+        "failed" => DiffState::Rejected,
+        _ => DiffState::Proposed,
+    }
+}
+
+fn str_field(map: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
+    map.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn acp_diff_blocks(update: &serde_json::Map<String, Value>) -> impl Iterator<Item = &Value> {
+    update
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("diff"))
+}
+
+/// Best-effort real file path for a tool call: diff header, ACP `diff` content block,
+/// `locations[].path`, then common `rawInput` / `rawOutput` path keys.
+fn resolve_acp_tool_path(
+    update: &serde_json::Map<String, Value>,
+    unified_diff: Option<&str>,
+) -> Option<String> {
+    let non_empty = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    unified_diff
+        .and_then(path_from_diff_header)
+        .or_else(|| acp_diff_blocks(update).find_map(|b| non_empty(b.get("path"))))
+        .or_else(|| {
+            update
+                .get("locations")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .find_map(|loc| non_empty(loc.get("path")))
+        })
+        .or_else(|| {
+            ["rawInput", "rawOutput"].iter().find_map(|key| {
+                let raw = update.get(*key)?;
+                ["path", "file_path", "filePath"]
+                    .iter()
+                    .find_map(|k| non_empty(raw.get(*k)))
+            })
+        })
+}
+
+/// Emit one [`TabEvent::FileDiff`] per standard ACP `{"type":"diff","path","oldText","newText"}`
+/// content block.
+fn push_acp_content_diffs(
+    update: &serde_json::Map<String, Value>,
+    call_id: &str,
+    state: DiffState,
+    events: &mut Vec<TabEvent>,
+) {
+    let fallback_path = resolve_acp_tool_path(update, None);
+    for block in acp_diff_blocks(update) {
+        let Some(path) = block
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .or_else(|| fallback_path.clone())
+        else {
+            continue;
+        };
+        let old_text = block.get("oldText").and_then(Value::as_str).unwrap_or("");
+        let Some(new_text) = block.get("newText").and_then(Value::as_str) else {
+            continue;
+        };
+        let unified_diff = synth_unified_diff(&path, old_text, new_text);
+        if unified_diff.is_empty() {
+            continue;
+        }
+        events.push(TabEvent::FileDiff {
+            call_id: call_id.to_owned(),
+            path,
+            unified_diff,
+            state,
+            artifact: None,
+            added: None,
+            removed: None,
+        });
+    }
+}
+
 fn map_acp_tool_call_update(update: &serde_json::Map<String, Value>, events: &mut Vec<TabEvent>) {
     let call_id = update
         .get("toolCallId")
         .and_then(Value::as_str)
         .unwrap_or("call")
         .to_owned();
-    let status = update.get("status").and_then(Value::as_str).unwrap_or("");
-    if matches!(status, "completed" | "failed") {
-        let name = update
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or("tool")
-            .to_owned();
+    let raw_status = update.get("status").and_then(Value::as_str).unwrap_or("");
+    let status = map_acp_tool_status(raw_status);
+    let title = str_field(update, "title");
+    let kind = str_field(update, "kind");
+    if matches!(raw_status, "completed" | "failed") {
+        let name = title.clone().unwrap_or_else(|| "tool".to_owned());
         let raw_out = update.get("rawOutput");
         let output = raw_out
             .and_then(|r| r.get("output"))
@@ -232,7 +357,7 @@ fn map_acp_tool_call_update(update: &serde_json::Map<String, Value>, events: &mu
             .map(str::to_owned)
             .or_else(|| extract_content_text(update.get("content")))
             .unwrap_or_default();
-        let is_error = status == "failed"
+        let is_error = raw_status == "failed"
             || raw_out
                 .and_then(|r| r.get("isError"))
                 .and_then(Value::as_bool)
@@ -244,6 +369,21 @@ fn map_acp_tool_call_update(update: &serde_json::Map<String, Value>, events: &mu
             .and_then(|r| r.get("exitCode"))
             .and_then(Value::as_i64)
             .and_then(|v| i32::try_from(v).ok());
+        events.push(TabEvent::ToolUpdate {
+            call_id: call_id.clone(),
+            status: if is_error {
+                ToolStatus::Error
+            } else {
+                ToolStatus::Ok
+            },
+            title,
+            kind,
+        });
+        let state = if is_error {
+            DiffState::Rejected
+        } else {
+            DiffState::Applied
+        };
         if let Some(diff) = raw_out
             .and_then(|r| r.get("diff"))
             .and_then(Value::as_str)
@@ -251,15 +391,15 @@ fn map_acp_tool_call_update(update: &serde_json::Map<String, Value>, events: &mu
         {
             events.push(TabEvent::FileDiff {
                 call_id: call_id.clone(),
-                path: name.clone(),
+                path: resolve_acp_tool_path(update, Some(diff)).unwrap_or_else(|| name.clone()),
                 unified_diff: diff.to_owned(),
-                state: if is_error {
-                    DiffState::Rejected
-                } else {
-                    DiffState::Applied
-                },
+                state,
                 artifact: None,
+                added: None,
+                removed: None,
             });
+        } else {
+            push_acp_content_diffs(update, &call_id, state, events);
         }
         events.push(TabEvent::ToolDone {
             call_id,
@@ -270,13 +410,24 @@ fn map_acp_tool_call_update(update: &serde_json::Map<String, Value>, events: &mu
             exit_code,
             artifact: None,
         });
-    } else if let Some(delta) = extract_content_text(update.get("content"))
+        return;
+    }
+    push_acp_content_diffs(update, &call_id, DiffState::Proposed, events);
+    if let Some(delta) = extract_content_text(update.get("content"))
         && !delta.is_empty()
     {
         events.push(TabEvent::ToolDelta {
             call_id,
             delta,
             block_id: None,
+        });
+    } else if let Some(status) = status {
+        // Streaming chunks repeat `in_progress`; only bare status changes become ToolUpdate.
+        events.push(TabEvent::ToolUpdate {
+            call_id,
+            status,
+            title,
+            kind,
         });
     }
 }
@@ -441,18 +592,185 @@ mod tests {
                 }
             }
         }));
-        assert_eq!(tool_done.events.len(), 2);
+        assert_eq!(tool_done.events.len(), 3);
         assert!(matches!(
             &tool_done.events[0],
-            TabEvent::FileDiff { call_id, state: DiffState::Applied, .. } if call_id == "c1"
+            TabEvent::ToolUpdate {
+                status: ToolStatus::Ok,
+                ..
+            }
         ));
         assert!(matches!(
             &tool_done.events[1],
+            TabEvent::FileDiff { call_id, state: DiffState::Applied, .. } if call_id == "c1"
+        ));
+        assert!(matches!(
+            &tool_done.events[2],
             TabEvent::ToolDone {
                 duration_ms: Some(42),
                 exit_code: Some(0),
                 ..
             }
         ));
+    }
+
+    fn diffs(events: &[TabEvent]) -> Vec<(&str, &str, DiffState)> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                TabEvent::FileDiff {
+                    path,
+                    unified_diff,
+                    state,
+                    ..
+                } => Some((path.as_str(), unified_diff.as_str(), *state)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn hrn_raw_output_diff_uses_real_path_not_title() {
+        let from_header = map_acp_session_update(&json!({
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "c1",
+                "title": "edit",
+                "status": "completed",
+                "rawOutput": { "output": "ok", "diff": "--- a/src/x.rs\n+++ b/src/x.rs\n@@ -1 +1 @@\n-a\n+b\n" }
+            }
+        }));
+        assert_eq!(diffs(&from_header.events)[0].0, "src/x.rs");
+
+        let from_locations = map_acp_session_update(&json!({
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "c2",
+                "title": "edit",
+                "status": "failed",
+                "locations": [{ "path": "/w/y.rs", "line": 3 }],
+                "rawOutput": { "diff": "@@ -1 +1 @@\n-a\n+b\n" }
+            }
+        }));
+        assert_eq!(
+            diffs(&from_locations.events),
+            [("/w/y.rs", "@@ -1 +1 @@\n-a\n+b\n", DiffState::Rejected)]
+        );
+
+        let from_raw_input = map_acp_session_update(&json!({
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "c3",
+                "title": "edit",
+                "status": "completed",
+                "rawInput": { "path": "z.rs" },
+                "rawOutput": { "diff": "@@ -1 +1 @@\n-a\n+b\n" }
+            }
+        }));
+        assert_eq!(diffs(&from_raw_input.events)[0].0, "z.rs");
+    }
+
+    #[test]
+    fn acp_diff_content_blocks_map_to_file_diffs_by_status() {
+        let proposed = map_acp_session_update(&json!({
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "e1",
+                "title": "Edit src/a.rs",
+                "kind": "edit",
+                "status": "pending",
+                "content": [
+                    { "type": "diff", "path": "/w/src/a.rs", "oldText": "one\ntwo\n", "newText": "one\n2\n" },
+                    { "type": "diff", "path": "/w/new.rs", "oldText": null, "newText": "fn main() {}\n" }
+                ]
+            }
+        }));
+        let kinds: Vec<_> = proposed.events.iter().map(TabEvent::kind_tag).collect();
+        assert_eq!(
+            kinds,
+            ["tool_start", "tool_update", "file_diff", "file_diff"]
+        );
+        assert!(matches!(
+            &proposed.events[1],
+            TabEvent::ToolUpdate { status: ToolStatus::Pending, kind: Some(k), .. } if k == "edit"
+        ));
+        let d = diffs(&proposed.events);
+        assert_eq!(d[0].0, "/w/src/a.rs");
+        assert_eq!(d[0].2, DiffState::Proposed);
+        assert!(d[0].1.contains("-two\n+2\n"));
+        assert_eq!(d[1].0, "/w/new.rs");
+        assert!(d[1].1.starts_with("--- /dev/null\n"));
+
+        let applied = map_acp_session_update(&json!({
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "e1",
+                "status": "completed",
+                "content": [{ "type": "diff", "path": "/w/src/a.rs", "oldText": "a\n", "newText": "b\n" }]
+            }
+        }));
+        let kinds: Vec<_> = applied.events.iter().map(TabEvent::kind_tag).collect();
+        assert_eq!(kinds, ["tool_update", "file_diff", "tool_done"]);
+        assert_eq!(diffs(&applied.events)[0].2, DiffState::Applied);
+
+        let no_path = map_acp_session_update(&json!({
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "e2",
+                "status": "in_progress",
+                "locations": [{ "path": "/w/loc.rs" }],
+                "content": [{ "type": "diff", "oldText": "a\n", "newText": "b\n" }]
+            }
+        }));
+        assert_eq!(diffs(&no_path.events)[0].0, "/w/loc.rs");
+    }
+
+    #[test]
+    fn acp_status_updates_map_to_tool_update_not_tool_delta() {
+        for (raw, expected) in [
+            ("pending", ToolStatus::Pending),
+            ("in_progress", ToolStatus::Running),
+        ] {
+            let mapped = map_acp_session_update(&json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "s1",
+                    "status": raw,
+                    "title": "Running cargo test"
+                }
+            }));
+            assert_eq!(mapped.events.len(), 1);
+            assert!(matches!(
+                &mapped.events[0],
+                TabEvent::ToolUpdate { call_id, status, title: Some(t), .. }
+                    if call_id == "s1" && *status == expected && t == "Running cargo test"
+            ));
+        }
+
+        let failed = map_acp_session_update(&json!({
+            "update": { "sessionUpdate": "tool_call_update", "toolCallId": "s1", "status": "failed" }
+        }));
+        assert!(matches!(
+            &failed.events[0],
+            TabEvent::ToolUpdate {
+                status: ToolStatus::Error,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &failed.events[1],
+            TabEvent::ToolDone { is_error: true, .. }
+        ));
+
+        let chunk = map_acp_session_update(&json!({
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "s1",
+                "status": "in_progress",
+                "content": [{ "type": "content", "content": { "type": "text", "text": "line\n" } }]
+            }
+        }));
+        assert_eq!(chunk.events.len(), 1);
+        assert!(matches!(&chunk.events[0], TabEvent::ToolDelta { delta, .. } if delta == "line\n"));
     }
 }
