@@ -488,4 +488,42 @@ mod tests {
         router.set_extended_context(false);
         assert_eq!(router.capabilities(Some("codex")).context_window, 128_000);
     }
+
+    #[test]
+    fn capabilities_resolve_upstream_model_id() {
+        let mut cfg = LlmConfig::default();
+        cfg.providers.insert(
+            "local".into(),
+            ProviderEntry {
+                kind: ProviderKind::OpenaiChat,
+                ..ProviderEntry::default()
+            },
+        );
+        cfg.presets.insert(
+            "mock".into(),
+            ModelPreset {
+                provider: "local".into(),
+                id: "mock-upstream-id".into(),
+                context_window: Some(32_768),
+                ..ModelPreset::default()
+            },
+        );
+        cfg.roles.insert("default".into(), "mock".into());
+        let router = LlmRouter::try_new(
+            cfg,
+            HttpClient::new().expect("http"),
+            OAuthManager::default(),
+        )
+        .expect("router");
+        assert_eq!(router.capabilities(Some("mock")).context_window, 32_768);
+        // `LlmResponse::model_used` carries the upstream id; the TUI and mux events look it up.
+        assert_eq!(
+            router.capabilities(Some("mock-upstream-id")).context_window,
+            32_768
+        );
+        assert_eq!(
+            router.capabilities(Some("unknown-model")).context_window,
+            200_000
+        );
+    }
 }

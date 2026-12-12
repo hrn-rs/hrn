@@ -468,8 +468,14 @@ impl LlmProvider for LlmRouter {
     }
 
     fn capabilities(&self, model: Option<&str>) -> ProviderCapabilities {
-        let alias = crate::candidates::resolve_alias(&self.config, model).ok();
-        let preset = alias.as_deref().and_then(|a| self.config.presets.get(a));
+        // Providers report `model_used` as the upstream id, which is not an alias selector.
+        let preset = crate::candidates::resolve_alias(&self.config, model)
+            .ok()
+            .and_then(|a| self.config.presets.get(&a))
+            .or_else(|| {
+                let id = model?;
+                self.config.presets.values().find(|p| p.id == id)
+            });
         let prov = preset.and_then(|p| self.config.providers.get(&p.provider));
         let base_window = preset.and_then(|p| p.context_window).unwrap_or(200_000);
         let max_window = preset.and_then(|p| p.max_context_window);
