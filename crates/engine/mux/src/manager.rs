@@ -9513,6 +9513,7 @@ Do you want to proceed?\n\
                 text: String::new(),
                 usage: None,
                 context_window: None,
+                context_used: None,
             },
             replaying: false,
         });
@@ -9720,6 +9721,7 @@ Do you want to proceed?\n\
                 text: String::new(),
                 usage: None,
                 context_window: None,
+                context_used: None,
             },
         );
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -9796,6 +9798,137 @@ Do you want to proceed?\n\
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(runtime.tracked_tool_timer_count(), 256);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn structured_turn_done_takes_context_used_from_last_llm_call_of_turn() {
+        let (mgr, base) = make_test_manager("structured-context-used", MuxConfigDto::default());
+        let work_dir = base.join("work");
+        let (_mock, tx) = insert_mock_structured_tab(&mgr, "tab_0", 0, TabRole::Session, &work_dir);
+        let handle = MuxBackendHandle(Arc::clone(&mgr));
+        let llm = |context_used: Option<u64>| TabEvent::LlmCall {
+            model: "gpt-5".to_owned(),
+            first_token_ms: None,
+            duration_ms: 1,
+            finish_reason: hrn_kernel::FinishReason::Stop,
+            usage: None,
+            context_window: Some(128_000),
+            context_used,
+        };
+        let start = || TabEvent::TurnStart {
+            turn_id: "turn-1".to_owned(),
+            user_text: "go".to_owned(),
+            client_msg_id: None,
+        };
+        let done = |context_used: Option<u64>| TabEvent::TurnDone {
+            turn_id: "turn-1".to_owned(),
+            model: Some("gpt-5".to_owned()),
+            text: String::new(),
+            usage: None,
+            context_window: None,
+            context_used,
+        };
+        send_mock_event(&tx, start());
+        send_mock_event(&tx, llm(Some(10_000)));
+        send_mock_event(&tx, llm(Some(12_000)));
+        send_mock_event(&tx, llm(None));
+        send_mock_event(&tx, done(None));
+        send_mock_event(&tx, start());
+        send_mock_event(&tx, done(None));
+        send_mock_event(&tx, start());
+        send_mock_event(&tx, llm(Some(5)));
+        send_mock_event(&tx, done(Some(7)));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let replay = loop {
+            let replay = handle
+                .subscribe_tab_events("tab_0".to_owned(), 0)
+                .await
+                .expect("subscribe")
+                .replay;
+            if replay.len() >= 10 {
+                break replay;
+            }
+            assert!(Instant::now() < deadline, "timed out: {replay:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let used: Vec<Option<u64>> = replay
+            .iter()
+            .filter_map(|env| match &env.event {
+                TabEvent::TurnDone { context_used, .. } => Some(*context_used),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(used, [Some(12_000), None, Some(7)]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn structured_tab_fills_missing_context_window_from_reported_then_table() {
+        let (mgr, base) = make_test_manager("structured-context-window", MuxConfigDto::default());
+        let work_dir = base.join("work");
+        let (_mock, tx) = insert_mock_structured_tab(&mgr, "tab_0", 0, TabRole::Session, &work_dir);
+        let handle = MuxBackendHandle(Arc::clone(&mgr));
+        let llm = |model: &str, context_window: Option<u64>| TabEvent::LlmCall {
+            model: model.to_owned(),
+            first_token_ms: None,
+            duration_ms: 1,
+            finish_reason: hrn_kernel::FinishReason::Stop,
+            usage: None,
+            context_window,
+            context_used: None,
+        };
+        let done = |model: Option<&str>| TabEvent::TurnDone {
+            turn_id: "turn-1".to_owned(),
+            model: model.map(str::to_owned),
+            text: String::new(),
+            usage: None,
+            context_window: None,
+            context_used: None,
+        };
+        send_mock_event(&tx, llm("gpt-5", Some(128_000)));
+        send_mock_event(&tx, llm("gpt-5", None));
+        send_mock_event(&tx, done(Some("gpt-5")));
+        send_mock_event(&tx, done(Some("gemini-3-pro")));
+        send_mock_event(&tx, done(None));
+        send_mock_event(&tx, llm("claude-opus-4-6[1m]", None));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let replay = loop {
+            let replay = handle
+                .subscribe_tab_events("tab_0".to_owned(), 0)
+                .await
+                .expect("subscribe")
+                .replay;
+            if replay.len() >= 6 {
+                break replay;
+            }
+            assert!(Instant::now() < deadline, "timed out: {replay:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let windows: Vec<Option<u64>> = replay
+            .iter()
+            .map(|env| match &env.event {
+                TabEvent::LlmCall { context_window, .. }
+                | TabEvent::TurnDone { context_window, .. } => *context_window,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        // done(None) resolves to the session model `mock-model`, which no table knows.
+        assert_eq!(
+            windows,
+            [
+                Some(128_000),
+                Some(128_000),
+                Some(128_000),
+                Some(1_048_576),
+                None,
+                Some(1_000_000)
+            ]
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

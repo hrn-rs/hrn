@@ -1189,6 +1189,7 @@ async fn tab_events_sse_replay_dedup_and_ephemeral_deltas() {
             text: "hi".to_owned(),
             usage: None,
             context_window: None,
+            context_used: None,
         },
     });
 

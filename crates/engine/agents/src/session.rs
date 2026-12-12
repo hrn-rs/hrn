@@ -3,7 +3,7 @@
 use crate::diff::{path_from_diff_header, synth_unified_diff};
 use hrn_edge_ipc::{
     BackendCaps, DiffState, StructuredProtocol, TabEvent, TabSessionActionRequest, TabStatus,
-    ToolStatus,
+    ToolStatus, model_context_window,
 };
 use hrn_kernel::{
     ApprovalDecision, BoxFuture, FinishReason, Result, TodoItem, TodoPhase, TodoStatus, Usage,
@@ -477,7 +477,15 @@ fn parse_hrn_llm_call_update(update: &serde_json::Map<String, Value>) -> Option<
     let usage = update
         .get("usage")
         .and_then(|v| serde_json::from_value::<Usage>(v.clone()).ok());
-    let context_window = update.get("contextWindow").and_then(Value::as_u64);
+    let context_window = update
+        .get("contextWindow")
+        .and_then(Value::as_u64)
+        .or_else(|| model_context_window(&model));
+    // One `_hrn_llm_call` is one request, and `Usage.prompt_tokens` includes cached tokens.
+    let context_used = update
+        .get("contextUsed")
+        .and_then(Value::as_u64)
+        .or_else(|| usage.as_ref().map(|u| u.prompt_tokens));
     Some(TabEvent::LlmCall {
         model,
         first_token_ms,
@@ -485,6 +493,7 @@ fn parse_hrn_llm_call_update(update: &serde_json::Map<String, Value>) -> Option<
         finish_reason,
         usage,
         context_window,
+        context_used,
     })
 }
 
@@ -772,5 +781,56 @@ mod tests {
         }));
         assert_eq!(chunk.events.len(), 1);
         assert!(matches!(&chunk.events[0], TabEvent::ToolDelta { delta, .. } if delta == "line\n"));
+    }
+
+    #[test]
+    fn acp_llm_call_context_window_reported_then_table() {
+        let window = |update: Value| match map_acp_session_update(&json!({ "update": update }))
+            .events
+            .pop()
+        {
+            Some(TabEvent::LlmCall { context_window, .. }) => context_window,
+            other => panic!("expected LlmCall, got {other:?}"),
+        };
+        assert_eq!(
+            window(
+                json!({ "sessionUpdate": "_hrn_llm_call", "model": "gpt-5", "contextWindow": 128_000 })
+            ),
+            Some(128_000)
+        );
+        assert_eq!(
+            window(json!({ "sessionUpdate": "_hrn_llm_call", "model": "gemini-3-pro" })),
+            Some(1_048_576)
+        );
+        assert_eq!(
+            window(json!({ "sessionUpdate": "_hrn_llm_call", "model": "gpt-5" })),
+            None
+        );
+    }
+
+    #[test]
+    fn acp_llm_call_context_used_is_request_prompt_tokens() {
+        let mapped = map_acp_session_update(&json!({ "update": {
+            "sessionUpdate": "_hrn_llm_call", "model": "gpt-5",
+            "usage": { "prompt_tokens": 12_345, "completion_tokens": 10, "total_tokens": 12_355,
+                       "cache_read_tokens": 12_000 }
+        }}));
+        assert!(matches!(
+            mapped.events.as_slice(),
+            [TabEvent::LlmCall {
+                context_used: Some(12_345),
+                ..
+            }]
+        ));
+        let no_usage = map_acp_session_update(&json!({ "update": {
+            "sessionUpdate": "_hrn_llm_call", "model": "gpt-5"
+        }}));
+        assert!(matches!(
+            no_usage.events.as_slice(),
+            [TabEvent::LlmCall {
+                context_used: None,
+                ..
+            }]
+        ));
     }
 }

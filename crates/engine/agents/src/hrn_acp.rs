@@ -12,7 +12,7 @@ use crate::session::{
 use crate::supervise::StderrRing;
 use hrn_edge_ipc::{
     BackendCaps, DiagnosticSeverity, StructuredProtocol, TabEvent, TabSessionActionKind,
-    TabSessionActionRequest, TabStatus,
+    TabSessionActionRequest, TabStatus, model_context_window,
 };
 use hrn_edge_proc::ProcessJob;
 use hrn_edge_rt::lock_unpoisoned;
@@ -52,6 +52,8 @@ struct HrnAcpInner {
     client: Arc<AcpSessionClient>,
     session_id: Mutex<String>,
     model: Mutex<Option<String>>,
+    context_window: Mutex<Option<u64>>,
+    context_used: Mutex<Option<u64>>,
     caps: Mutex<BackendCaps>,
     active_turn_id: Mutex<Option<String>>,
     replaying: AtomicBool,
@@ -103,6 +105,8 @@ impl HrnAcpSession {
             client: Arc::clone(&client),
             session_id: Mutex::new(String::new()),
             model: Mutex::new(cfg.model.clone()),
+            context_window: Mutex::new(None),
+            context_used: Mutex::new(None),
             caps: Mutex::new(backend_caps.clone()),
             active_turn_id: Mutex::new(None),
             replaying: AtomicBool::new(false),
@@ -251,6 +255,19 @@ async fn run_hrn_event_pump(
                     let replaying = inner.replaying.load(Ordering::Acquire);
                     let turn_id = lock_unpoisoned(&inner.active_turn_id).clone();
                     for event in mapped.events {
+                        if let TabEvent::LlmCall {
+                            context_window,
+                            context_used,
+                            ..
+                        } = &event
+                        {
+                            if context_window.is_some() {
+                                *lock_unpoisoned(&inner.context_window) = *context_window;
+                            }
+                            if context_used.is_some() {
+                                *lock_unpoisoned(&inner.context_used) = *context_used;
+                            }
+                        }
                         let _ = inner.updates_tx.send(AgentSessionUpdate::Event {
                             turn_id: turn_id.clone(),
                             step_id: None,
@@ -428,10 +445,12 @@ impl AgentSession for HrnAcpSession {
                             sub_id: None,
                             event: TabEvent::TurnDone {
                                 turn_id,
+                                context_window: lock_unpoisoned(&done_inner.context_window)
+                                    .or_else(|| model.as_deref().and_then(model_context_window)),
                                 model,
                                 text: String::new(),
                                 usage: None,
-                                context_window: None,
+                                context_used: *lock_unpoisoned(&done_inner.context_used),
                             },
                             replaying: false,
                         });

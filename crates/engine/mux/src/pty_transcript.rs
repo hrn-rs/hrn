@@ -8,7 +8,9 @@
 
 use crate::event_store::{TabEventStore, TranscriptCursor, TranscriptEntry, apply_artifact_spills};
 use hrn_agents::parse_claude_todo_write;
-use hrn_edge_ipc::{AgentDriverKind, DiagnosticSeverity, TabEvent, TabEventEnvelope};
+use hrn_edge_ipc::{
+    AgentDriverKind, DiagnosticSeverity, TabEvent, TabEventEnvelope, launch_aware_context_window,
+};
 use hrn_edge_store::{
     JsonlTailer, TailEvent, TailEventKind, TailSource, TranscriptTailParser, parse_timestamp_ms,
 };
@@ -139,6 +141,7 @@ fn diagnostic(severity: DiagnosticSeverity, message: String) -> TabEvent {
 pub(crate) struct TranscriptMapper {
     parser: TranscriptTailParser,
     state: MapperState,
+    launch_model: Option<String>,
 }
 
 impl TranscriptMapper {
@@ -146,7 +149,13 @@ impl TranscriptMapper {
         Self {
             parser: TranscriptTailParser::new(source),
             state: serde_json::from_str(state_json).unwrap_or_default(),
+            launch_model: None,
         }
+    }
+
+    pub(crate) fn with_launch_model(mut self, launch_model: Option<String>) -> Self {
+        self.launch_model = launch_model;
+        self
     }
 
     pub(crate) fn state_json(&self) -> String {
@@ -553,14 +562,23 @@ impl TranscriptMapper {
         }
         self.state.turn_open = false;
         let turn_id = self.state.turn_id.clone().unwrap_or_default();
+        let usage = self.state.usage.take();
+        // Transcript usage is per message, so the last sample is the last request's prompt.
+        let context_used = usage.as_ref().map(|u| u.prompt_tokens);
+        let context_window = launch_aware_context_window(
+            self.state.model.as_deref(),
+            self.launch_model.as_deref(),
+            context_used.unwrap_or(0),
+        );
         out.push((
             Some(turn_id.clone()),
             TabEvent::TurnDone {
                 turn_id,
                 model: self.state.model.clone(),
                 text: std::mem::take(&mut self.state.last_text),
-                usage: self.state.usage.take(),
-                context_window: None,
+                usage,
+                context_window,
+                context_used,
             },
         ));
     }
@@ -600,6 +618,9 @@ pub(crate) struct TailTarget {
     pub(crate) path: PathBuf,
     pub(crate) generation: u64,
     pub(crate) artifacts_dir: PathBuf,
+    /// Model the tab was launched with (`--model`), if any.
+    pub(crate) launch_model: Option<String>,
+    pub(crate) cwd: PathBuf,
 }
 
 /// In-memory tail state for one tab (rebuilt from the persisted cursor when absent).
@@ -650,7 +671,8 @@ impl TabTranscriptTail {
             path: target.path.clone(),
             generation: target.generation,
             tailer: JsonlTailer::with_offset(target.path.clone(), offset),
-            mapper: TranscriptMapper::new(target.source, &state_json),
+            mapper: TranscriptMapper::new(target.source, &state_json)
+                .with_launch_model(launch_model_for(target)),
         };
         if fresh {
             store.commit_transcript_batch(&target.tab_id, skipped_note, &tail.cursor())?;
@@ -690,6 +712,14 @@ fn bounded_import_start(path: &std::path::Path, max_bytes: u64) -> (u64, u64) {
         probe_from + u64::try_from(pos).unwrap_or(max_bytes) + 1
     });
     (start, start)
+}
+
+fn launch_model_for(target: &TailTarget) -> Option<String> {
+    target.launch_model.clone().or_else(|| {
+        (target.source == TailSource::Claude)
+            .then(|| crate::drivers::claude_settings_model(&target.cwd))
+            .flatten()
+    })
 }
 
 /// Run one blocking poll for `target`, committing newly mapped events and returning them for
@@ -848,6 +878,8 @@ mod tests {
             path: dir.join(file),
             generation,
             artifacts_dir: dir.join("artifacts"),
+            launch_model: None,
+            cwd: dir.to_path_buf(),
         }
     }
 
@@ -905,15 +937,96 @@ mod tests {
                 text,
                 model,
                 usage,
-                ..
+                context_window,
+                context_used,
             } => {
                 assert_eq!(turn_id, "u1");
                 assert_eq!(text, "Fixed.");
                 assert_eq!(model.as_deref(), Some("claude-opus-5-5"));
                 assert!(usage.is_some());
+                assert_eq!(*context_window, Some(200_000));
+                assert_eq!(*context_used, Some(10));
             }
             other => panic!("expected TurnDone, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn turn_done_context_window_uses_last_message_usage_and_model() {
+        let big = json!({
+            "type": "assistant", "uuid": "a1", "timestamp": "2026-01-01T00:00:01.000Z",
+            "message": {
+                "role": "assistant", "model": "claude-opus-5-5",
+                "content": [{"type": "text", "text": "done"}],
+                "usage": {"input_tokens": 5, "cache_read_input_tokens": 240_000,
+                          "cache_creation_input_tokens": 1_000, "output_tokens": 50}
+            }
+        })
+        .to_string();
+        let lines = [
+            user("u1", "2026-01-01T00:00:00.000Z", "go"),
+            big,
+            json!({"type": "system", "subtype": "turn_duration", "uuid": "sys1"}).to_string(),
+        ];
+        let mut mapper = TranscriptMapper::new(TailSource::Claude, "");
+        let done = lines
+            .iter()
+            .filter_map(|l| mapper.map_line(l))
+            .flat_map(|e| e.events)
+            .find_map(|(_, e)| match e {
+                TabEvent::TurnDone {
+                    usage,
+                    context_window,
+                    ..
+                } => Some((usage, context_window)),
+                _ => None,
+            })
+            .expect("turn_done");
+        let usage = done.0.expect("usage");
+        assert_eq!(usage.prompt_tokens, 241_005);
+        assert_eq!(done.1, Some(1_000_000));
+    }
+
+    #[test]
+    fn turn_done_context_used_is_last_message_and_launch_1m_applies_immediately() {
+        let msg = |uuid: &str, input: u64, read: u64| {
+            json!({
+                "type": "assistant", "uuid": uuid, "timestamp": "2026-01-01T00:00:01.000Z",
+                "message": {
+                    "role": "assistant", "model": "claude-opus-4-6",
+                    "content": [{"type": "text", "text": "x"}],
+                    "usage": {"input_tokens": input, "cache_read_input_tokens": read,
+                              "output_tokens": 3}
+                }
+            })
+            .to_string()
+        };
+        let lines = [
+            user("u1", "2026-01-01T00:00:00.000Z", "go"),
+            msg("a1", 4, 30_000),
+            msg("a2", 6, 31_000),
+            json!({"type": "system", "subtype": "turn_duration", "uuid": "sys1"}).to_string(),
+        ];
+        let run = |launch: Option<&str>| {
+            let mut mapper = TranscriptMapper::new(TailSource::Claude, "")
+                .with_launch_model(launch.map(str::to_owned));
+            lines
+                .iter()
+                .filter_map(|l| mapper.map_line(l))
+                .flat_map(|e| e.events)
+                .find_map(|(_, e)| match e {
+                    TabEvent::TurnDone {
+                        context_used,
+                        context_window,
+                        ..
+                    } => Some((context_used, context_window)),
+                    _ => None,
+                })
+                .expect("turn_done")
+        };
+        assert_eq!(run(None), (Some(31_006), Some(200_000)));
+        assert_eq!(run(Some("opus[1m]")), (Some(31_006), Some(1_000_000)));
+        assert_eq!(run(Some("haiku[1m]")), (Some(31_006), Some(200_000)));
     }
 
     #[test]

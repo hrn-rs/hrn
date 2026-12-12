@@ -47,6 +47,8 @@ pub(crate) struct StructuredTabRuntime {
     pub(crate) pending_asks: Mutex<HashMap<String, AskRequest>>,
     pub(crate) seen_client_msg_ids: Mutex<VecDeque<String>>,
     tool_started_at: Mutex<HashMap<String, Instant>>,
+    last_context_window: Mutex<Option<(Option<String>, u64)>>,
+    turn_context_used: Mutex<Option<u64>>,
 }
 
 impl StructuredTabRuntime {
@@ -63,6 +65,8 @@ impl StructuredTabRuntime {
             pending_asks: Mutex::new(HashMap::new()),
             seen_client_msg_ids: Mutex::new(VecDeque::new()),
             tool_started_at: Mutex::new(HashMap::new()),
+            last_context_window: Mutex::new(None),
+            turn_context_used: Mutex::new(None),
         }
     }
 
@@ -179,8 +183,35 @@ impl StructuredTabRuntime {
                         .map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX));
                 }
             }
-            TabEvent::TurnDone { .. } | TabEvent::TurnError { .. } => {
+            TabEvent::TurnError { .. } => {
                 lock_unpoisoned(&self.tool_started_at).clear();
+            }
+            TabEvent::TurnStart { .. } => {
+                *lock_unpoisoned(&self.turn_context_used) = None;
+            }
+            TabEvent::LlmCall {
+                model,
+                context_window,
+                context_used,
+                ..
+            } => {
+                if context_used.is_some() {
+                    *lock_unpoisoned(&self.turn_context_used) = *context_used;
+                }
+                self.fill_context_window(Some(model.as_str()), context_window);
+            }
+            TabEvent::TurnDone {
+                model,
+                context_window,
+                context_used,
+                ..
+            } => {
+                lock_unpoisoned(&self.tool_started_at).clear();
+                let last = lock_unpoisoned(&self.turn_context_used).take();
+                if context_used.is_none() {
+                    *context_used = last;
+                }
+                self.fill_context_window(model.as_deref(), context_window);
             }
             TabEvent::FileDiff {
                 unified_diff,
@@ -194,6 +225,30 @@ impl StructuredTabRuntime {
             }
             _ => {}
         }
+    }
+
+    /// Remember a backend-reported window, or fill a missing one from the last window reported
+    /// for the same model in this tab, then from the model table.
+    fn fill_context_window(&self, model: Option<&str>, context_window: &mut Option<u64>) {
+        let model = model
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned)
+            .or_else(|| self.session.model());
+        let mut last = lock_unpoisoned(&self.last_context_window);
+        if let Some(window) = *context_window {
+            *last = Some((model, window));
+            return;
+        }
+        *context_window = last
+            .as_ref()
+            .filter(|(seen, _)| seen.is_none() || model.is_none() || *seen == model)
+            .map(|(_, window)| *window)
+            .or_else(|| {
+                model
+                    .as_deref()
+                    .and_then(hrn_edge_ipc::model_context_window)
+            });
     }
 
     #[cfg(test)]
@@ -313,6 +368,10 @@ pub(crate) async fn spawn_structured_session(
                     model: spec.model.map(str::to_owned),
                     append_system_prompt: spec.system_prompt.map(str::to_owned),
                     resume_session_id: spec.resume_session_id.map(str::to_owned),
+                    launch_model: spec
+                        .model
+                        .map(str::to_owned)
+                        .or_else(|| crate::drivers::claude_settings_model(spec.cwd)),
                     extra_env: spec.extra_env,
                 },
                 job,
