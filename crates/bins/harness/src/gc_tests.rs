@@ -448,7 +448,11 @@ fn gc_dry_run_with_wal_without_shm_writes_nothing() {
         true,
     )
     .expect("apply gc vacuum on custom db wal");
-    assert!(applied.eligible_sessions.is_empty());
+    assert!(
+        applied.eligible_sessions.is_empty(),
+        "{:?}",
+        applied.eligible_sessions
+    );
     assert!(
         applied.vacuumed,
         "custom DB WAL bytes must trigger wal_checkpoint + VACUUM"

@@ -225,7 +225,7 @@ mod tests {
         .expect("unknown extension degrades gracefully");
         assert!(!res.supported);
         assert_eq!(res.error_count, 0);
-        assert!(res.errors.is_empty());
+        assert!(res.errors.is_empty(), "{:?}", res.errors);
     }
 
     #[tokio::test]

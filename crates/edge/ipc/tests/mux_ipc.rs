@@ -883,13 +883,8 @@ async fn mux_workspaces_and_rename_http_and_sse_roundtrip() {
         .expect("ws closed ok")
         .expect("ws closed event");
     assert!(matches!(ev4.event, MuxEvent::WorkspaceClosed { .. }));
-    assert!(
-        admin
-            .list_workspaces()
-            .await
-            .expect("list empty")
-            .is_empty()
-    );
+    let workspaces = admin.list_workspaces().await.expect("list empty");
+    assert!(workspaces.is_empty(), "{workspaces:?}");
 
     handle.shutdown().await;
 }

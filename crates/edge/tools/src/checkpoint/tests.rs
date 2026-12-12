@@ -134,7 +134,8 @@ fn the_active_checkpoint_is_per_session_and_ids_resolve_by_prefix() {
 fn reading_a_directory_without_snapshots_creates_nothing() {
     let (work, root) = dirs();
     let ckpt = Checkpoints::open(&root, &work, None, Duration::from_mins(1)).expect("open");
-    assert!(ckpt.list(None).expect("list").is_empty());
+    let listed = ckpt.list(None).expect("list");
+    assert!(listed.is_empty(), "{listed:?}");
     assert!(ckpt.find("abcd").is_err());
     assert!(!root.exists());
 }

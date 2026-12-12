@@ -207,7 +207,8 @@ mod tests {
         let mut expected = b"\x1b[1;1R".to_vec();
         expected.extend_from_slice(DA1_REPLY);
         assert_eq!(s.take_replies(), expected);
-        assert!(s.take_replies().is_empty());
+        let replies = s.take_replies();
+        assert!(replies.is_empty(), "{replies:?}");
         // Not queries: a colour, DECXCPR (`?6n`), a status report (`5n`), a secondary DA (`>c`),
         // or OSC 10/11 color queries.
         s.feed(

@@ -262,7 +262,7 @@ fn tree_user_selection_lands_on_parent_and_branch_rewinds_past_prompt() {
         .switch_head_optional(&meta.id, user_first.target_head.as_deref())
         .expect("rewind");
     assert_eq!(rewound.head_node_id, None);
-    assert!(branch.is_empty());
+    assert!(branch.is_empty(), "{branch:?}");
 }
 
 #[test]

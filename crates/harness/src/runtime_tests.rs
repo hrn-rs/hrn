@@ -784,7 +784,10 @@ fn soft_max_steps_warns_at_50_and_80_pct_and_wraps_up_cleanly() {
             .is_some_and(|n| n.contains("80%") && n.contains("Start wrapping up"))
     );
     // Final wrap-up request keeps tools intact (cache + Anthropic compat) and attaches wrap notice.
-    assert!(!reqs[5].tools.is_empty());
+    assert!(
+        !reqs[5].tools.is_empty(),
+        "wrap-up request dropped its tools"
+    );
     assert!(
         reqs[5]
             .messages

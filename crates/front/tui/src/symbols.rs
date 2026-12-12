@@ -176,9 +176,9 @@ mod tests {
         let parsed: SymbolCatalog = toml::from_str(SYMBOLS_TOML).expect("valid symbols.toml");
         assert_eq!(parsed.unicode.brand, "hrn");
         assert_eq!(parsed.unicode.thinking.len(), 8);
-        assert!(!parsed.unicode.spinner.is_empty());
-        assert!(!parsed.nerd.spinner.is_empty());
-        assert!(!parsed.ascii.spinner.is_empty());
+        assert!(!parsed.unicode.spinner.is_empty(), "unicode spinner");
+        assert!(!parsed.nerd.spinner.is_empty(), "nerd spinner");
+        assert!(!parsed.ascii.spinner.is_empty(), "ascii spinner");
     }
 
     #[test]

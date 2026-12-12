@@ -60,7 +60,7 @@ mod tests {
                 task: "test it".into(),
             },
         );
-        assert!(errors.is_empty());
+        assert!(errors.is_empty(), "{errors:?}");
         let active: Vec<&str> = next
             .iter()
             .flat_map(|p| &p.tasks)
@@ -104,7 +104,7 @@ mod tests {
                 items: vec!["ship it".into()],
             },
         );
-        assert!(errors.is_empty());
+        assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(next[1].tasks.last().unwrap().content, "ship it");
         assert_eq!(next[1].tasks.last().unwrap().status, TodoStatus::Pending);
         let (dup, errors) = apply(

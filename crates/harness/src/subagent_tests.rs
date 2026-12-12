@@ -486,7 +486,11 @@ fn prepare_subagent_batch_validates_flat_and_batch_specs() {
     assert_eq!(flat.items.len(), 1);
     assert_eq!(flat.items[0].name.as_deref(), Some("solo"));
     assert_eq!(flat.items[0].profile.name, "scout");
-    assert!(flat.items[0].warnings.is_empty());
+    assert!(
+        flat.items[0].warnings.is_empty(),
+        "{:?}",
+        flat.items[0].warnings
+    );
 
     let batch = prepare_subagent_batch_for_cwd(
         &f.rt,

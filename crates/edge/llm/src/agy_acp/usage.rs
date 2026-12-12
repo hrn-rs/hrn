@@ -223,7 +223,7 @@ mod tests {
         let err_status =
             parse_agy_usage_json(r#"{"status":"ERROR","response":"Not authenticated"}"#, now)?;
         assert_eq!(err_status.problem.as_deref(), Some("Not authenticated"));
-        assert!(err_status.windows.is_empty());
+        assert!(err_status.windows.is_empty(), "{:?}", err_status.windows);
 
         assert!(parse_agy_usage_json("{not json", now).is_err());
         Ok(())

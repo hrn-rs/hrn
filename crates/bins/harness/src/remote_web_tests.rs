@@ -141,7 +141,7 @@ fn build_display_urls_prefers_public_url_and_preserves_explicit_bind() {
     let explicit = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)), 8788);
     let (primary_ex, alts_ex) = build_display_urls(explicit, None, "pair=xyz");
     assert_eq!(primary_ex, "http://198.51.100.2:8788/#pair=xyz");
-    assert!(alts_ex.is_empty());
+    assert!(alts_ex.is_empty(), "{alts_ex:?}");
 
     let (primary_unspec, _) = build_display_urls(unspecified, None, "pair=lan");
     assert!(primary_unspec.starts_with("http://"));

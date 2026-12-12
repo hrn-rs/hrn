@@ -137,7 +137,8 @@ mod tests {
         ]);
         let ids: Vec<_> = table.in_root("r").into_iter().map(|e| e.id).collect();
         assert_eq!(ids, ["early", "late"]);
-        assert!(table.in_root("other").is_empty());
+        let other = table.in_root("other");
+        assert!(other.is_empty(), "{other:?}");
         assert_eq!(table.owned("o").len(), 2);
         assert_eq!(table.running_ids("r"), ["late"]);
         assert_eq!(

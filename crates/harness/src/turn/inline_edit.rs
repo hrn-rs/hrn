@@ -218,7 +218,8 @@ mod tests {
             format!("c{n}")
         };
         let prose = "I will update `[src/lib.rs#1A2B]` in a moment, no patch yet.";
-        assert!(recover_calls(prose, &[hashline_spec()], &mut id).is_empty());
+        let calls = recover_calls(prose, &[hashline_spec()], &mut id);
+        assert!(calls.is_empty(), "{calls:?}");
 
         let hashline_msg =
             "Applying change:\n```\n[src/lib.rs#1A2B]\nPUT 2.=2:\n+let x = 2;\n```\n";
@@ -239,6 +240,7 @@ mod tests {
         assert_eq!(parsed_rep["path"], "a.rs");
 
         // When edit tool is absent (e.g. Plan mode or mode = none), nothing is recovered.
-        assert!(recover_calls(hashline_msg, &[], &mut id).is_empty());
+        let calls = recover_calls(hashline_msg, &[], &mut id);
+        assert!(calls.is_empty(), "{calls:?}");
     }
 }

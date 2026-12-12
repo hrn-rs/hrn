@@ -315,6 +315,6 @@ mod tests {
         let legacy = r#"{"pid":7,"addr":"127.0.0.1:4321","token":"abc","host_key":"SHA256:00","started_at_ms":1}"#;
         let parsed: RunFile = serde_json::from_str(legacy).expect("parse legacy run file");
         assert_eq!(parsed.protocol_version, crate::IPC_PROTOCOL_VERSION);
-        assert!(parsed.capabilities.is_empty());
+        assert!(parsed.capabilities.is_empty(), "{:?}", parsed.capabilities);
     }
 }

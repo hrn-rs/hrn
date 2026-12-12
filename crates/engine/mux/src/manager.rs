@@ -9094,7 +9094,7 @@ Do you want to proceed?\n\
             )
             .await
             .expect("sub_wait with u64::MAX");
-        assert!(subs.is_empty());
+        assert!(subs.is_empty(), "{subs:?}");
 
         // `wait_tabs_inner` with `timeout_secs = Some(u64::MAX)` must not overflow/panic.
         let wait_res = mgr
@@ -10108,7 +10108,11 @@ Do you want to proceed?\n\
             TabStatus::Working,
             "hook must not clobber structured status"
         );
-        assert!(outcome.tab.chat_history.is_empty());
+        assert!(
+            outcome.tab.chat_history.is_empty(),
+            "{:?}",
+            outcome.tab.chat_history
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

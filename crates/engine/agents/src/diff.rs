@@ -79,7 +79,8 @@ mod tests {
         let created = synth_unified_diff("src/a.rs", "", "fn a() {}\n");
         assert!(created.starts_with("--- /dev/null\n+++ b/src/a.rs\n"));
         assert!(created.contains("+fn a() {}"));
-        assert!(synth_unified_diff("x", "same\n", "same\n").is_empty());
+        let diff = synth_unified_diff("x", "same\n", "same\n");
+        assert!(diff.is_empty(), "{diff:?}");
     }
 
     #[test]

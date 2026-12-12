@@ -132,10 +132,7 @@ mod tests {
         assert!(is_challenge(200, "<div class=\"anomaly-modal\">"));
         assert!(is_challenge(202, ""));
         assert!(parse("<html>weird</html>", 5).is_err());
-        assert!(
-            parse("<div class=\"no-results\">No results.</div>", 5)
-                .expect("empty")
-                .is_empty()
-        );
+        let hits = parse("<div class=\"no-results\">No results.</div>", 5).expect("empty");
+        assert!(hits.is_empty(), "{hits:?}");
     }
 }

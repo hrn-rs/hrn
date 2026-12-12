@@ -244,7 +244,7 @@ mod tests {
             .subscribe_tab_events("tab_5".to_owned(), 0)
             .await
             .expect("subscribe");
-        assert!(att.replay.is_empty());
+        assert!(att.replay.is_empty(), "{:?}", att.replay);
         mgr.ensure_transcript_tailer();
 
         let first = next_durable(&mut att.live_rx).await;

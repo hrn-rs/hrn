@@ -293,7 +293,8 @@ fn deleting_a_session_removes_its_usage() {
         .lock()
         .execute("DELETE FROM sessions WHERE id = 's'", [])
         .expect("delete");
-    assert!(store.usage_report().expect("report").is_empty());
+    let report = store.usage_report().expect("report");
+    assert!(report.is_empty(), "{report:?}");
 }
 
 #[test]
@@ -340,9 +341,12 @@ fn pinned_sessions_lead_the_list_and_deleting_takes_children_nodes_and_pins_alon
     assert_eq!(store.delete_session("old").ok(), Some(true));
     assert_eq!(store.delete_session("old").ok(), Some(false));
     assert!(store.get_session("child").ok().flatten().is_none());
-    assert!(store.load_tree("old").unwrap_or_default().is_empty());
-    assert!(store.load_tree("child").unwrap_or_default().is_empty());
-    assert!(store.pinned_sessions().unwrap_or_default().is_empty());
+    let old_tree = store.load_tree("old").unwrap_or_default();
+    assert!(old_tree.is_empty(), "{old_tree:?}");
+    let child_tree = store.load_tree("child").unwrap_or_default();
+    assert!(child_tree.is_empty(), "{child_tree:?}");
+    let pinned = store.pinned_sessions().unwrap_or_default();
+    assert!(pinned.is_empty(), "{pinned:?}");
     assert_eq!(ids(&store), ["new", "mid"]);
 }
 
@@ -561,7 +565,8 @@ fn v4_tables_roundtrip_and_cascade_on_session_delete() {
         vec![grant, dir_grant]
     );
     store.clear_approval_grants().expect("clear grants");
-    assert!(store.list_approval_grants().expect("empty").is_empty());
+    let grants = store.list_approval_grants().expect("empty");
+    assert!(grants.is_empty(), "{grants:?}");
 
     let trace = TraceRecord {
         session_id: "s1".into(),
@@ -575,6 +580,8 @@ fn v4_tables_roundtrip_and_cascade_on_session_delete() {
     assert_eq!(store.list_traces("s1").expect("traces"), vec![trace]);
 
     store.delete_session("s1").expect("delete");
-    assert!(store.get_btw_topics("s1").expect("cascaded btw").is_empty());
-    assert!(store.list_traces("s1").expect("cascaded traces").is_empty());
+    let topics = store.get_btw_topics("s1").expect("cascaded btw");
+    assert!(topics.is_empty(), "{topics:?}");
+    let traces = store.list_traces("s1").expect("cascaded traces");
+    assert!(traces.is_empty(), "{traces:?}");
 }

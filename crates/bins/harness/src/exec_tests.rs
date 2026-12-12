@@ -178,7 +178,8 @@ fn tool_scope_filters_read_only_allowlist_and_no_tools() {
         &parse_exec(&["hrn", "exec", "--no-tools", "hi"]),
         &cwd,
     );
-    assert!(rt.tools().names().is_empty());
+    let names = rt.tools().names();
+    assert!(names.is_empty(), "{names:?}");
 
     let rt = apply_tool_scope(
         sample_runtime(Arc::clone(&store)),
