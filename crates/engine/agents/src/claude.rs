@@ -11,13 +11,14 @@
 //! - `cli_session_id` is refreshed from every `system/init` (and `result`) message, including
 //!   after `--resume`.
 
+use crate::diff::{render_structured_patch, synth_unified_diff};
 use crate::env::apply_sanitized_worker_env;
 use crate::rpc::read_ndjson_line;
 use crate::session::{AgentSession, AgentSessionUpdate};
 use crate::supervise::StderrRing;
 use hrn_edge_ipc::{
-    BackendCaps, DiagnosticSeverity, StructuredProtocol, TabEvent, TabSessionActionRequest,
-    TabStatus,
+    BackendCaps, DiagnosticSeverity, DiffState, StructuredProtocol, TabEvent,
+    TabSessionActionRequest, TabStatus, ToolStatus,
 };
 use hrn_edge_proc::{ProcessJob, query_child_rss_bytes};
 use hrn_edge_rt::lock_unpoisoned;
@@ -124,6 +125,7 @@ struct ClaudeInner {
     pending_approvals: Mutex<HashMap<String, PendingClaudeApproval>>,
     seen_tool_use_ids: Mutex<HashSet<String>>,
     tool_names: Mutex<HashMap<String, String>>,
+    edit_inputs: Mutex<HashMap<String, Value>>,
     stderr_ring: Mutex<StderrRing>,
     updates_tx: mpsc::UnboundedSender<AgentSessionUpdate>,
 }
@@ -198,6 +200,7 @@ impl ClaudeStreamJsonSession {
             pending_approvals: Mutex::new(HashMap::new()),
             seen_tool_use_ids: Mutex::new(HashSet::new()),
             tool_names: Mutex::new(HashMap::new()),
+            edit_inputs: Mutex::new(HashMap::new()),
             stderr_ring: Mutex::new(StderrRing::new(STDERR_RING_LINES, STDERR_LINE_CHARS)),
             updates_tx,
         });
@@ -592,6 +595,9 @@ fn handle_assistant_message(inner: &ClaudeInner, msg: &Value) {
             .to_owned();
         let args = block.get("input").cloned().unwrap_or_else(|| json!({}));
         lock_unpoisoned(&inner.tool_names).insert(call_id.clone(), name.clone());
+        if is_claude_edit_tool(&name) {
+            lock_unpoisoned(&inner.edit_inputs).insert(call_id.clone(), args.clone());
+        }
         if name == "TodoWrite"
             && let Some(phases) = parse_claude_todo_write(&args)
         {
@@ -601,9 +607,19 @@ fn handle_assistant_message(inner: &ClaudeInner, msg: &Value) {
             inner,
             None,
             TabEvent::ToolStart {
-                call_id,
+                call_id: call_id.clone(),
                 name,
                 arguments: args.to_string(),
+            },
+        );
+        emit_claude_event(
+            inner,
+            None,
+            TabEvent::ToolUpdate {
+                call_id,
+                status: ToolStatus::Running,
+                title: None,
+                kind: None,
             },
         );
     }
@@ -617,6 +633,15 @@ fn handle_user_message(inner: &ClaudeInner, msg: &Value) {
     else {
         return;
     };
+    // `tool_use_result` is per message, so it is only attributable when one result is present.
+    let tool_results = content
+        .iter()
+        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+        .count();
+    let tool_use_result = msg
+        .get("tool_use_result")
+        .or_else(|| msg.get("toolUseResult"))
+        .filter(|r| r.is_object() && tool_results == 1);
     for block in content {
         if block.get("type").and_then(Value::as_str) != Some("tool_result") {
             continue;
@@ -637,6 +662,12 @@ fn handle_user_message(inner: &ClaudeInner, msg: &Value) {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let output = extract_tool_result_text(block.get("content"));
+        let edit_input = lock_unpoisoned(&inner.edit_inputs).remove(&call_id);
+        if let Some(input) = edit_input
+            && let Some(diff) = claude_file_diff(&call_id, &name, &input, tool_use_result, is_error)
+        {
+            emit_claude_event(inner, None, diff);
+        }
         emit_claude_event(
             inner,
             None,
@@ -683,6 +714,7 @@ fn handle_result_message(inner: &ClaudeInner, msg: &Value) {
         .unwrap_or_else(|| "turn".to_owned());
     lock_unpoisoned(&inner.seen_tool_use_ids).clear();
     lock_unpoisoned(&inner.tool_names).clear();
+    lock_unpoisoned(&inner.edit_inputs).clear();
 
     let model = lock_unpoisoned(&inner.model).clone();
     let usage = parse_claude_usage(msg);
@@ -806,6 +838,124 @@ fn extract_tool_result_text(content: Option<&Value>) -> String {
             .join("\n"),
         Some(other) => other.to_string(),
         None => String::new(),
+    }
+}
+
+fn is_claude_edit_tool(name: &str) -> bool {
+    matches!(name, "Edit" | "MultiEdit" | "Write")
+}
+
+/// Build a [`TabEvent::FileDiff`] for a finished Claude `Edit` / `MultiEdit` / `Write` call,
+/// preferring `tool_use_result.structuredPatch` and synthesizing from the tool input otherwise.
+fn claude_file_diff(
+    call_id: &str,
+    name: &str,
+    input: &Value,
+    result: Option<&Value>,
+    is_error: bool,
+) -> Option<TabEvent> {
+    let path = result
+        .and_then(|r| r.get("filePath"))
+        .or_else(|| input.get("file_path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|p| !p.is_empty())?;
+    let original = result
+        .and_then(|r| {
+            r.get("originalFile")
+                .or_else(|| r.get("originalFileContents"))
+        })
+        .and_then(Value::as_str);
+    let unified_diff = result
+        .and_then(|r| r.get("structuredPatch"))
+        .and_then(Value::as_array)
+        .and_then(|hunks| render_structured_patch(path, hunks))
+        .or_else(|| synthesize_claude_diff(name, path, input, original))
+        .filter(|d| !d.trim().is_empty())?;
+    Some(TabEvent::FileDiff {
+        call_id: call_id.to_owned(),
+        path: path.to_owned(),
+        unified_diff,
+        state: if is_error {
+            DiffState::Rejected
+        } else {
+            DiffState::Applied
+        },
+        artifact: None,
+        added: None,
+        removed: None,
+    })
+}
+
+fn synthesize_claude_diff(
+    name: &str,
+    path: &str,
+    input: &Value,
+    original: Option<&str>,
+) -> Option<String> {
+    let str_field = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).map(str::to_owned);
+    match name {
+        "Write" => {
+            let content = str_field(input, "content")?;
+            Some(synth_unified_diff(path, original.unwrap_or(""), &content))
+        }
+        "Edit" | "MultiEdit" => {
+            let edits: Vec<(String, String, bool)> = if name == "Edit" {
+                vec![(
+                    str_field(input, "old_string")?,
+                    str_field(input, "new_string")?,
+                    input
+                        .get("replace_all")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                )]
+            } else {
+                input
+                    .get("edits")?
+                    .as_array()?
+                    .iter()
+                    .filter_map(|e| {
+                        Some((
+                            str_field(e, "old_string")?,
+                            str_field(e, "new_string")?,
+                            e.get("replace_all")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                        ))
+                    })
+                    .collect()
+            };
+            if let Some(original) = original {
+                let mut updated = original.to_owned();
+                for (old, new, all) in &edits {
+                    updated = if *all {
+                        updated.replace(old.as_str(), new)
+                    } else {
+                        updated.replacen(old.as_str(), new, 1)
+                    };
+                }
+                return Some(synth_unified_diff(path, original, &updated));
+            }
+            // Without the original file, line numbers in these hunks are relative to each snippet.
+            let mut out = String::new();
+            let line_terminated = |t: &str| {
+                if t.ends_with('\n') {
+                    t.to_owned()
+                } else {
+                    format!("{t}\n")
+                }
+            };
+            for (old, new, _) in &edits {
+                let piece = synth_unified_diff(path, &line_terminated(old), &line_terminated(new));
+                if out.is_empty() {
+                    out = piece;
+                } else {
+                    out.extend(piece.lines().skip(2).map(|l| format!("{l}\n")));
+                }
+            }
+            Some(out)
+        }
+        _ => None,
     }
 }
 
@@ -1070,6 +1220,7 @@ mod tests {
             pending_approvals: Mutex::new(HashMap::new()),
             seen_tool_use_ids: Mutex::new(HashSet::new()),
             tool_names: Mutex::new(HashMap::new()),
+            edit_inputs: Mutex::new(HashMap::new()),
             stderr_ring: Mutex::new(StderrRing::new(16, 256)),
             updates_tx,
         });
@@ -1221,7 +1372,9 @@ mod tests {
                 "thinking_delta",
                 "text_delta",
                 "tool_start",
+                "tool_update",
                 "approval_requested",
+                "file_diff",
                 "tool_done",
                 "llm_call",
                 "turn_done"
@@ -1280,5 +1433,202 @@ mod tests {
             }),
         );
         cancel_task.await.expect("join").expect("cancel ok");
+    }
+
+    fn run_claude_tool(
+        name: &str,
+        input: &Value,
+        tool_use_result: Option<Value>,
+        is_error: bool,
+    ) -> Vec<TabEvent> {
+        let (inner, _stdin_rx, mut updates_rx) = test_inner();
+        handle_claude_message(
+            &inner,
+            &json!({
+                "type": "assistant",
+                "message": { "content": [{
+                    "type": "tool_use", "id": "toolu_e", "name": name, "input": input
+                }]}
+            }),
+        );
+        let mut user = json!({
+            "type": "user",
+            "message": { "content": [{
+                "type": "tool_result", "tool_use_id": "toolu_e", "content": "ok", "is_error": is_error
+            }]}
+        });
+        if let Some(r) = tool_use_result {
+            user["tool_use_result"] = r;
+        }
+        handle_claude_message(&inner, &user);
+        assert!(lock_unpoisoned(&inner.edit_inputs).is_empty());
+        let mut out = Vec::new();
+        while let Ok(upd) = updates_rx.try_recv() {
+            if let AgentSessionUpdate::Event { event, .. } = upd {
+                out.push(event);
+            }
+        }
+        out
+    }
+
+    fn only_diff(events: &[TabEvent]) -> (&str, &str, DiffState) {
+        let diffs: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                TabEvent::FileDiff {
+                    path,
+                    unified_diff,
+                    state,
+                    call_id,
+                    ..
+                } => {
+                    assert_eq!(call_id, "toolu_e");
+                    Some((path.as_str(), unified_diff.as_str(), *state))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(diffs.len(), 1, "{events:?}");
+        diffs[0]
+    }
+
+    #[test]
+    fn edit_prefers_structured_patch_and_real_file_path() {
+        let events = run_claude_tool(
+            "Edit",
+            &json!({ "file_path": "C:/w/src/lib.rs", "old_string": "a", "new_string": "b" }),
+            Some(json!({
+                "filePath": "C:/w/src/lib.rs",
+                "oldString": "a",
+                "newString": "b",
+                "originalFile": "x\na\n",
+                "structuredPatch": [{
+                    "oldStart": 1, "oldLines": 2, "newStart": 1, "newLines": 2,
+                    "lines": [" x", "-a", "+b"]
+                }]
+            })),
+            false,
+        );
+        let kinds: Vec<_> = events.iter().map(TabEvent::kind_tag).collect();
+        assert_eq!(
+            kinds,
+            ["tool_start", "tool_update", "file_diff", "tool_done"]
+        );
+        assert!(matches!(
+            &events[1],
+            TabEvent::ToolUpdate { status: ToolStatus::Running, call_id, .. } if call_id == "toolu_e"
+        ));
+        let (path, diff, state) = only_diff(&events);
+        assert_eq!(path, "C:/w/src/lib.rs");
+        assert_eq!(state, DiffState::Applied);
+        assert_eq!(
+            diff,
+            "--- a/C:/w/src/lib.rs\n+++ b/C:/w/src/lib.rs\n@@ -1,2 +1,2 @@\n x\n-a\n+b\n"
+        );
+    }
+
+    #[test]
+    fn edit_without_tool_use_result_synthesizes_from_strings() {
+        let events = run_claude_tool(
+            "Edit",
+            &json!({ "file_path": "src/a.rs", "old_string": "let x = 1;", "new_string": "let x = 2;" }),
+            None,
+            false,
+        );
+        let (path, diff, _) = only_diff(&events);
+        assert_eq!(path, "src/a.rs");
+        assert!(diff.starts_with("--- a/src/a.rs\n+++ b/src/a.rs\n@@"));
+        assert!(diff.contains("-let x = 1;\n+let x = 2;\n"));
+        assert!(!diff.contains("No newline"));
+    }
+
+    #[test]
+    fn edit_replace_all_applies_to_original_file() {
+        let events = run_claude_tool(
+            "Edit",
+            &json!({
+                "file_path": "f.txt", "old_string": "foo", "new_string": "bar", "replace_all": true
+            }),
+            Some(json!({ "filePath": "f.txt", "originalFile": "foo\nmid\nfoo\n" })),
+            false,
+        );
+        let (_, diff, _) = only_diff(&events);
+        assert_eq!(hrn_edge_ipc::diff_line_counts(diff), (2, 2));
+        assert!(diff.contains("@@ -1,3 +1,3 @@"));
+    }
+
+    #[test]
+    fn multi_edit_synthesizes_every_edit_and_marks_errors_rejected() {
+        let events = run_claude_tool(
+            "MultiEdit",
+            &json!({
+                "file_path": "m.rs",
+                "edits": [
+                    { "old_string": "one", "new_string": "uno" },
+                    { "old_string": "two", "new_string": "dos" }
+                ]
+            }),
+            Some(json!("Error: String to replace not found")),
+            true,
+        );
+        let (path, diff, state) = only_diff(&events);
+        assert_eq!(path, "m.rs");
+        assert_eq!(state, DiffState::Rejected);
+        assert_eq!(diff.matches("+++ ").count(), 1);
+        assert!(diff.contains("-one\n+uno\n") && diff.contains("-two\n+dos\n"));
+        assert_eq!(hrn_edge_ipc::diff_line_counts(diff), (2, 2));
+    }
+
+    #[test]
+    fn multi_edit_uses_original_file_contents_when_present() {
+        let events = run_claude_tool(
+            "MultiEdit",
+            &json!({
+                "file_path": "m.rs",
+                "edits": [
+                    { "old_string": "a", "new_string": "b" },
+                    { "old_string": "b\nc", "new_string": "B\nC" }
+                ]
+            }),
+            Some(json!({ "filePath": "/abs/m.rs", "originalFileContents": "a\nc\n" })),
+            false,
+        );
+        let (path, diff, _) = only_diff(&events);
+        assert_eq!(path, "/abs/m.rs");
+        assert!(diff.contains("-a\n-c\n+B\n+C\n"), "{diff}");
+    }
+
+    #[test]
+    fn write_create_and_update_diffs() {
+        let created = run_claude_tool(
+            "Write",
+            &json!({ "file_path": "new.md", "content": "# hi\nbody\n" }),
+            Some(
+                json!({ "type": "create", "filePath": "/w/new.md", "content": "# hi\nbody\n", "structuredPatch": [] }),
+            ),
+            false,
+        );
+        let (path, diff, _) = only_diff(&created);
+        assert_eq!(path, "/w/new.md");
+        assert!(diff.starts_with("--- /dev/null\n+++ b//w/new.md\n"));
+        assert_eq!(hrn_edge_ipc::diff_line_counts(diff), (2, 0));
+
+        let updated = run_claude_tool(
+            "Write",
+            &json!({ "file_path": "old.md", "content": "new\n" }),
+            Some(json!({
+                "type": "update", "filePath": "old.md", "content": "new\n",
+                "structuredPatch": [{
+                    "oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 1,
+                    "lines": ["-old", "+new"]
+                }]
+            })),
+            false,
+        );
+        let (_, diff, _) = only_diff(&updated);
+        assert!(diff.ends_with("@@ -1,1 +1,1 @@\n-old\n+new\n"));
+
+        let read = run_claude_tool("Read", &json!({ "file_path": "x" }), None, false);
+        assert!(!read.iter().any(|e| matches!(e, TabEvent::FileDiff { .. })));
     }
 }

@@ -5,6 +5,7 @@ pub mod acp_client;
 pub mod agy;
 pub mod claude;
 pub mod codex;
+mod diff;
 pub mod env;
 pub mod hrn_acp;
 pub mod rpc;
