@@ -28,7 +28,7 @@ pub use auth::{
 };
 pub use bridge::{BridgeServer, Reply, ToolBridge, call_bridge, tool_shim};
 pub use client::{DaemonEventStream, IpcClient};
-pub use context_window::{infer_context_window, model_context_window};
+pub use context_window::{infer_context_window, launch_aware_context_window, model_context_window};
 pub use cred_proxy::AcpCredProxy;
 pub use hook_sink::{parse_hook_payload, post_hook_sync, read_hook_stdin_json};
 pub use mobile_web::{

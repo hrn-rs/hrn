@@ -18,7 +18,7 @@ use crate::session::{AgentSession, AgentSessionUpdate};
 use crate::supervise::StderrRing;
 use hrn_edge_ipc::{
     BackendCaps, DiagnosticSeverity, DiffState, StructuredProtocol, TabEvent,
-    TabSessionActionRequest, TabStatus, ToolStatus, model_context_window,
+    TabSessionActionRequest, TabStatus, ToolStatus, launch_aware_context_window,
 };
 use hrn_edge_proc::{ProcessJob, query_child_rss_bytes};
 use hrn_edge_rt::lock_unpoisoned;
@@ -57,6 +57,9 @@ pub struct ClaudeStreamJsonLaunchConfig {
     pub append_system_prompt: Option<String>,
     /// Optional Claude session UUID to resume via `--resume`.
     pub resume_session_id: Option<String>,
+    /// Model the tab was launched with (`model`, else the Claude settings `model`), used only
+    /// to pick the context window before Claude reports one (e.g. `opus[1m]`).
+    pub launch_model: Option<String>,
     /// Explicit per-tab environment variables (`HRN_TAB_ID`, `HRN_TAB_TOKEN`, `HRN_TOOL_SOCK`, ...).
     pub extra_env: Vec<(String, String)>,
 }
@@ -118,6 +121,8 @@ struct ClaudeInner {
     child: Arc<tokio::sync::Mutex<Option<tokio::process::Child>>>,
     session_id: Mutex<Option<String>>,
     model: Mutex<Option<String>>,
+    launch_model: Option<String>,
+    last_request_context: Mutex<Option<u64>>,
     active_turn_id: Mutex<Option<String>>,
     turn_seq: AtomicU64,
     ctrl_seq: AtomicU64,
@@ -193,6 +198,8 @@ impl ClaudeStreamJsonSession {
             child: Arc::new(tokio::sync::Mutex::new(Some(child))),
             session_id: Mutex::new(cfg.resume_session_id.clone()),
             model: Mutex::new(cfg.model.clone()),
+            launch_model: cfg.launch_model.clone().or_else(|| cfg.model.clone()),
+            last_request_context: Mutex::new(None),
             active_turn_id: Mutex::new(None),
             turn_seq: AtomicU64::new(1),
             ctrl_seq: AtomicU64::new(1),
@@ -375,6 +382,7 @@ fn emit_claude_event(inner: &ClaudeInner, turn_id: Option<String>, event: TabEve
 
 fn handle_claude_message(inner: &ClaudeInner, msg: &Value) {
     let msg_type = msg.get("type").and_then(Value::as_str).unwrap_or("");
+    record_request_context(inner, msg_type, msg);
     match msg_type {
         "control_response" => handle_control_response(inner, msg),
         "control_request" => handle_control_request(inner, msg),
@@ -385,6 +393,35 @@ fn handle_claude_message(inner: &ClaudeInner, msg: &Value) {
         "result" => handle_result_message(inner, msg),
         _ => {}
     }
+}
+
+/// Remember the prompt size of the latest top-level API request; subagent traffic carries a
+/// `parent_tool_use_id` and runs in its own context.
+fn record_request_context(inner: &ClaudeInner, msg_type: &str, msg: &Value) {
+    if msg.get("parent_tool_use_id").is_some_and(|p| !p.is_null()) {
+        return;
+    }
+    let usage = match msg_type {
+        "assistant" => msg.get("message").and_then(|m| m.get("usage")),
+        "stream_event" => msg
+            .get("event")
+            .filter(|ev| ev.get("type").and_then(Value::as_str) == Some("message_start"))
+            .and_then(|ev| ev.get("message"))
+            .and_then(|m| m.get("usage")),
+        _ => None,
+    };
+    if let Some(used) = usage.and_then(request_context_tokens) {
+        *lock_unpoisoned(&inner.last_request_context) = Some(used);
+    }
+}
+
+fn request_context_tokens(usage: &Value) -> Option<u64> {
+    let field = |k: &str| usage.get(k).and_then(Value::as_u64);
+    Some(
+        field("input_tokens")?
+            .saturating_add(field("cache_read_input_tokens").unwrap_or(0))
+            .saturating_add(field("cache_creation_input_tokens").unwrap_or(0)),
+    )
 }
 
 fn handle_control_response(inner: &ClaudeInner, msg: &Value) {
@@ -684,7 +721,7 @@ fn handle_user_message(inner: &ClaudeInner, msg: &Value) {
     }
 }
 
-fn handle_result_message(inner: &ClaudeInner, msg: &Value) {
+fn refresh_session_id_from_result(inner: &ClaudeInner, msg: &Value) {
     if let Some(sid) = msg
         .get("session_id")
         .and_then(Value::as_str)
@@ -708,6 +745,10 @@ fn handle_result_message(inner: &ClaudeInner, msg: &Value) {
             });
         }
     }
+}
+
+fn handle_result_message(inner: &ClaudeInner, msg: &Value) {
+    refresh_session_id_from_result(inner, msg);
 
     let turn_id = lock_unpoisoned(&inner.active_turn_id)
         .take()
@@ -718,8 +759,14 @@ fn handle_result_message(inner: &ClaudeInner, msg: &Value) {
 
     let model = lock_unpoisoned(&inner.model).clone();
     let usage = parse_claude_usage(msg);
-    let context_window = extract_claude_context_window(msg, model.as_deref())
-        .or_else(|| model.as_deref().and_then(model_context_window));
+    let context_used = lock_unpoisoned(&inner.last_request_context).take();
+    let context_window = extract_claude_context_window(msg, model.as_deref()).or_else(|| {
+        launch_aware_context_window(
+            model.as_deref(),
+            inner.launch_model.as_deref(),
+            context_used.unwrap_or(0),
+        )
+    });
     let duration_ms = msg.get("duration_ms").and_then(Value::as_u64).unwrap_or(0);
     let is_error = msg
         .get("is_error")
@@ -746,6 +793,7 @@ fn handle_result_message(inner: &ClaudeInner, msg: &Value) {
                 },
                 usage,
                 context_window,
+                context_used,
             },
         );
     }
@@ -781,6 +829,7 @@ fn handle_result_message(inner: &ClaudeInner, msg: &Value) {
                 text: result_text,
                 usage,
                 context_window,
+                context_used,
             },
         );
     }
@@ -1091,6 +1140,7 @@ impl AgentSession for ClaudeStreamJsonSession {
             let seq = inner.turn_seq.fetch_add(1, Ordering::Relaxed);
             let turn_id = format!("turn-{seq}");
             *lock_unpoisoned(&inner.active_turn_id) = Some(turn_id.clone());
+            *lock_unpoisoned(&inner.last_request_context) = None;
             lock_unpoisoned(&inner.seen_tool_use_ids).clear();
             emit_claude_event(
                 &inner,
@@ -1227,6 +1277,8 @@ mod tests {
             child: Arc::new(tokio::sync::Mutex::new(None)),
             session_id: Mutex::new(None),
             model: Mutex::new(None),
+            launch_model: None,
+            last_request_context: Mutex::new(None),
             active_turn_id: Mutex::new(Some("turn-1".to_owned())),
             turn_seq: AtomicU64::new(2),
             ctrl_seq: AtomicU64::new(1),
@@ -1250,6 +1302,7 @@ mod tests {
             model: Some("claude-sonnet-4-6".to_owned()),
             append_system_prompt: Some("Role prompt".to_owned()),
             resume_session_id: Some("uuid-123".to_owned()),
+            launch_model: None,
             extra_env: Vec::new(),
         });
         assert!(
@@ -1716,5 +1769,94 @@ mod tests {
 
         let read = run_claude_tool("Read", &json!({ "file_path": "x" }), None, false);
         assert!(!read.iter().any(|e| matches!(e, TabEvent::FileDiff { .. })));
+    }
+
+    #[test]
+    fn context_used_is_last_top_level_request_not_turn_total() {
+        let (inner, _stdin_rx, mut updates_rx) = test_inner();
+        let usage = |input: u64, read: u64, write: u64| {
+            json!({ "input_tokens": input, "cache_read_input_tokens": read,
+                    "cache_creation_input_tokens": write, "output_tokens": 9 })
+        };
+        handle_claude_message(
+            &inner,
+            &json!({ "type": "stream_event", "parent_tool_use_id": null,
+                     "event": { "type": "message_start", "message": { "usage": usage(3, 40_000, 500) } } }),
+        );
+        handle_claude_message(
+            &inner,
+            &json!({ "type": "assistant", "parent_tool_use_id": null,
+                     "message": { "content": [], "usage": usage(2, 41_000, 800) } }),
+        );
+        // Subagent request in its own context must not count.
+        handle_claude_message(
+            &inner,
+            &json!({ "type": "assistant", "parent_tool_use_id": "toolu_task",
+                     "message": { "content": [], "usage": usage(1, 5, 0) } }),
+        );
+        handle_claude_message(
+            &inner,
+            &json!({ "type": "result", "subtype": "success", "is_error": false, "result": "ok",
+                     "usage": usage(5, 81_000, 1_300) }),
+        );
+        let mut seen = Vec::new();
+        while let Ok(upd) = updates_rx.try_recv() {
+            match upd {
+                AgentSessionUpdate::Event {
+                    event:
+                        TabEvent::LlmCall {
+                            context_used,
+                            usage,
+                            ..
+                        },
+                    ..
+                } => seen.push((context_used, usage.map(|u| u.prompt_tokens))),
+                AgentSessionUpdate::Event {
+                    event:
+                        TabEvent::TurnDone {
+                            context_used,
+                            usage,
+                            ..
+                        },
+                    ..
+                } => seen.push((context_used, usage.map(|u| u.prompt_tokens))),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            seen,
+            [(Some(41_802), Some(82_305)), (Some(41_802), Some(82_305))]
+        );
+        assert!(lock_unpoisoned(&inner.last_request_context).is_none());
+    }
+
+    #[test]
+    fn launch_model_1m_alias_sets_window_from_first_turn() {
+        let (inner, _stdin_rx, mut updates_rx) = test_inner();
+        let mut inner = Arc::try_unwrap(inner).ok().expect("sole owner");
+        inner.launch_model = Some("opus[1m]".to_owned());
+        *lock_unpoisoned(&inner.model) = Some("claude-opus-4-6".to_owned());
+        handle_claude_message(
+            &inner,
+            &json!({ "type": "assistant", "message": { "content": [],
+                     "usage": { "input_tokens": 10, "output_tokens": 1 } } }),
+        );
+        handle_claude_message(
+            &inner,
+            &json!({ "type": "result", "subtype": "success", "is_error": false, "result": "ok",
+                     "usage": { "input_tokens": 10, "output_tokens": 1 } }),
+        );
+        let mut windows = Vec::new();
+        while let Ok(upd) = updates_rx.try_recv() {
+            if let AgentSessionUpdate::Event {
+                event:
+                    TabEvent::LlmCall { context_window, .. } | TabEvent::TurnDone { context_window, .. },
+                ..
+            } = upd
+            {
+                windows.push(context_window);
+            }
+        }
+        assert_eq!(windows, [Some(1_000_000), Some(1_000_000)]);
     }
 }

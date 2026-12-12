@@ -45,6 +45,42 @@ pub fn infer_context_window(model: &str, used_tokens: u64) -> Option<u64> {
     }
 }
 
+/// Window for the model the backend reports (`actual`) given the model the tab was launched
+/// with (`launch`: `--model` / tab model / Claude settings `model`, e.g. `opus[1m]`). A 1M
+/// launch alias of the same Claude family wins from the first turn, since the CLI reports the
+/// bare id (`claude-opus-4-6`) for 1M sessions too.
+#[must_use]
+pub fn launch_aware_context_window(
+    actual: Option<&str>,
+    launch: Option<&str>,
+    used_tokens: u64,
+) -> Option<u64> {
+    let actual = actual.map(str::trim).filter(|m| !m.is_empty());
+    let launch = launch.map(str::trim).filter(|m| !m.is_empty());
+    let launch_1m = launch
+        .filter(|l| model_context_window(l) == Some(CLAUDE_1M_CONTEXT_WINDOW))
+        .filter(|l| actual.is_none_or(|a| same_claude_family(l, a)));
+    if launch_1m.is_some() {
+        return Some(CLAUDE_1M_CONTEXT_WINDOW);
+    }
+    match actual {
+        Some(a) => infer_context_window(a, used_tokens),
+        None => launch.and_then(|l| infer_context_window(l, used_tokens)),
+    }
+}
+
+fn same_claude_family(launch: &str, actual: &str) -> bool {
+    let launch = launch.to_ascii_lowercase();
+    let actual = actual.to_ascii_lowercase();
+    if model_context_window(&actual).is_none_or(|w| w == GEMINI_CONTEXT_WINDOW) {
+        return false;
+    }
+    ["opus", "sonnet", "haiku"]
+        .iter()
+        .find(|k| launch.contains(*k))
+        .is_none_or(|k| actual.contains(k))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,6 +125,33 @@ mod tests {
             Some(1_048_576)
         );
         assert_eq!(infer_context_window("gpt-5", 900_000), None);
+    }
+
+    #[test]
+    fn launch_alias_1m_applies_from_first_turn_for_same_family_only() {
+        let w = launch_aware_context_window;
+        assert_eq!(
+            w(Some("claude-opus-4-6"), Some("opus[1m]"), 10),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            w(Some("claude-opus-4-6"), Some("claude-opus-4-6[1m]"), 10),
+            Some(1_000_000)
+        );
+        assert_eq!(w(None, Some("sonnet[1m]"), 0), Some(1_000_000));
+        // Switched to another family after launch: the 1M alias no longer applies.
+        assert_eq!(
+            w(Some("claude-haiku-4-5"), Some("opus[1m]"), 10),
+            Some(200_000)
+        );
+        assert_eq!(
+            w(Some("gemini-3-pro"), Some("opus[1m]"), 10),
+            Some(1_048_576)
+        );
+        assert_eq!(w(Some("gpt-5"), Some("opus[1m]"), 10), None);
+        assert_eq!(w(Some("claude-opus-4-6"), Some("opus"), 10), Some(200_000));
+        assert_eq!(w(Some("claude-opus-4-6"), None, 250_000), Some(1_000_000));
+        assert_eq!(w(None, None, 0), None);
     }
 
     #[test]

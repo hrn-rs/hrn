@@ -257,6 +257,7 @@ struct CodexInner {
     thread_id: Mutex<String>,
     model: Mutex<Option<String>>,
     context_window: Mutex<Option<u64>>,
+    context_used: Mutex<Option<u64>>,
     active_turn_id: Mutex<Option<String>>,
     pending_approvals: Mutex<HashMap<String, PendingCodexApproval>>,
     pending_inputs: Mutex<HashMap<String, PendingCodexUserInput>>,
@@ -314,6 +315,7 @@ impl CodexAppServerSession {
             thread_id: Mutex::new(String::new()),
             model: Mutex::new(cfg.model.clone()),
             context_window: Mutex::new(None),
+            context_used: Mutex::new(None),
             active_turn_id: Mutex::new(None),
             pending_approvals: Mutex::new(HashMap::new()),
             pending_inputs: Mutex::new(HashMap::new()),
@@ -591,11 +593,17 @@ fn handle_codex_notification(inner: &CodexInner, method: &str, params: Option<&V
             let model = lock_unpoisoned(&inner.model).clone();
             if let Some(ev) = map_codex_token_usage(model, p) {
                 if let TabEvent::LlmCall {
-                    context_window: Some(w),
+                    context_window,
+                    context_used,
                     ..
                 } = &ev
                 {
-                    *lock_unpoisoned(&inner.context_window) = Some(*w);
+                    if context_window.is_some() {
+                        *lock_unpoisoned(&inner.context_window) = *context_window;
+                    }
+                    if context_used.is_some() {
+                        *lock_unpoisoned(&inner.context_used) = *context_used;
+                    }
                 }
                 emit_ev(inner, turn_id, ev);
             }
@@ -828,7 +836,8 @@ fn map_codex_plan_to_todos(params: &Value) -> Option<Vec<TodoPhase>> {
 
 fn map_codex_token_usage(model: Option<String>, params: &Value) -> Option<TabEvent> {
     let usage_obj = params.get("tokenUsage").or_else(|| params.get("usage"))?;
-    let last = usage_obj.get("last").or_else(|| usage_obj.get("total"))?;
+    let per_request = usage_obj.get("last");
+    let last = per_request.or_else(|| usage_obj.get("total"))?;
     let prompt_tokens = last.get("inputTokens").and_then(Value::as_u64).unwrap_or(0);
     let completion_tokens = last
         .get("outputTokens")
@@ -863,10 +872,17 @@ fn map_codex_token_usage(model: Option<String>, params: &Value) -> Option<TabEve
             cost_micros: None,
         }),
         context_window,
+        // Codex `inputTokens` already counts cached input.
+        context_used: per_request.map(|_| prompt_tokens),
     })
 }
 
-fn codex_turn_done(turn_id: String, model: Option<String>, reported: Option<u64>) -> TabEvent {
+fn codex_turn_done(
+    turn_id: String,
+    model: Option<String>,
+    reported: Option<u64>,
+    context_used: Option<u64>,
+) -> TabEvent {
     let context_window = reported.or_else(|| model.as_deref().and_then(model_context_window));
     TabEvent::TurnDone {
         turn_id,
@@ -874,6 +890,7 @@ fn codex_turn_done(turn_id: String, model: Option<String>, reported: Option<u64>
         text: String::new(),
         usage: None,
         context_window,
+        context_used,
     }
 }
 
@@ -917,10 +934,11 @@ fn handle_codex_turn_completed(inner: &CodexInner, params: &Value, turn_id: Opti
         }
         _ => {
             let reported = *lock_unpoisoned(&inner.context_window);
+            let used = *lock_unpoisoned(&inner.context_used);
             emit_ev(
                 inner,
                 Some(tid.clone()),
-                codex_turn_done(tid, model, reported),
+                codex_turn_done(tid, model, reported, used),
             );
         }
     }
@@ -1404,8 +1422,17 @@ mod tests {
             ev,
             TabEvent::LlmCall {
                 context_window: Some(272_000),
+                context_used: Some(1000),
                 ..
             }
+        ));
+        let total_only = json!({ "tokenUsage": { "total": { "inputTokens": 9000 } } });
+        assert!(matches!(
+            map_codex_token_usage(None, &total_only),
+            Some(TabEvent::LlmCall {
+                context_used: None,
+                ..
+            })
         ));
         let unreported = json!({ "tokenUsage": { "last": { "inputTokens": 1 } } });
         assert!(matches!(
@@ -1420,15 +1447,17 @@ mod tests {
             codex_turn_done(
                 "t1".to_owned(),
                 Some("gpt-5-codex".to_owned()),
-                Some(272_000)
+                Some(272_000),
+                Some(1000)
             ),
             TabEvent::TurnDone {
                 context_window: Some(272_000),
+                context_used: Some(1000),
                 ..
             }
         ));
         assert!(matches!(
-            codex_turn_done("t1".to_owned(), Some("gpt-5-codex".to_owned()), None),
+            codex_turn_done("t1".to_owned(), Some("gpt-5-codex".to_owned()), None, None),
             TabEvent::TurnDone {
                 context_window: None,
                 ..

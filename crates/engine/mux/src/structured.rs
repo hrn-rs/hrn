@@ -48,6 +48,7 @@ pub(crate) struct StructuredTabRuntime {
     pub(crate) seen_client_msg_ids: Mutex<VecDeque<String>>,
     tool_started_at: Mutex<HashMap<String, Instant>>,
     last_context_window: Mutex<Option<(Option<String>, u64)>>,
+    turn_context_used: Mutex<Option<u64>>,
 }
 
 impl StructuredTabRuntime {
@@ -65,6 +66,7 @@ impl StructuredTabRuntime {
             seen_client_msg_ids: Mutex::new(VecDeque::new()),
             tool_started_at: Mutex::new(HashMap::new()),
             last_context_window: Mutex::new(None),
+            turn_context_used: Mutex::new(None),
         }
     }
 
@@ -184,17 +186,31 @@ impl StructuredTabRuntime {
             TabEvent::TurnError { .. } => {
                 lock_unpoisoned(&self.tool_started_at).clear();
             }
+            TabEvent::TurnStart { .. } => {
+                *lock_unpoisoned(&self.turn_context_used) = None;
+            }
             TabEvent::LlmCall {
                 model,
                 context_window,
+                context_used,
                 ..
-            } => self.fill_context_window(Some(model.as_str()), context_window),
+            } => {
+                if context_used.is_some() {
+                    *lock_unpoisoned(&self.turn_context_used) = *context_used;
+                }
+                self.fill_context_window(Some(model.as_str()), context_window);
+            }
             TabEvent::TurnDone {
                 model,
                 context_window,
+                context_used,
                 ..
             } => {
                 lock_unpoisoned(&self.tool_started_at).clear();
+                let last = lock_unpoisoned(&self.turn_context_used).take();
+                if context_used.is_none() {
+                    *context_used = last;
+                }
                 self.fill_context_window(model.as_deref(), context_window);
             }
             TabEvent::FileDiff {
@@ -352,6 +368,10 @@ pub(crate) async fn spawn_structured_session(
                     model: spec.model.map(str::to_owned),
                     append_system_prompt: spec.system_prompt.map(str::to_owned),
                     resume_session_id: spec.resume_session_id.map(str::to_owned),
+                    launch_model: spec
+                        .model
+                        .map(str::to_owned)
+                        .or_else(|| crate::drivers::claude_settings_model(spec.cwd)),
                     extra_env: spec.extra_env,
                 },
                 job,
