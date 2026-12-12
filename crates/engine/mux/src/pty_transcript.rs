@@ -8,7 +8,7 @@
 
 use crate::event_store::{TabEventStore, TranscriptCursor, TranscriptEntry, apply_artifact_spills};
 use hrn_agents::parse_claude_todo_write;
-use hrn_edge_ipc::{AgentDriverKind, TabEvent, TabEventEnvelope};
+use hrn_edge_ipc::{AgentDriverKind, TabEvent, TabEventEnvelope, infer_context_window};
 use hrn_edge_store::{JsonlTailer, TailEvent, TailEventKind, TailSource, TranscriptTailParser};
 use hrn_kernel::{FinishReason, Result, Usage, turn_error_code};
 use serde::{Deserialize, Serialize};
@@ -295,14 +295,19 @@ impl TranscriptMapper {
         }
         self.state.turn_open = false;
         let turn_id = self.state.turn_id.clone().unwrap_or_default();
+        let usage = self.state.usage.take();
+        let context_window =
+            self.state.model.as_deref().and_then(|m| {
+                infer_context_window(m, usage.as_ref().map_or(0, |u| u.prompt_tokens))
+            });
         out.push((
             Some(turn_id.clone()),
             TabEvent::TurnDone {
                 turn_id,
                 model: self.state.model.clone(),
                 text: std::mem::take(&mut self.state.last_text),
-                usage: self.state.usage.take(),
-                context_window: None,
+                usage,
+                context_window,
             },
         ));
     }
@@ -603,15 +608,52 @@ mod tests {
                 text,
                 model,
                 usage,
-                ..
+                context_window,
             } => {
                 assert_eq!(turn_id, "u1");
                 assert_eq!(text, "Fixed.");
                 assert_eq!(model.as_deref(), Some("claude-opus-5-5"));
                 assert!(usage.is_some());
+                assert_eq!(*context_window, Some(200_000));
             }
             other => panic!("expected TurnDone, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn turn_done_context_window_uses_last_message_usage_and_model() {
+        let big = json!({
+            "type": "assistant", "uuid": "a1", "timestamp": "2026-01-01T00:00:01.000Z",
+            "message": {
+                "role": "assistant", "model": "claude-opus-5-5",
+                "content": [{"type": "text", "text": "done"}],
+                "usage": {"input_tokens": 5, "cache_read_input_tokens": 240_000,
+                          "cache_creation_input_tokens": 1_000, "output_tokens": 50}
+            }
+        })
+        .to_string();
+        let lines = [
+            user("u1", "2026-01-01T00:00:00.000Z", "go"),
+            big,
+            json!({"type": "system", "subtype": "turn_duration", "uuid": "sys1"}).to_string(),
+        ];
+        let mut mapper = TranscriptMapper::new(TailSource::Claude, "");
+        let done = lines
+            .iter()
+            .filter_map(|l| mapper.map_line(l))
+            .flat_map(|e| e.events)
+            .find_map(|(_, e)| match e {
+                TabEvent::TurnDone {
+                    usage,
+                    context_window,
+                    ..
+                } => Some((usage, context_window)),
+                _ => None,
+            })
+            .expect("turn_done");
+        let usage = done.0.expect("usage");
+        assert_eq!(usage.prompt_tokens, 241_005);
+        assert_eq!(done.1, Some(1_000_000));
     }
 
     #[test]

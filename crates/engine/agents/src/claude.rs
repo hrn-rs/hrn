@@ -18,7 +18,7 @@ use crate::session::{AgentSession, AgentSessionUpdate};
 use crate::supervise::StderrRing;
 use hrn_edge_ipc::{
     BackendCaps, DiagnosticSeverity, DiffState, StructuredProtocol, TabEvent,
-    TabSessionActionRequest, TabStatus, ToolStatus,
+    TabSessionActionRequest, TabStatus, ToolStatus, model_context_window,
 };
 use hrn_edge_proc::{ProcessJob, query_child_rss_bytes};
 use hrn_edge_rt::lock_unpoisoned;
@@ -718,7 +718,8 @@ fn handle_result_message(inner: &ClaudeInner, msg: &Value) {
 
     let model = lock_unpoisoned(&inner.model).clone();
     let usage = parse_claude_usage(msg);
-    let context_window = extract_claude_context_window(msg);
+    let context_window = extract_claude_context_window(msg, model.as_deref())
+        .or_else(|| model.as_deref().and_then(model_context_window));
     let duration_ms = msg.get("duration_ms").and_then(Value::as_u64).unwrap_or(0);
     let is_error = msg
         .get("is_error")
@@ -787,7 +788,7 @@ fn handle_result_message(inner: &ClaudeInner, msg: &Value) {
 
 fn parse_claude_usage(msg: &Value) -> Option<Usage> {
     let u = msg.get("usage")?.as_object()?;
-    let prompt_tokens = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let input_tokens = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
     let completion_tokens = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
     let cache_read = u
         .get("cache_read_input_tokens")
@@ -797,6 +798,9 @@ fn parse_claude_usage(msg: &Value) -> Option<Usage> {
         .get("cache_creation_input_tokens")
         .and_then(Value::as_u64)
         .filter(|&v| v > 0);
+    let prompt_tokens = input_tokens
+        .saturating_add(cache_read.unwrap_or(0))
+        .saturating_add(cache_write.unwrap_or(0));
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -818,10 +822,18 @@ fn parse_claude_usage(msg: &Value) -> Option<Usage> {
     })
 }
 
-fn extract_claude_context_window(msg: &Value) -> Option<u64> {
+/// `modelUsage` also lists subagent models (e.g. haiku), so prefer the active model's entry
+/// (`claude-opus-4-6[1m]` matches key `claude-opus-4-6`) and fall back to the largest window.
+fn extract_claude_context_window(msg: &Value, model: Option<&str>) -> Option<u64> {
     let map = msg.get("modelUsage")?.as_object()?;
-    map.values()
-        .find_map(|entry| entry.get("contextWindow").and_then(Value::as_u64))
+    let window = |entry: &Value| entry.get("contextWindow").and_then(Value::as_u64);
+    model
+        .and_then(|m| {
+            map.iter()
+                .find(|(key, _)| m == key.as_str() || m.starts_with(key.as_str()))
+                .and_then(|(_, entry)| window(entry))
+        })
+        .or_else(|| map.values().filter_map(window).max())
 }
 
 fn extract_tool_result_text(content: Option<&Value>) -> String {
@@ -1382,6 +1394,78 @@ mod tests {
                 "turn_done"
             ]
         );
+    }
+
+    fn result_window(
+        model: Option<&str>,
+        model_usage: Option<Value>,
+    ) -> (Option<u64>, Option<u64>) {
+        let (inner, _stdin_rx, mut updates_rx) = test_inner();
+        *lock_unpoisoned(&inner.model) = model.map(str::to_owned);
+        let mut msg = json!({
+            "type": "result", "subtype": "success", "is_error": false, "result": "ok",
+            "usage": { "input_tokens": 1, "output_tokens": 1 }
+        });
+        if let Some(mu) = model_usage {
+            msg["modelUsage"] = mu;
+        }
+        handle_claude_message(&inner, &msg);
+        let (mut llm, mut done) = (None, None);
+        while let Ok(upd) = updates_rx.try_recv() {
+            match upd {
+                AgentSessionUpdate::Event {
+                    event: TabEvent::LlmCall { context_window, .. },
+                    ..
+                } => llm = context_window,
+                AgentSessionUpdate::Event {
+                    event: TabEvent::TurnDone { context_window, .. },
+                    ..
+                } => done = context_window,
+                _ => {}
+            }
+        }
+        (llm, done)
+    }
+
+    #[test]
+    fn result_context_window_prefers_reported_active_model_then_table() {
+        let usage = json!({
+            "claude-haiku-4-5": { "contextWindow": 200_000 },
+            "claude-opus-4-6": { "contextWindow": 1_000_000 }
+        });
+        assert_eq!(
+            result_window(Some("claude-opus-4-6[1m]"), Some(usage.clone())),
+            (Some(1_000_000), Some(1_000_000))
+        );
+        assert_eq!(
+            result_window(Some("claude-haiku-4-5"), Some(usage.clone())),
+            (Some(200_000), Some(200_000))
+        );
+        assert_eq!(
+            result_window(None, Some(usage)),
+            (Some(1_000_000), Some(1_000_000))
+        );
+        assert_eq!(
+            result_window(Some("claude-sonnet-4-5"), None),
+            (Some(200_000), Some(200_000))
+        );
+        assert_eq!(
+            result_window(Some("sonnet[1m]"), None),
+            (Some(1_000_000), Some(1_000_000))
+        );
+        assert_eq!(result_window(None, None), (None, None));
+    }
+
+    #[test]
+    fn usage_prompt_tokens_include_cache_reads_and_writes() {
+        let usage = parse_claude_usage(&json!({ "usage": {
+            "input_tokens": 5, "output_tokens": 7,
+            "cache_read_input_tokens": 100, "cache_creation_input_tokens": 20
+        }}))
+        .expect("usage");
+        assert_eq!(usage.prompt_tokens, 125);
+        assert_eq!(usage.total_tokens, 132);
+        assert_eq!(usage.cache_read_tokens, Some(100));
     }
 
     #[tokio::test]

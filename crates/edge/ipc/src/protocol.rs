@@ -24,6 +24,10 @@ pub const CAP_ARTIFACTS: &str = "artifacts";
 /// Capability: `GET /v1/mux/tabs/{id}/events` SSE stream is available.
 pub const CAP_TAB_EVENTS_SSE: &str = "tab_events_sse";
 
+/// Capability: `TabEvent::LlmCall` / `TabEvent::TurnDone` carry `context_window` whenever the
+/// backend reports one or the model family is known.
+pub const CAP_CONTEXT_WINDOW: &str = "context_window";
+
 /// Additive feature flags advertised by this daemon build on `/v1/health` and `run.json`.
 pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAP_FILE_DIFF,
@@ -32,6 +36,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAP_PTY_JSONL_TRANSCRIPT,
     CAP_ARTIFACTS,
     CAP_TAB_EVENTS_SSE,
+    CAP_CONTEXT_WINDOW,
 ];
 
 /// Owned copy of [`DAEMON_CAPABILITIES`] for wire payloads.

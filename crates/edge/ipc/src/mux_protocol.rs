@@ -2604,4 +2604,30 @@ mod tests {
         assert_eq!(diff_line_counts("@@ -1 +1 @@\n-a\n+b\n"), (1, 1));
         assert_eq!(diff_line_counts(""), (0, 0));
     }
+
+    #[test]
+    fn context_window_serde_and_capability() {
+        let done = TabEvent::TurnDone {
+            turn_id: "t".to_owned(),
+            model: Some("gemini-3-pro".to_owned()),
+            text: String::new(),
+            usage: None,
+            context_window: Some(1_048_576),
+        };
+        let json = serde_json::to_value(&done).expect("ser");
+        assert_eq!(json["context_window"], 1_048_576);
+        assert_eq!(serde_json::from_value::<TabEvent>(json).expect("de"), done);
+        let legacy: TabEvent = serde_json::from_value(serde_json::json!({
+            "type": "llm_call", "model": "m", "duration_ms": 1, "finish_reason": "stop"
+        }))
+        .expect("legacy llm_call");
+        assert!(matches!(
+            legacy,
+            TabEvent::LlmCall {
+                context_window: None,
+                ..
+            }
+        ));
+        assert!(crate::DAEMON_CAPABILITIES.contains(&"context_window"));
+    }
 }
