@@ -349,6 +349,25 @@ impl TabEventStore {
         );
     }
 
+    /// Highest `N` among persisted `tab_N` ids (`0` if none). Tab ids restart at `tab_1` on
+    /// every boot, so a new tab must start past this or it inherits an old tab's history.
+    pub(crate) fn max_tab_index(&self) -> usize {
+        let conn = lock_unpoisoned(&self.conn);
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT DISTINCT tab_id FROM tab_events
+             UNION SELECT tab_id FROM pty_transcript_cursors",
+        ) else {
+            return 0;
+        };
+        let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) else {
+            return 0;
+        };
+        rows.flatten()
+            .filter_map(|id| id.strip_prefix("tab_")?.parse::<usize>().ok())
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Delete persisted events for `tab_id` (used when cleaning up closed ephemeral tabs if desired).
     #[cfg(test)]
     pub(crate) fn delete_tab(&self, tab_id: &str) -> Result<()> {

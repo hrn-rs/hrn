@@ -497,6 +497,11 @@ impl MuxManager {
             .ok()
             .or_else(|| TabEventStore::open_in_memory().ok())
             .map(Arc::new);
+        if let Some(store) = &event_store {
+            initial_state.next_tab_index = initial_state
+                .next_tab_index
+                .max(store.max_tab_index().saturating_add(1));
+        }
         Self {
             runtime,
             host,
@@ -8562,6 +8567,54 @@ Do you want to proceed?\n\
             std::fs::write(config_path, raw)
                 .map_err(|e| HrnError::Io(format!("write test mux config: {e}")))
         }
+    }
+
+    #[test]
+    fn new_tab_ids_skip_ids_with_persisted_events() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "hrn-mux-tab-id-reuse-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&data_dir);
+        {
+            let store = TabEventStore::open(&data_dir).expect("open store");
+            store
+                .append(
+                    "tab_3",
+                    EventMeta {
+                        generation: 1,
+                        turn_id: None,
+                        step_id: None,
+                        sub_id: None,
+                    },
+                    TabEvent::TurnStart {
+                        turn_id: "t1".to_owned(),
+                        user_text: "old tab".to_owned(),
+                        client_msg_id: None,
+                    },
+                )
+                .expect("append");
+        }
+        let store = Arc::new(hrn_edge_store::SqliteStore::open_in_memory().expect("mem store"));
+        let runtime = AgentRuntime::new(
+            Arc::new(DummyLlm),
+            store,
+            hrn_harness::ToolRegistry::new(),
+            Arc::new(hrn_edge_tools::StdWorkspaceFs),
+            hrn_harness::HarnessConfig::default(),
+        );
+        let mgr = MuxManager::new_with_config(
+            Arc::new(RwLock::new(runtime)),
+            data_dir.clone(),
+            "admin-test-token".to_owned(),
+            MuxConfigDto::default(),
+            None,
+            Arc::new(JsonConfigMuxHost),
+        );
+        assert_eq!(mgr.allocate_tab_slot(false), ("tab_4".to_owned(), 4));
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 
     #[tokio::test]
