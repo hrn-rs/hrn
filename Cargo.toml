@@ -123,6 +123,13 @@ unsafe_code = "forbid"
 unreachable_pub = "warn"
 missing_docs = "warn"
 
+# Line tables keep file:line in first-party backtraces; full debuginfo made target/debug
+# mostly pdb. Dependencies carry none. `test` inherits this.
+[profile.dev]
+debug = "line-tables-only"
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 strip = "symbols"
 # Startup is dominated by the antivirus scan of the exe at launch (~5.4 ms per MB on Windows
