@@ -8,6 +8,7 @@ mod usage;
 mod v4;
 
 pub use history::{HistoryAgentEntry, HistoryScheme, LiveAgentsFn};
+pub use import::io::parse_timestamp_ms;
 pub use import::{
     ExternalSession, ImportOutcome, ImportSource, default_claude_dir, default_codex_dir,
     discover_all, discover_claude, discover_codex, import_claude, import_claude_file, import_codex,

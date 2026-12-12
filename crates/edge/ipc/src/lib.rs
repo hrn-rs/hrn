@@ -54,8 +54,8 @@ pub use mux_protocol::{
     TabEventEnvelope, TabEventsAttachment, TabRole, TabSessionActionKind, TabSessionActionRequest,
     TabStatus, TabTransport, WaitTabsMode, WaitTabsRequest, WaitTabsResponse, WorkspaceDto,
 };
-pub use mux_protocol::{ToolStatus, diff_line_counts};
 pub use mux_protocol::{MAX_ARTIFACT_ID_LEN, TabArtifact, is_valid_artifact_id};
+pub use mux_protocol::{ToolStatus, diff_line_counts};
 pub use native_msg::{
     MAX_NATIVE_MESSAGE_BYTES, MAX_NATIVE_READ_BYTES, MAX_NATIVE_WRITE_BYTES, read_native_message,
     write_native_message, write_native_message_chunked,
