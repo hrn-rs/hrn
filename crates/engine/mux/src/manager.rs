@@ -5205,7 +5205,9 @@ fn handle_structured_event(
         _ => {}
     }
 
-    let spilled = apply_artifact_spills(artifacts_dir, input.event);
+    let mut event = input.event;
+    runtime.enrich_event(&mut event);
+    let spilled = apply_artifact_spills(artifacts_dir, event);
     let env = mgr.append_tab_event(tab_id, meta, spilled);
     max_seq = max_seq.max(env.seq);
     let _ = runtime.live_tx.send(env.clone());
@@ -9568,6 +9570,213 @@ Do you want to proceed?\n\
             .await
             .expect("structured director wakeup");
         assert_eq!(lock_unpoisoned(&dir_mock.prompts).len(), 1);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn send_mock_event(tx: &mpsc::UnboundedSender<AgentSessionUpdate>, event: TabEvent) {
+        let _ = tx.send(AgentSessionUpdate::Event {
+            turn_id: Some("turn-1".to_owned()),
+            step_id: None,
+            sub_id: None,
+            event,
+            replaying: false,
+        });
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end structured tool event enrichment through the event store"
+    )]
+    async fn structured_tool_events_get_daemon_duration_counts_and_persist_tool_update() {
+        use hrn_edge_ipc::{DiffState, ToolStatus};
+        let (mgr, base) = make_test_manager("structured-tool-enrich", MuxConfigDto::default());
+        let work_dir = base.join("work");
+        let (_mock, tx) = insert_mock_structured_tab(&mgr, "tab_0", 0, TabRole::Session, &work_dir);
+        let handle = MuxBackendHandle(Arc::clone(&mgr));
+
+        send_mock_event(
+            &tx,
+            TabEvent::ToolStart {
+                call_id: "c1".to_owned(),
+                name: "Edit".to_owned(),
+                arguments: "{}".to_owned(),
+            },
+        );
+        send_mock_event(
+            &tx,
+            TabEvent::ToolUpdate {
+                call_id: "c1".to_owned(),
+                status: ToolStatus::Running,
+                title: None,
+                kind: None,
+            },
+        );
+        send_mock_event(
+            &tx,
+            TabEvent::ToolStart {
+                call_id: "c2".to_owned(),
+                name: "shell".to_owned(),
+                arguments: "{}".to_owned(),
+            },
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        send_mock_event(
+            &tx,
+            TabEvent::FileDiff {
+                call_id: "c1".to_owned(),
+                path: "src/a.rs".to_owned(),
+                unified_diff: "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,2 +1,3 @@\n x\n-a\n+b\n+c\n"
+                    .to_owned(),
+                state: DiffState::Applied,
+                artifact: None,
+                added: None,
+                removed: None,
+            },
+        );
+        send_mock_event(
+            &tx,
+            TabEvent::ToolDone {
+                call_id: "c1".to_owned(),
+                name: "Edit".to_owned(),
+                output: "ok".to_owned(),
+                is_error: false,
+                duration_ms: None,
+                exit_code: None,
+                artifact: None,
+            },
+        );
+        send_mock_event(
+            &tx,
+            TabEvent::ToolDone {
+                call_id: "c2".to_owned(),
+                name: "shell".to_owned(),
+                output: "ok".to_owned(),
+                is_error: false,
+                duration_ms: Some(7),
+                exit_code: Some(0),
+                artifact: None,
+            },
+        );
+        send_mock_event(
+            &tx,
+            TabEvent::ToolStart {
+                call_id: "c3".to_owned(),
+                name: "never_done".to_owned(),
+                arguments: "{}".to_owned(),
+            },
+        );
+
+        let runtime = {
+            let guard = lock_unpoisoned(&mgr.state);
+            Arc::clone(
+                guard
+                    .tabs
+                    .get("tab_0")
+                    .and_then(|t| t.backing.as_structured())
+                    .expect("structured runtime"),
+            )
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let replay = handle
+                .subscribe_tab_events("tab_0".to_owned(), 0)
+                .await
+                .expect("subscribe")
+                .replay;
+            if replay.len() >= 7 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out: {replay:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(runtime.tracked_tool_timer_count(), 1);
+
+        send_mock_event(
+            &tx,
+            TabEvent::TurnDone {
+                turn_id: "turn-1".to_owned(),
+                model: None,
+                text: String::new(),
+                usage: None,
+                context_window: None,
+            },
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while runtime.tracked_tool_timer_count() != 0 {
+            assert!(Instant::now() < deadline, "turn end must drop tool timers");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let replay = handle
+            .subscribe_tab_events("tab_0".to_owned(), 0)
+            .await
+            .expect("subscribe")
+            .replay;
+        let kinds: Vec<&str> = replay.iter().map(|e| e.event.kind_tag()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "tool_start",
+                "tool_update",
+                "tool_start",
+                "file_diff",
+                "tool_done",
+                "tool_done",
+                "tool_start",
+                "turn_done"
+            ]
+        );
+        assert!(matches!(
+            &replay[1].event,
+            TabEvent::ToolUpdate { status: ToolStatus::Running, call_id, .. } if call_id == "c1"
+        ));
+        assert!(matches!(
+            &replay[3].event,
+            TabEvent::FileDiff {
+                added: Some(2),
+                removed: Some(1),
+                ..
+            }
+        ));
+        assert!(matches!(
+            &replay[4].event,
+            TabEvent::ToolDone { duration_ms: Some(ms), .. } if *ms >= 25
+        ));
+        assert!(matches!(
+            &replay[5].event,
+            TabEvent::ToolDone {
+                duration_ms: Some(7),
+                ..
+            }
+        ));
+
+        for i in 0..300 {
+            send_mock_event(
+                &tx,
+                TabEvent::ToolStart {
+                    call_id: format!("flood-{i}"),
+                    name: "t".to_owned(),
+                    arguments: String::new(),
+                },
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let last = handle
+                .subscribe_tab_events("tab_0".to_owned(), 0)
+                .await
+                .expect("subscribe")
+                .replay
+                .len();
+            if last >= 8 + 300 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for flood");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(runtime.tracked_tool_timer_count(), 256);
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -290,6 +290,8 @@ pub(crate) fn apply_artifact_spills(artifacts_dir: &Path, event: TabEvent) -> Ta
             unified_diff,
             state,
             artifact,
+            added,
+            removed,
         } => {
             if artifact.is_none() && unified_diff.len() > ARTIFACT_SPILL_THRESHOLD_BYTES {
                 let (preview, spilled) =
@@ -300,6 +302,8 @@ pub(crate) fn apply_artifact_spills(artifacts_dir: &Path, event: TabEvent) -> Ta
                     unified_diff: preview,
                     state,
                     artifact: spilled,
+                    added,
+                    removed,
                 }
             } else {
                 TabEvent::FileDiff {
@@ -308,6 +312,8 @@ pub(crate) fn apply_artifact_spills(artifacts_dir: &Path, event: TabEvent) -> Ta
                     unified_diff,
                     state,
                     artifact,
+                    added,
+                    removed,
                 }
             }
         }
