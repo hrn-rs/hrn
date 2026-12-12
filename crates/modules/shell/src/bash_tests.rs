@@ -187,11 +187,11 @@ async fn a_service_that_exits_or_misses_its_deadline_fails_with_its_log() {
         &bash,
         &ctx,
         json!({"command": "echo slow-log; sleep 30", "name": "slow",
-               "ready": {"log": "never", "timeout": 0.3}}),
+               "ready": {"log": "never", "timeout": 2.5}}),
     )
     .await;
     assert!(
-        slow.is_error && slow.content.contains("not ready within 0.3s"),
+        slow.is_error && slow.content.contains("not ready within 2.5s"),
         "{}",
         slow.content
     );
