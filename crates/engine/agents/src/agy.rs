@@ -492,6 +492,7 @@ impl AgentSession for AgyAcpSession {
                                     model,
                                     text: String::new(),
                                     usage: None,
+                                    context_used: None,
                                 },
                                 replaying: false,
                             });

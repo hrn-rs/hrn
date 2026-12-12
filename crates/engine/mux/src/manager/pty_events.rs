@@ -173,6 +173,8 @@ fn transcript_target(tab: &TabEntry) -> Option<TailTarget> {
         path: PathBuf::from(path),
         generation: tab.pane_gen,
         artifacts_dir: tab.artifacts_dir.clone(),
+        launch_model: tab.dto.model.clone(),
+        cwd: tab.cwd.clone(),
     })
 }
 

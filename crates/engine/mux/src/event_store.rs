@@ -674,6 +674,7 @@ mod tests {
                     text: "done".to_owned(),
                     usage: None,
                     context_window: Some(200_000),
+                    context_used: None,
                 },
             )
             .expect("append e3");

@@ -1138,6 +1138,10 @@ pub enum TabEvent {
         /// Effective model context window size in tokens, when known.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context_window: Option<u64>,
+        /// Context tokens occupied by the latest request (prompt incl. cache read/write), when
+        /// known; `usage` may be a multi-request total.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_used: Option<u64>,
     },
     /// Active turn completed cleanly.
     TurnDone {
@@ -1154,6 +1158,10 @@ pub enum TabEvent {
         /// Effective model context window size in tokens, when known.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context_window: Option<u64>,
+        /// Context tokens occupied by the turn's last request (prompt incl. cache read/write),
+        /// when known; `usage` is the turn total.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_used: Option<u64>,
     },
     /// Active turn failed with a canonical error code (`hrn_kernel::turn_error_code::*`).
     TurnError {
@@ -2613,6 +2621,7 @@ mod tests {
             text: String::new(),
             usage: None,
             context_window: Some(1_048_576),
+            context_used: None,
         };
         let json = serde_json::to_value(&done).expect("ser");
         assert_eq!(json["context_window"], 1_048_576);
@@ -2625,9 +2634,23 @@ mod tests {
             legacy,
             TabEvent::LlmCall {
                 context_window: None,
+                context_used: None,
                 ..
             }
         ));
         assert!(crate::DAEMON_CAPABILITIES.contains(&"context_window"));
+        let llm = TabEvent::LlmCall {
+            model: "m".to_owned(),
+            first_token_ms: None,
+            duration_ms: 1,
+            finish_reason: hrn_kernel::FinishReason::Stop,
+            usage: None,
+            context_window: None,
+            context_used: Some(41_802),
+        };
+        let json = serde_json::to_value(&llm).expect("ser");
+        assert_eq!(json["context_used"], 41_802);
+        assert!(json.get("context_window").is_none());
+        assert_eq!(serde_json::from_value::<TabEvent>(json).expect("de"), llm);
     }
 }
