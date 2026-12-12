@@ -8,14 +8,20 @@
 
 use crate::event_store::{TabEventStore, TranscriptCursor, TranscriptEntry, apply_artifact_spills};
 use hrn_agents::parse_claude_todo_write;
-use hrn_edge_ipc::{AgentDriverKind, TabEvent, TabEventEnvelope};
-use hrn_edge_store::{JsonlTailer, TailEvent, TailEventKind, TailSource, TranscriptTailParser};
+use hrn_edge_ipc::{AgentDriverKind, DiagnosticSeverity, TabEvent, TabEventEnvelope};
+use hrn_edge_store::{
+    JsonlTailer, TailEvent, TailEventKind, TailSource, TranscriptTailParser, parse_timestamp_ms,
+};
 use hrn_kernel::{FinishReason, Result, Usage, turn_error_code};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
+
+/// Most history imported when a tab first attaches to an existing transcript; older lines are
+/// skipped so a long session cannot flood `tab_events.sqlite`.
+pub(crate) const MAX_INITIAL_IMPORT_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Interval between transcript polls for all eligible tabs.
 pub(crate) const TRANSCRIPT_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -52,6 +58,80 @@ struct MapperState {
     usage: Option<Usage>,
     #[serde(default)]
     tools: HashMap<String, PendingTool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_thinking: Option<PendingThinking>,
+    /// AGY tool calls awaiting their `GENERIC` result step, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    agy_queue: Vec<String>,
+    #[serde(default)]
+    call_seq: u64,
+}
+
+/// Thinking block held back until the rest of its Claude message (same `message.id`) arrives,
+/// since Claude Code writes each content block of one message as its own line.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct PendingThinking {
+    message_id: String,
+    text: String,
+}
+
+enum UserText {
+    Prompt(String),
+    Interrupt,
+    Command(String),
+    LocalOutput,
+}
+
+fn tag_inner<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = text.find(&open)? + open.len();
+    let end = text.get(start..)?.find(&close)? + start;
+    text.get(start..end).map(str::trim)
+}
+
+fn classify_user_text(text: &str) -> UserText {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("[Request interrupted by user") {
+        return UserText::Interrupt;
+    }
+    if trimmed.starts_with("<command-name>") {
+        let name = tag_inner(trimmed, "command-name").unwrap_or_default();
+        let args = tag_inner(trimmed, "command-args").unwrap_or_default();
+        let cmd = if args.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{name} {args}")
+        };
+        return UserText::Command(cmd);
+    }
+    if [
+        "<local-command-stdout>",
+        "<local-command-stderr>",
+        "<local-command-caveat>",
+    ]
+    .iter()
+    .any(|p| trimmed.starts_with(p))
+    {
+        return UserText::LocalOutput;
+    }
+    // AGY wraps the typed prompt in `<USER_REQUEST>` next to injected metadata blocks.
+    if let Some(inner) = tag_inner(trimmed, "USER_REQUEST") {
+        return UserText::Prompt(inner.to_owned());
+    }
+    UserText::Prompt(text.to_owned())
+}
+
+fn str_of<'a>(val: &'a Value, key: &str) -> &'a str {
+    val.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+fn diagnostic(severity: DiagnosticSeverity, message: String) -> TabEvent {
+    TabEvent::Diagnostic {
+        severity,
+        message,
+        artifact: None,
+    }
 }
 
 /// Stateful transcript-line to [`TabEvent`] mapper; its state survives restarts via
@@ -86,22 +166,172 @@ impl TranscriptMapper {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         let mut out: Vec<(Option<String>, TabEvent)> = Vec::new();
-
-        // Claude Code marks the end of an interactive turn with this record rather than a
-        // `stop_reason` on the last assistant entry.
-        if val.get("type").and_then(Value::as_str) == Some("system")
-            && val.get("subtype").and_then(Value::as_str) == Some("turn_duration")
-        {
-            self.close_turn(&mut out);
+        let source = self.parser.source();
+        let proceed = match source {
+            TailSource::Agy => self.agy_record(&val, &mut out),
+            _ => self.claude_record(&val, &mut out),
+        };
+        if !proceed {
             return finish(uuid, out);
         }
 
-        let mut thinking: Option<String> = None;
+        let message_id = (source == TailSource::Claude && str_of(&val, "type") == "assistant")
+            .then(|| {
+                val.get("message")
+                    .map_or("", |m| str_of(m, "id"))
+                    .to_owned()
+            })
+            .filter(|id| !id.is_empty());
+        let mut thinking = self.take_pending_thinking(message_id.as_deref(), &mut out);
         for ev in self.parser.parse_value(&val) {
             self.map_event(ev, uuid.as_deref(), &mut thinking, &mut out);
         }
-        self.flush_thinking(&mut thinking, &mut out);
+        match (message_id, thinking.take()) {
+            (Some(message_id), Some(text)) => {
+                self.state.pending_thinking = Some(PendingThinking { message_id, text });
+            }
+            (_, mut rest) => self.flush_thinking(&mut rest, &mut out),
+        }
+        if source == TailSource::Agy {
+            self.agy_after_response(&val, &mut out);
+        }
         finish(uuid, out)
+    }
+
+    /// Claude records that never reach the shared parser. Returns `true` to keep parsing.
+    fn claude_record(&mut self, val: &Value, out: &mut Vec<(Option<String>, TabEvent)>) -> bool {
+        match str_of(val, "type") {
+            // `isCompactSummary` user entries carry the post-compaction summary, not a prompt.
+            "user" => !val
+                .get("isCompactSummary")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            "assistant" => true,
+            "system" => {
+                match str_of(val, "subtype") {
+                    // Every split line of a message repeats its final `stop_reason`, so
+                    // `end_turn` fires mid-message; this record is the real end of the turn.
+                    "turn_duration" => self.close_turn(out),
+                    "compact_boundary" => {
+                        let trigger = val
+                            .get("compactMetadata")
+                            .map_or("", |m| str_of(m, "trigger"));
+                        let base = match str_of(val, "content") {
+                            "" => "Conversation compacted",
+                            c => c,
+                        };
+                        let message = if trigger.is_empty() {
+                            base.to_owned()
+                        } else {
+                            format!("{base} ({trigger})")
+                        };
+                        out.push((
+                            self.state.turn_id.clone(),
+                            diagnostic(DiagnosticSeverity::Info, message),
+                        ));
+                    }
+                    _ => {}
+                }
+                false
+            }
+            // `api-request-blob` and friends reuse `message.role` but are request snapshots.
+            _ => false,
+        }
+    }
+
+    /// AGY records handled outside the shared parser. Returns `true` to keep parsing.
+    fn agy_record(&mut self, val: &Value, out: &mut Vec<(Option<String>, TabEvent)>) -> bool {
+        match str_of(val, "type") {
+            "GENERIC" => {
+                self.agy_tool_result(val, out);
+                false
+            }
+            "CHECKPOINT" => {
+                out.push((
+                    self.state.turn_id.clone(),
+                    diagnostic(
+                        DiagnosticSeverity::Info,
+                        "Conversation compacted".to_owned(),
+                    ),
+                ));
+                false
+            }
+            "ERROR_MESSAGE" => {
+                let message: String = str_of(val, "error").chars().take(500).collect();
+                out.push((
+                    self.state.turn_id.clone(),
+                    diagnostic(DiagnosticSeverity::Warning, message),
+                ));
+                false
+            }
+            "SYSTEM_MESSAGE" => {
+                if !self.state.turn_open {
+                    self.open_turn(None, str_of(val, "content").to_owned(), out);
+                }
+                false
+            }
+            _ => true,
+        }
+    }
+
+    fn agy_tool_result(&mut self, val: &Value, out: &mut Vec<(Option<String>, TabEvent)>) {
+        if self.state.agy_queue.is_empty() {
+            return;
+        }
+        let call_id = self.state.agy_queue.remove(0);
+        let output = str_of(val, "content").to_owned();
+        let exit_code = output.find("exited with code ").and_then(|i| {
+            let rest = output.get(i + "exited with code ".len()..)?;
+            let digits: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '-')
+                .collect();
+            digits.parse::<i32>().ok()
+        });
+        let is_error = str_of(val, "status") == "ERROR" || exit_code.is_some_and(|c| c != 0);
+        let ts = val.get("created_at").and_then(parse_timestamp_ms);
+        let (turn_id, mut event) = self.tool_done(call_id, None, output, is_error, ts);
+        if let TabEvent::ToolDone {
+            exit_code: slot, ..
+        } = &mut event
+        {
+            *slot = exit_code;
+        }
+        out.push((turn_id, event));
+    }
+
+    fn agy_after_response(&mut self, val: &Value, out: &mut Vec<(Option<String>, TabEvent)>) {
+        if str_of(val, "type") != "PLANNER_RESPONSE" {
+            return;
+        }
+        let no_calls = val
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty);
+        match str_of(val, "status") {
+            "CANCELED" => self.fail_turn(turn_error_code::CANCELLED, "turn cancelled", out),
+            "DONE" if no_calls => self.close_turn(out),
+            _ => {}
+        }
+    }
+
+    fn take_pending_thinking(
+        &mut self,
+        message_id: Option<&str>,
+        out: &mut Vec<(Option<String>, TabEvent)>,
+    ) -> Option<String> {
+        let pending = self.state.pending_thinking.take()?;
+        if message_id == Some(pending.message_id.as_str()) {
+            return Some(pending.text);
+        }
+        self.flush_thinking(&mut Some(pending.text), out);
+        None
+    }
+
+    fn flush_pending_thinking(&mut self, out: &mut Vec<(Option<String>, TabEvent)>) {
+        if let Some(pending) = self.state.pending_thinking.take() {
+            self.flush_thinking(&mut Some(pending.text), out);
+        }
     }
 
     fn map_event(
@@ -115,8 +345,20 @@ impl TranscriptMapper {
         match ev.kind {
             TailEventKind::UserPrompt { text } => {
                 self.flush_thinking(thinking, out);
-                self.close_turn(out);
-                self.open_turn(uuid, text, out);
+                match classify_user_text(&text) {
+                    UserText::Interrupt => {
+                        self.fail_turn(turn_error_code::CANCELLED, "interrupted by user", out);
+                    }
+                    UserText::Command(cmd) => out.push((
+                        self.state.turn_id.clone(),
+                        diagnostic(DiagnosticSeverity::Info, cmd),
+                    )),
+                    UserText::LocalOutput => {}
+                    UserText::Prompt(prompt) => {
+                        self.close_turn(out);
+                        self.open_turn(uuid, prompt, out);
+                    }
+                }
             }
             TailEventKind::Thinking { text } => {
                 let slot = thinking.get_or_insert_with(String::new);
@@ -148,7 +390,10 @@ impl TranscriptMapper {
                 name,
                 output,
                 is_error,
-            } => self.tool_done(id, name, output, is_error, ts, out),
+            } => {
+                self.state.agy_queue.retain(|q| q != &id);
+                out.push(self.tool_done(id, name, output, is_error, ts));
+            }
             TailEventKind::Usage { model, usage } => {
                 if model.is_some() {
                     self.state.model = model;
@@ -164,7 +409,7 @@ impl TranscriptMapper {
                     self.state.model = model;
                 }
                 match finish_reason {
-                    Some(FinishReason::Stop) => {
+                    Some(FinishReason::Stop) if self.parser.source() != TailSource::Claude => {
                         self.flush_thinking(thinking, out);
                         self.close_turn(out);
                     }
@@ -214,6 +459,19 @@ impl TranscriptMapper {
         ts: Option<i64>,
         out: &mut Vec<(Option<String>, TabEvent)>,
     ) {
+        let call_id = if self.parser.source() == TailSource::Agy && call_id.starts_with("agy_call_")
+        {
+            // AGY calls carry no id and the parser's counter restarts with the daemon.
+            self.state.call_seq = self.state.call_seq.saturating_add(1);
+            let id = format!("agy_call_{}", self.state.call_seq);
+            self.state.agy_queue.push(id.clone());
+            id
+        } else {
+            call_id
+        };
+        if self.state.tools.contains_key(&call_id) {
+            return;
+        }
         if name == "TodoWrite"
             && let Some(phases) = serde_json::from_str::<Value>(&arguments)
                 .ok()
@@ -249,8 +507,7 @@ impl TranscriptMapper {
         output: String,
         is_error: bool,
         ts: Option<i64>,
-        out: &mut Vec<(Option<String>, TabEvent)>,
-    ) {
+    ) -> (Option<String>, TabEvent) {
         let pending = self.state.tools.remove(&call_id);
         let duration_ms = match (pending.as_ref().and_then(|p| p.started_ms), ts) {
             (Some(start), Some(end)) if end >= start => u64::try_from(end - start).ok(),
@@ -259,7 +516,7 @@ impl TranscriptMapper {
         let name = name
             .or_else(|| pending.map(|p| p.name))
             .unwrap_or_else(|| "tool".to_owned());
-        out.push((
+        (
             self.state.turn_id.clone(),
             TabEvent::ToolDone {
                 call_id,
@@ -270,7 +527,7 @@ impl TranscriptMapper {
                 exit_code: None,
                 artifact: None,
             },
-        ));
+        )
     }
 
     fn flush_thinking(
@@ -290,6 +547,7 @@ impl TranscriptMapper {
     }
 
     fn close_turn(&mut self, out: &mut Vec<(Option<String>, TabEvent)>) {
+        self.flush_pending_thinking(out);
         if !self.state.turn_open {
             return;
         }
@@ -308,6 +566,7 @@ impl TranscriptMapper {
     }
 
     fn fail_turn(&mut self, code: &str, message: &str, out: &mut Vec<(Option<String>, TabEvent)>) {
+        self.flush_pending_thinking(out);
         if !self.state.turn_open {
             return;
         }
@@ -368,6 +627,25 @@ impl TabTranscriptTail {
             None if store.last_seq(&target.tab_id) > 0 => (eof(), String::new(), true),
             None => (0, String::new(), true),
         };
+        let mut skipped_note = Vec::new();
+        let offset = if fresh && offset == 0 {
+            let (start, skipped) = bounded_import_start(&target.path, MAX_INITIAL_IMPORT_BYTES);
+            if skipped > 0 {
+                skipped_note.push(TranscriptEntry {
+                    uuid: None,
+                    events: vec![(
+                        None,
+                        diagnostic(
+                            DiagnosticSeverity::Info,
+                            format!("Earlier transcript history skipped ({skipped} bytes)"),
+                        ),
+                    )],
+                });
+            }
+            start
+        } else {
+            offset
+        };
         let tail = Self {
             path: target.path.clone(),
             generation: target.generation,
@@ -375,7 +653,7 @@ impl TabTranscriptTail {
             mapper: TranscriptMapper::new(target.source, &state_json),
         };
         if fresh {
-            store.commit_transcript_batch(&target.tab_id, Vec::new(), &tail.cursor())?;
+            store.commit_transcript_batch(&target.tab_id, skipped_note, &tail.cursor())?;
         }
         Ok(tail)
     }
@@ -388,6 +666,30 @@ impl TabTranscriptTail {
             state_json: self.mapper.state_json(),
         }
     }
+}
+
+/// Start offset for importing at most the last `max_bytes` of `path`, aligned to the next line
+/// start, plus the number of bytes skipped.
+fn bounded_import_start(path: &std::path::Path, max_bytes: u64) -> (u64, u64) {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return (0, 0);
+    };
+    let len = file.metadata().map_or(0, |m| m.len());
+    if len <= max_bytes {
+        return (0, 0);
+    }
+    // Start one byte early so a cut that already sits on a line start keeps that line.
+    let probe_from = len - max_bytes - 1;
+    if file.seek(SeekFrom::Start(probe_from)).is_err() {
+        return (0, 0);
+    }
+    let mut buf = Vec::new();
+    let _ = file.by_ref().take(max_bytes + 1).read_to_end(&mut buf);
+    let start = buf.iter().position(|&b| b == b'\n').map_or(len, |pos| {
+        probe_from + u64::try_from(pos).unwrap_or(max_bytes) + 1
+    });
+    (start, start)
 }
 
 /// Run one blocking poll for `target`, committing newly mapped events and returning them for
@@ -826,6 +1128,279 @@ mod tests {
             }
             other => panic!("expected spilled ToolDone, got {other:?}"),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const CLAUDE_FIXTURE: &str = include_str!("testdata/claude_pty_transcript.jsonl");
+    const AGY_FIXTURE: &str = include_str!("testdata/agy_pty_transcript.jsonl");
+
+    fn map_all(source: TailSource, text: &str) -> Vec<(Option<String>, TabEvent)> {
+        let mut mapper = TranscriptMapper::new(source, "");
+        text.lines()
+            .filter_map(|l| mapper.map_line(l))
+            .flat_map(|e| e.events)
+            .collect()
+    }
+
+    fn tags(events: &[(Option<String>, TabEvent)]) -> Vec<&'static str> {
+        events.iter().map(|(_, e)| e.kind_tag()).collect()
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one assertion per real record shape in the Claude fixture"
+    )]
+    fn claude_fixture_maps_real_record_shapes() {
+        let events = map_all(TailSource::Claude, CLAUDE_FIXTURE);
+        assert_eq!(
+            tags(&events),
+            vec![
+                "diagnostic",
+                "turn_start",
+                "assistant_message",
+                "tool_start",
+                "todos_updated",
+                "tool_start",
+                "tool_done",
+                "tool_done",
+                "assistant_message",
+                "turn_done",
+                "turn_start",
+                "tool_start",
+                "tool_done",
+                "turn_error",
+                "turn_start",
+                "diagnostic",
+                "assistant_message",
+                "turn_done",
+                "turn_start",
+                "assistant_message",
+                "turn_done",
+                "turn_start",
+                "assistant_message",
+                "turn_error",
+            ]
+        );
+        let starts: Vec<&str> = events
+            .iter()
+            .filter_map(|(_, e)| match e {
+                TabEvent::TurnStart { user_text, .. } => Some(user_text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts[0], "Build the widget");
+        assert!(starts[3].starts_with("<task-notification>"));
+        assert!(
+            starts
+                .iter()
+                .all(|t| !t.contains("system-reminder") && !t.contains("Synthetic summary")),
+            "request blobs and compact summaries must not become prompts: {starts:?}"
+        );
+        assert!(matches!(
+            &events[0].1,
+            TabEvent::Diagnostic { message, .. } if message == "/model opus"
+        ));
+        assert!(matches!(
+            &events[2].1,
+            TabEvent::AssistantMessage { text, thinking: Some(t) }
+                if text.is_empty() && t == "Plan the widget build."
+        ));
+        assert!(matches!(
+            &events[6].1,
+            TabEvent::ToolDone { call_id, name, duration_ms: Some(2300), is_error: false, .. }
+                if call_id == "toolu_1" && name == "Bash"
+        ));
+        assert!(matches!(
+            &events[8].1,
+            TabEvent::AssistantMessage { text, thinking: Some(t) }
+                if text == "Widget built." && t == "Summarize the result."
+        ));
+        assert!(matches!(
+            &events[9],
+            (Some(t), TabEvent::TurnDone { turn_id, text, .. })
+                if t == "u-1" && turn_id == "u-1" && text == "Widget built."
+        ));
+        assert!(matches!(
+            &events[12].1,
+            TabEvent::ToolDone {
+                is_error: true,
+                duration_ms: Some(3000),
+                ..
+            }
+        ));
+        assert!(matches!(
+            &events[13].1,
+            TabEvent::TurnError { turn_id, code, .. } if turn_id == "u-2" && code == "cancelled"
+        ));
+        assert!(matches!(
+            &events[15],
+            (Some(t), TabEvent::Diagnostic { message, .. })
+                if t == "u-3" && message == "Conversation compacted (auto)"
+        ));
+        assert!(matches!(
+            &events[23].1,
+            TabEvent::TurnError { turn_id, .. } if turn_id == "u-5"
+        ));
+        assert!(
+            events.iter().all(|(_, e)| !matches!(
+                e,
+                TabEvent::ToolStart { call_id, .. } if call_id == "toolu_blob"
+            )),
+            "api-request-blob tool_use must not leak"
+        );
+        assert!(events.iter().all(|(_, e)| !matches!(
+            e,
+            TabEvent::AssistantMessage { text, .. } if text.contains("sidechain")
+        )));
+    }
+
+    #[test]
+    fn agy_fixture_pairs_generic_results_and_detects_turn_ends() {
+        let events = map_all(TailSource::Agy, AGY_FIXTURE);
+        assert_eq!(
+            tags(&events),
+            vec![
+                "turn_start",
+                "assistant_message",
+                "tool_start",
+                "tool_start",
+                "tool_done",
+                "tool_done",
+                "assistant_message",
+                "turn_done",
+                "turn_start",
+                "tool_start",
+                "tool_done",
+                "diagnostic",
+                "assistant_message",
+                "turn_error",
+                "diagnostic",
+                "turn_start",
+                "assistant_message",
+                "turn_done",
+            ]
+        );
+        assert!(matches!(
+            &events[0].1,
+            TabEvent::TurnStart { user_text, .. } if user_text == "List the files"
+        ));
+        assert!(matches!(
+            &events[4].1,
+            TabEvent::ToolDone {
+                call_id, name, exit_code: Some(0), is_error: false, duration_ms: Some(2000), ..
+            } if call_id == "agy_call_1" && name == "run_command"
+        ));
+        assert!(matches!(
+            &events[5].1,
+            TabEvent::ToolDone { name, is_error: true, exit_code: None, .. } if name == "read_file"
+        ));
+        assert!(matches!(
+            &events[7].1,
+            TabEvent::TurnDone { text, .. } if text == "One file: a.txt."
+        ));
+        assert!(matches!(
+            &events[10].1,
+            TabEvent::ToolDone { call_id, exit_code: Some(2), is_error: true, .. }
+                if call_id == "agy_call_3"
+        ));
+        assert!(matches!(
+            &events[11].1,
+            TabEvent::Diagnostic {
+                severity: DiagnosticSeverity::Warning,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &events[13].1,
+            TabEvent::TurnError { code, .. } if code == "cancelled"
+        ));
+        assert!(matches!(
+            &events[15].1,
+            TabEvent::TurnStart { user_text, .. } if user_text == "Thanks"
+        ));
+    }
+
+    #[test]
+    fn fixtures_survive_a_restart_after_every_line() {
+        for (source, text, file) in [
+            (TailSource::Claude, CLAUDE_FIXTURE, "claude.jsonl"),
+            (TailSource::Agy, AGY_FIXTURE, "agy.jsonl"),
+        ] {
+            let dir = temp_dir("fixture-restart");
+            let store = TabEventStore::open(&dir).expect("open store");
+            let t = TailTarget {
+                source,
+                ..target(&dir, file, 1)
+            };
+            std::fs::write(&t.path, "").expect("create");
+            let mut streamed = Vec::new();
+            for line in text.lines() {
+                append_lines(&t.path, &[line.to_owned()]);
+                let mut slot = None;
+                streamed.extend(poll_transcript(&store, &mut slot, &t).expect("poll"));
+            }
+            let expected = map_all(source, text);
+            let got: Vec<&TabEvent> = streamed.iter().map(|e| &e.event).collect();
+            let want: Vec<&TabEvent> = expected.iter().map(|(_, e)| e).collect();
+            assert_eq!(got, want, "{file}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn first_import_of_a_huge_transcript_is_bounded() {
+        let dir = temp_dir("bounded");
+        let store = TabEventStore::open(&dir).expect("open store");
+        let t = target(&dir, "big.jsonl", 1);
+        let filler = "f".repeat(2000);
+        let line_count: usize = 2600;
+        let mut lines = Vec::with_capacity(line_count);
+        for i in 0..line_count {
+            lines.push(user(
+                &format!("u{i}"),
+                "2026-01-01T00:00:00Z",
+                &format!("{i} {filler}"),
+            ));
+        }
+        append_lines(&t.path, &lines);
+        let len = std::fs::metadata(&t.path).expect("meta").len();
+        assert!(len > MAX_INITIAL_IMPORT_BYTES);
+
+        let mut slot = None;
+        let envs = poll_transcript(&store, &mut slot, &t).expect("poll");
+        let all = store
+            .read_after("tab_7", 0, DEFAULT_REPLAY_LIMIT)
+            .expect("replay");
+        assert!(matches!(
+            &all[0].event,
+            TabEvent::Diagnostic { message, .. } if message.starts_with("Earlier transcript history skipped")
+        ));
+        let starts = envs
+            .iter()
+            .filter(|e| matches!(e.event, TabEvent::TurnStart { .. }))
+            .count();
+        assert!(
+            starts > 0 && starts < line_count,
+            "imported {starts} prompts"
+        );
+        let line_len = u64::try_from(lines[0].len() + 1).expect("len");
+        assert!(u64::try_from(starts).expect("n") * line_len <= MAX_INITIAL_IMPORT_BYTES);
+        assert!(matches!(
+            &envs.last().expect("last").event,
+            TabEvent::TurnStart { user_text, .. } if user_text.starts_with("2599 ")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_import_start_aligns_to_the_next_line() {
+        let dir = temp_dir("align");
+        let path = dir.join("t.jsonl");
+        std::fs::write(&path, "aaaa\nbbbb\ncccc\n").expect("write");
+        assert_eq!(bounded_import_start(&path, 100), (0, 0));
+        assert_eq!(bounded_import_start(&path, 7), (10, 10));
+        assert_eq!(bounded_import_start(&path, 5), (10, 10));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

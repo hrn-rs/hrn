@@ -1,0 +1,13 @@
+{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-01-01T10:00:00Z","content":"<USER_REQUEST>\nList the files\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-01-01T10:00:00+00:00.\n</ADDITIONAL_METADATA>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-01-01T10:00:01Z","model":"agy-test-model","input_tokens":"120","cache_read_tokens":"30","output_tokens":"40","thinking":"Need a listing.","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"ls\"","toolSummary":"\"List\""}},{"name":"read_file","args":{"AbsolutePath":"\"/work/demo/a.txt\""}}]}
+{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-01-01T10:00:03Z","content":"Created At: 2026-01-01T10:00:02Z\nCompleted At: 2026-01-01T10:00:03Z\nCommand exited with code 0.\n\nCommand output:\na.txt\n"}
+{"step_index":3,"source":"MODEL","type":"GENERIC","status":"ERROR","created_at":"2026-01-01T10:00:04Z","content":"file not found","truncated_fields":["content"]}
+{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-01-01T10:00:05Z","model":"agy-test-model","input_tokens":"150","output_tokens":"20","content":"One file: a.txt."}
+{"step_index":5,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-01-01T10:01:00Z","content":"The following is a <SYSTEM_MESSAGE> not actually sent by the user: background job done."}
+{"step_index":6,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-01-01T10:01:01Z","model":"agy-test-model","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"make test\""}}]}
+{"step_index":7,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-01-01T10:01:03Z","content":"Command exited with code 2.\n\nCommand output:\nFAIL\n"}
+{"step_index":8,"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE","created_at":"2026-01-01T10:01:04Z","error":"API error (attempt 1): transport error (Unavailable, HTTP 503)"}
+{"step_index":9,"source":"MODEL","type":"PLANNER_RESPONSE","status":"CANCELED","created_at":"2026-01-01T10:01:05Z","model":"agy-test-model","content":"Partial"}
+{"step_index":10,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","created_at":"2026-01-01T10:02:00Z","content":"# Resuming from a compaction\n\nSynthetic summary.","truncated_fields":["content"]}
+{"step_index":4,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-01-01T10:03:00Z","content":"<USER_REQUEST>\nThanks\n</USER_REQUEST>"}
+{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-01-01T10:03:01Z","model":"agy-test-model","content":"You're welcome."}

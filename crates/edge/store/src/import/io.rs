@@ -356,7 +356,7 @@ pub(crate) fn clip_title(raw: &str, max_chars: usize) -> String {
 }
 
 /// Parse an integer epoch (ms or seconds) or ISO-8601 / RFC3339 timestamp string into Unix ms.
-pub(crate) fn parse_timestamp_ms(val: &Value) -> Option<i64> {
+pub fn parse_timestamp_ms(val: &Value) -> Option<i64> {
     if let Some(n) = val.as_i64() {
         return Some(if n.abs() < 10_000_000_000 {
             n.saturating_mul(1000)
