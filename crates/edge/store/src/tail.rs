@@ -1310,12 +1310,6 @@ fn parse_agy_usage(val: &Value) -> Option<Usage> {
                 || val.get("input_tokens").is_some())
             .then_some(val)
         })?;
-    let prompt_tokens = raw
-        .get("prompt_tokens")
-        .or_else(|| raw.get("promptTokenCount"))
-        .or_else(|| raw.get("input_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
     let completion_tokens = raw
         .get("completion_tokens")
         .or_else(|| raw.get("candidatesTokenCount"))
@@ -1331,6 +1325,22 @@ fn parse_agy_usage(val: &Value) -> Option<Usage> {
         .get("cache_write_tokens")
         .or_else(|| raw.get("cache_creation_input_tokens"))
         .and_then(Value::as_u64);
+    // `prompt_tokens` / Gemini `promptTokenCount` already include cached tokens; AGY planner
+    // `input_tokens` does not, and `Usage.prompt_tokens` must.
+    let prompt_tokens = raw
+        .get("prompt_tokens")
+        .or_else(|| raw.get("promptTokenCount"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            raw.get("input_tokens")
+                .and_then(Value::as_u64)
+                .map(|input| {
+                    input
+                        .saturating_add(cache_read_tokens.unwrap_or(0))
+                        .saturating_add(cache_write_tokens.unwrap_or(0))
+                })
+        })
+        .unwrap_or(0);
     let reasoning_tokens = raw
         .get("reasoning_tokens")
         .or_else(|| raw.get("thoughtsTokenCount"))
@@ -1696,5 +1706,10 @@ mod tests {
                     text: "Done cleanly.".to_owned(),
                 }
         }));
+        assert!(events.iter().any(|ev| matches!(
+            &ev.kind,
+            TailEventKind::Usage { usage, .. }
+                if usage.prompt_tokens == 2057 + 7251 && usage.cache_read_tokens == Some(7251)
+        )));
     }
 }

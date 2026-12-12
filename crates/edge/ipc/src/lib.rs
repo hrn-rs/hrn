@@ -4,6 +4,7 @@ pub mod auth;
 pub mod bridge;
 pub mod client;
 pub mod collab;
+pub mod context_window;
 pub mod cred_proxy;
 pub mod hook_sink;
 pub mod http_util;
@@ -27,6 +28,7 @@ pub use auth::{
 };
 pub use bridge::{BridgeServer, Reply, ToolBridge, call_bridge, tool_shim};
 pub use client::{DaemonEventStream, IpcClient};
+pub use context_window::{infer_context_window, model_context_window};
 pub use cred_proxy::AcpCredProxy;
 pub use hook_sink::{parse_hook_payload, post_hook_sync, read_hook_stdin_json};
 pub use mobile_web::{
@@ -66,8 +68,8 @@ pub use protocol::{
     SessionSummaryDto, StartTurnRequest, SteerRequest,
 };
 pub use protocol::{
-    CAP_ARTIFACTS, CAP_FILE_DIFF, CAP_PTY_JSONL_TRANSCRIPT, CAP_TAB_EVENTS_SSE, CAP_TOOL_DURATION,
-    CAP_TOOL_STATUS, DAEMON_CAPABILITIES, daemon_capabilities,
+    CAP_ARTIFACTS, CAP_CONTEXT_WINDOW, CAP_FILE_DIFF, CAP_PTY_JSONL_TRANSCRIPT, CAP_TAB_EVENTS_SSE,
+    CAP_TOOL_DURATION, CAP_TOOL_STATUS, DAEMON_CAPABILITIES, daemon_capabilities,
 };
 pub use qr::{QrMatrix, render_half_blocks, render_half_blocks_inverted};
 pub use relay_ws::{
