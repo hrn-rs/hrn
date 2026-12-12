@@ -389,7 +389,7 @@ fn project_cannot_hijack_update_or_loosen_commit_policies() {
             LayerSource::Global,
             tbl(r#"
 [update]
-repo = "lunateque/harness"
+repo = "hrn-rs/hrn"
 channel = "stable"
 
 [commit]
@@ -412,7 +412,7 @@ changelog = true
     let merged = merge_layer_list(&layers, Path::new("/repo"), None);
     assert_eq!(
         merged.get("update.repo").and_then(toml::Value::as_str),
-        Some("lunateque/harness")
+        Some("hrn-rs/hrn")
     );
     assert_eq!(
         merged.get("update.channel").and_then(toml::Value::as_str),

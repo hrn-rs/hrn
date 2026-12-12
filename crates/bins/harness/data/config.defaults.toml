@@ -45,7 +45,7 @@ enabled = true
 changelog = false
 
 [update]
-repo = "lunateque/harness"
+repo = "hrn-rs/hrn"
 channel = "stable"
 
 [interaction]

@@ -612,7 +612,7 @@ mod tests {
         assert_eq!(
             extract_session_id_from_transcript(
                 AgentDriverKind::Claude,
-                &format!("C:\\Users\\Anek\\.claude\\projects\\proj\\{claude_uuid}.jsonl")
+                &format!("C:\\Users\\dev\\.claude\\projects\\proj\\{claude_uuid}.jsonl")
             )
             .as_deref(),
             Some(claude_uuid)

@@ -554,7 +554,7 @@ mod tests {
             driver: "agy".to_owned(),
             event: "AfterAgent".to_owned(),
             payload: json!({
-                "transcript_path": format!("C:\\Users\\Anek\\.gemini\\antigravity-cli\\brain\\{agy_uuid}\\.system_generated\\logs\\transcript.jsonl")
+                "transcript_path": format!("C:\\Users\\dev\\.gemini\\antigravity-cli\\brain\\{agy_uuid}\\.system_generated\\logs\\transcript.jsonl")
             }),
         });
         assert_eq!(agy.cli_session_id.as_deref(), Some(agy_uuid));

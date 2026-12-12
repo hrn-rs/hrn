@@ -217,6 +217,31 @@ impl MobileWebBackend for MockMobileBackend {
     }
 }
 
+/// Windows answers a loopback connect with WSAETIMEDOUT or a refusal when the box is
+/// saturated by parallel test binaries, even though the listener is bound and accepting.
+async fn connect_loopback(addr: SocketAddr) -> TcpStream {
+    let mut last = None;
+    for attempt in 0..5u32 {
+        match tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => return stream,
+            Ok(Err(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::AddrNotAvailable
+                ) =>
+            {
+                last = Some(e.to_string());
+            }
+            Ok(Err(e)) => panic!("connect {addr}: {e}"),
+            Err(_) => last = Some("no answer in 5s".to_owned()),
+        }
+        tokio::time::sleep(Duration::from_millis(50 << attempt)).await;
+    }
+    panic!("connect {addr}: {}", last.unwrap_or_default());
+}
+
 async fn send_http(
     addr: SocketAddr,
     method: Method,
@@ -224,7 +249,7 @@ async fn send_http(
     bearer: Option<&str>,
     body: Option<&str>,
 ) -> http::Response<Incoming> {
-    let stream = TcpStream::connect(addr).await.expect("connect");
+    let stream = connect_loopback(addr).await;
     let (mut sender, conn) = client_http1::handshake(TokioIo::new(stream))
         .await
         .expect("handshake");

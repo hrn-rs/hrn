@@ -22,16 +22,16 @@ fn update_check_parses_release() {
         "tag_name": "v9.2.1",
         "prerelease": false,
         "draft": false,
-        "html_url": "https://github.com/lunateque/harness/releases/tag/v9.2.1",
+        "html_url": "https://github.com/hrn-rs/hrn/releases/tag/v9.2.1",
         "assets": [
             {
                 "name": "hrn-v9.2.1-x86_64-pc-windows-msvc.zip",
-                "browser_download_url": "https://github.com/lunateque/harness/releases/download/v9.2.1/hrn-v9.2.1-x86_64-pc-windows-msvc.zip",
+                "browser_download_url": "https://github.com/hrn-rs/hrn/releases/download/v9.2.1/hrn-v9.2.1-x86_64-pc-windows-msvc.zip",
                 "size": 1024
             },
             {
                 "name": "SHA256SUMS",
-                "browser_download_url": "https://github.com/lunateque/harness/releases/download/v9.2.1/SHA256SUMS",
+                "browser_download_url": "https://github.com/hrn-rs/hrn/releases/download/v9.2.1/SHA256SUMS",
                 "size": 128
             }
         ]
@@ -100,11 +100,11 @@ fn update_replace_rename_dance() {
 #[test]
 fn update_rejects_non_https_and_untrusted_hosts() {
     for bad in [
-        "http://api.github.com/repos/lunateque/harness/releases/latest",
+        "http://api.github.com/repos/hrn-rs/hrn/releases/latest",
         "https://evil.example.com/hrn.zip",
         "https://api.github.com@evil.example.com/hrn.zip",
         "https://github.com.evil.com/hrn.zip",
-        "https://github.com:8443/lunateque/harness/releases/download/v1/hrn.zip",
+        "https://github.com:8443/hrn-rs/hrn/releases/download/v1/hrn.zip",
         "file:///etc/passwd",
         "https://github.com/foo\r\nbar",
     ] {
@@ -114,8 +114,8 @@ fn update_rejects_non_https_and_untrusted_hosts() {
         );
     }
     for ok in [
-        "https://api.github.com/repos/lunateque/harness/releases/latest",
-        "https://github.com/lunateque/harness/releases/download/v1.0.0/hrn.zip",
+        "https://api.github.com/repos/hrn-rs/hrn/releases/latest",
+        "https://github.com/hrn-rs/hrn/releases/download/v1.0.0/hrn.zip",
         "https://objects.githubusercontent.com/github-production-release-asset-123/abc",
         "https://release-assets.githubusercontent.com/foo/bar",
     ] {
@@ -143,7 +143,7 @@ fn update_rejects_invalid_repo_slugs_and_missing_checksums() {
             "expected repo slug `{bad}` to be rejected"
         );
     }
-    assert!(validate_repo_slug("lunateque/harness").is_ok());
+    assert!(validate_repo_slug("hrn-rs/hrn").is_ok());
 
     let no_sum_rel = ReleaseInfo {
         tag_name: "v2.0.0".to_owned(),
@@ -152,8 +152,8 @@ fn update_rejects_invalid_repo_slugs_and_missing_checksums() {
         html_url: String::new(),
         assets: vec![ReleaseAsset {
             name: "hrn-v2.0.0-x86_64-pc-windows-msvc.zip".to_owned(),
-            browser_download_url:
-                "https://github.com/lunateque/harness/releases/download/v2.0.0/a.zip".to_owned(),
+            browser_download_url: "https://github.com/hrn-rs/hrn/releases/download/v2.0.0/a.zip"
+                .to_owned(),
             size: 100,
         }],
     };
