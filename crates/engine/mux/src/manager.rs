@@ -324,6 +324,9 @@ struct MuxState {
     tabs: HashMap<String, TabEntry>,
     panes: HashMap<String, PaneHandle>,
     restarting_tabs: HashSet<String>,
+    /// Tabs that passed the tab limits and are still spawning (see [`TabReservation`]).
+    pending_tabs: usize,
+    pending_ws_sessions: HashMap<String, usize>,
     last_director: Option<PersistedTabRecord>,
     last_subdirectors: Vec<PersistedTabRecord>,
     recent_closed: Vec<PersistedTabRecord>,
@@ -339,6 +342,8 @@ impl MuxState {
             tabs: HashMap::new(),
             panes: HashMap::new(),
             restarting_tabs: HashSet::new(),
+            pending_tabs: 0,
+            pending_ws_sessions: HashMap::new(),
             last_director: None,
             last_subdirectors: Vec::new(),
             recent_closed: Vec::new(),
@@ -431,6 +436,31 @@ impl Drop for RestartingTabGuard {
     fn drop(&mut self) {
         let mut guard = lock_unpoisoned(&self.mgr.state);
         guard.restarting_tabs.remove(&self.tab_id);
+    }
+}
+
+/// A slot under the tab limits, counted until the created tab is in `MuxState::tabs` (or its
+/// creation failed); spawning awaits, so concurrent creations would otherwise all pass the check.
+struct TabReservation {
+    mgr: Arc<MuxManager>,
+    total: bool,
+    ws_id: Option<String>,
+}
+
+impl Drop for TabReservation {
+    fn drop(&mut self) {
+        let mut guard = lock_unpoisoned(&self.mgr.state);
+        if self.total {
+            guard.pending_tabs = guard.pending_tabs.saturating_sub(1);
+        }
+        if let Some(ws_id) = &self.ws_id
+            && let Some(n) = guard.pending_ws_sessions.get_mut(ws_id)
+        {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                guard.pending_ws_sessions.remove(ws_id);
+            }
+        }
     }
 }
 
@@ -1669,7 +1699,8 @@ impl MuxManager {
                     .await;
             }
         };
-        self.enforce_tab_limits(tab_role, ws_binding.as_ref())
+        let _reservation = self
+            .enforce_tab_limits(tab_role, ws_binding.as_ref())
             .await?;
 
         let base_url = self.base_url()?;
@@ -2929,31 +2960,37 @@ impl MuxManager {
         self: &Arc<Self>,
         tab_role: TabRole,
         ws_binding: Option<&WorkspaceBinding>,
-    ) -> Result<()> {
+    ) -> Result<TabReservation> {
         let (max_per_ws, max_total) = {
             let cfg = lock_unpoisoned(&self.mux_config);
             (cfg.max_tabs_per_workspace, cfg.max_total_tabs)
         };
+        let mut reservation = TabReservation {
+            mgr: Arc::clone(self),
+            total: false,
+            ws_id: None,
+        };
         if tab_role == TabRole::Session
-            && max_per_ws > 0
             && let Some(ws) = ws_binding
         {
-            self.enforce_workspace_tab_limit(ws, max_per_ws).await?;
+            self.enforce_workspace_tab_limit(ws, max_per_ws, &mut reservation)
+                .await?;
         }
-        if max_total > 0 {
-            self.enforce_total_tab_limit(max_total).await?;
-        }
-        Ok(())
+        self.enforce_total_tab_limit(max_total, &mut reservation)
+            .await?;
+        Ok(reservation)
     }
 
+    /// `max_per_ws == 0` means no limit; the slot is still reserved.
     async fn enforce_workspace_tab_limit(
         self: &Arc<Self>,
         ws: &WorkspaceBinding,
         max_per_ws: usize,
+        reservation: &mut TabReservation,
     ) -> Result<()> {
         loop {
             let (count, victim) = {
-                let guard = lock_unpoisoned(&self.state);
+                let mut guard = lock_unpoisoned(&self.state);
                 let in_ws: Vec<PrunableCandidate> = guard
                     .tabs
                     .values()
@@ -2964,11 +3001,15 @@ impl MuxManager {
                     })
                     .map(PrunableCandidate::from_entry)
                     .collect();
-                (in_ws.len(), select_oldest_prunable_id(&in_ws))
+                let pending = guard.pending_ws_sessions.get(&ws.id).copied().unwrap_or(0);
+                let count = in_ws.len() + pending;
+                if max_per_ws == 0 || count < max_per_ws {
+                    *guard.pending_ws_sessions.entry(ws.id.clone()).or_default() += 1;
+                    reservation.ws_id = Some(ws.id.clone());
+                    return Ok(());
+                }
+                (count, select_oldest_prunable_id(&in_ws))
             };
-            if count < max_per_ws {
-                return Ok(());
-            }
             if let Some(dead_id) = victim {
                 let _ = self
                     .close_tab_inner(dead_id, TabCloseReason::LimitEviction)
@@ -2984,21 +3025,29 @@ impl MuxManager {
         }
     }
 
-    async fn enforce_total_tab_limit(self: &Arc<Self>, max_total: usize) -> Result<()> {
+    /// `max_total == 0` means no limit; the slot is still reserved.
+    async fn enforce_total_tab_limit(
+        self: &Arc<Self>,
+        max_total: usize,
+        reservation: &mut TabReservation,
+    ) -> Result<()> {
         loop {
             let (total, victim) = {
-                let guard = lock_unpoisoned(&self.state);
+                let mut guard = lock_unpoisoned(&self.state);
                 let all: Vec<PrunableCandidate> = guard
                     .tabs
                     .values()
                     .filter(|t| !t.backing.is_acp())
                     .map(PrunableCandidate::from_entry)
                     .collect();
-                (all.len(), select_oldest_prunable_id(&all))
+                let total = all.len() + guard.pending_tabs;
+                if max_total == 0 || total < max_total {
+                    guard.pending_tabs += 1;
+                    reservation.total = true;
+                    return Ok(());
+                }
+                (total, select_oldest_prunable_id(&all))
             };
-            if total < max_total {
-                return Ok(());
-            }
             if let Some(dead_id) = victim {
                 let _ = self
                     .close_tab_inner(dead_id, TabCloseReason::LimitEviction)
@@ -9522,6 +9571,26 @@ Do you want to proceed?\n\
         assert_eq!(failed.seq, 0, "a non-durable event must carry seq 0");
         let other = mgr.append_tab_event("tab_2", EventMeta::default(), ev());
         assert_eq!(other.seq, 0);
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn tab_limit_counts_creations_still_in_flight() {
+        let cfg = MuxConfigDto {
+            max_total_tabs: 1,
+            ..MuxConfigDto::default()
+        };
+        let (mgr, base) = make_test_manager("limit-inflight", cfg);
+        let first = mgr.enforce_tab_limits(TabRole::Session, None).await;
+        let second = mgr.enforce_tab_limits(TabRole::Session, None).await;
+        assert!(first.is_ok());
+        assert!(
+            second.is_err(),
+            "the last free slot was already taken by a creation in flight"
+        );
+        drop(first);
+        assert!(mgr.enforce_tab_limits(TabRole::Session, None).await.is_ok());
         drop(mgr);
         let _ = std::fs::remove_dir_all(&base);
     }
