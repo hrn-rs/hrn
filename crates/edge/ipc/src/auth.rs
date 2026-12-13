@@ -135,7 +135,7 @@ pub fn now_unix_ms() -> u64 {
     u64::try_from(dur.as_millis()).unwrap_or(u64::MAX)
 }
 
-fn write_secret_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub(crate) fn write_secret_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
