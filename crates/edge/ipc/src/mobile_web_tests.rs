@@ -14,6 +14,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1 as client_http1;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Mutex;
 use tokio::net::TcpStream;
 
 #[derive(Default)]
@@ -669,7 +670,12 @@ struct MockMuxState {
     closed: Vec<String>,
     inputs: Vec<(String, Vec<u8>)>,
     resizes: Vec<(String, u16, u16)>,
+    approvals: Vec<(String, String)>,
+    asks: Vec<(String, String)>,
+    cancels: Vec<String>,
+    tab_replay: Vec<crate::mux_protocol::TabEventEnvelope>,
     mux_tx: broadcast::Sender<MuxEventEnvelope>,
+    tab_tx: broadcast::Sender<crate::mux_protocol::TabEventEnvelope>,
     pty_tx: broadcast::Sender<Vec<u8>>,
 }
 
@@ -681,6 +687,7 @@ impl MockMuxBackend {
     fn new() -> Self {
         let (mux_tx, _) = broadcast::channel(32);
         let (pty_tx, _) = broadcast::channel(32);
+        let (tab_tx, _) = broadcast::channel(32);
         let tab = TabDto {
             id: "tab_1".to_owned(),
             index: 1,
@@ -722,7 +729,12 @@ impl MockMuxBackend {
                 closed: Vec::new(),
                 inputs: Vec::new(),
                 resizes: Vec::new(),
+                approvals: Vec::new(),
+                asks: Vec::new(),
+                cancels: Vec::new(),
+                tab_replay: Vec::new(),
                 mux_tx,
+                tab_tx,
                 pty_tx,
             }),
         }
@@ -730,6 +742,49 @@ impl MockMuxBackend {
 }
 
 impl MuxBackend for MockMuxBackend {
+    fn subscribe_tab_events(
+        &self,
+        tab_id: String,
+        after_seq: u64,
+    ) -> BoxFuture<Result<crate::mux_protocol::TabEventsAttachment>> {
+        let guard = self.state.lock().expect("lock");
+        let replay = guard
+            .tab_replay
+            .iter()
+            .filter(|e| e.tab_id == tab_id && e.seq > after_seq)
+            .cloned()
+            .collect();
+        let live_rx = guard.tab_tx.subscribe();
+        Box::pin(async move { Ok(crate::mux_protocol::TabEventsAttachment { replay, live_rx }) })
+    }
+
+    fn approve_tab(
+        &self,
+        tab_id: String,
+        req: crate::mux_protocol::TabApproveRequest,
+    ) -> BoxFuture<Result<()>> {
+        self.state
+            .lock()
+            .expect("lock")
+            .approvals
+            .push((tab_id, req.id));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn answer_tab_ask(
+        &self,
+        tab_id: String,
+        req: crate::mux_protocol::TabAskAnswerRequest,
+    ) -> BoxFuture<Result<()>> {
+        self.state.lock().expect("lock").asks.push((tab_id, req.id));
+        Box::pin(async { Ok(()) })
+    }
+
+    fn cancel_tab(&self, tab_id: String) -> BoxFuture<Result<()>> {
+        self.state.lock().expect("lock").cancels.push(tab_id);
+        Box::pin(async { Ok(()) })
+    }
+
     fn list_tabs(&self) -> BoxFuture<Result<Vec<TabDto>>> {
         let tabs = self.state.lock().expect("lock").tabs.clone();
         Box::pin(async move { Ok(tabs) })
@@ -1243,3 +1298,6 @@ async fn proxy_session_is_off_on_tcp() {
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     handle.shutdown().await;
 }
+
+#[path = "mobile_web_device_tests.rs"]
+mod device;

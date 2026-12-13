@@ -668,21 +668,36 @@ async fn handle_tab_events_sse(
     tab_id: &str,
     req: &Request<Incoming>,
 ) -> Response<RespBody> {
-    let after_seq = resume_cursor(req);
-    match mux.subscribe_tab_events(tab_id.to_owned(), after_seq).await {
-        Ok(att) => sse_stream_response_with_replay(
-            att.replay,
-            att.live_rx,
-            SseOptions {
-                event_name: "tab",
-                keepalive: Some(std::time::Duration::from_secs(15)),
-                shutdown_rx: Some(shutdown_rx.clone()),
-                profile: LOOPBACK_PROFILE,
-                resync_on_lag: false,
-            },
-            |env| env.seq,
-        ),
-        Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+    tab_events_sse(
+        mux,
+        tab_id,
+        req,
+        SseOptions {
+            event_name: "tab",
+            keepalive: Some(std::time::Duration::from_secs(15)),
+            shutdown_rx: Some(shutdown_rx.clone()),
+            profile: LOOPBACK_PROFILE,
+            resync_on_lag: false,
+        },
+    )
+    .await
+}
+
+/// Typed tab events SSE resuming after `after_seq` / `Last-Event-ID`, shared by the loopback
+/// daemon and the mobile listener.
+pub(crate) async fn tab_events_sse(
+    mux: &Arc<dyn MuxBackend>,
+    tab_id: &str,
+    req: &Request<Incoming>,
+    opts: SseOptions,
+) -> Response<RespBody> {
+    let profile = opts.profile;
+    match mux
+        .subscribe_tab_events(tab_id.to_owned(), resume_cursor(req))
+        .await
+    {
+        Ok(att) => sse_stream_response_with_replay(att.replay, att.live_rx, opts, |env| env.seq),
+        Err(err) => err_to_response(profile, &err),
     }
 }
 

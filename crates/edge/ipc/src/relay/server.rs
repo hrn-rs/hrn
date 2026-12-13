@@ -3,9 +3,7 @@
 use super::RelayConfig;
 use super::blobs::BlobStore;
 use super::rooms::{JoinError, PeerRole, RoomHub};
-use crate::{MOBILE_MANIFEST_JSON, MOBILE_PWA_HTML, sha256};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as B64;
+use crate::{MOBILE_MANIFEST_JSON, MOBILE_PWA_HTML};
 use bytes::Bytes;
 use hrn_edge_http::seal::{NONCE_LEN, TAG_LEN, is_valid_id};
 use hrn_edge_http::{WsEvent, split_upgraded_ws, ws_upgrade_response};
@@ -317,38 +315,15 @@ fn join_error_response(err: JoinError) -> Response<Full<Bytes>> {
 fn viewer_csp() -> &'static str {
     static CSP: OnceLock<String> = OnceLock::new();
     CSP.get_or_init(|| {
-        let style_hash = extract_tag_sha256(VIEWER_HTML, "<style>", "</style>");
-        let script_hash = extract_tag_sha256(VIEWER_HTML, "<script>", "</script>");
+        let style_hash = crate::mobile_web::inline_tag_sha256(VIEWER_HTML, "<style>", "</style>");
+        let script_hash =
+            crate::mobile_web::inline_tag_sha256(VIEWER_HTML, "<script>", "</script>");
         format!(
             "default-src 'none'; script-src 'sha256-{script_hash}'; \
              style-src 'sha256-{style_hash}'; connect-src 'self'; img-src 'none'; \
              base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
         )
     })
-}
-
-fn mobile_pwa_csp() -> &'static str {
-    static CSP: OnceLock<String> = OnceLock::new();
-    CSP.get_or_init(|| {
-        let style_hash = extract_tag_sha256(MOBILE_PWA_HTML, "<style>", "</style>");
-        let script_hash = extract_tag_sha256(MOBILE_PWA_HTML, "<script>", "</script>");
-        format!(
-            "default-src 'none'; script-src 'sha256-{script_hash}'; \
-             style-src 'sha256-{style_hash}'; connect-src 'self' ws: wss:; \
-             img-src 'self' data:; manifest-src 'self'; \
-             base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
-        )
-    })
-}
-
-fn extract_tag_sha256(html: &str, open: &str, close: &str) -> String {
-    let body = html
-        .split_once(open)
-        .and_then(|(_, rest)| rest.split_once(close))
-        .map_or("", |(inner, _)| inner);
-    // Normalize line endings to LF per HTML5 §13.2.3.5 so CSP hashes stay valid on CRLF checkouts.
-    let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
-    B64.encode(sha256(normalized.as_bytes()))
 }
 
 fn add_security_headers(resp: &mut Response<Full<Bytes>>) {
@@ -388,7 +363,7 @@ fn mobile_pwa_response() -> Response<Full<Bytes>> {
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
-    if let Ok(val) = HeaderValue::from_str(mobile_pwa_csp()) {
+    if let Ok(val) = HeaderValue::from_str(crate::mobile_web::mobile_pwa_csp()) {
         resp.headers_mut()
             .insert(header::CONTENT_SECURITY_POLICY, val);
     }
@@ -443,15 +418,13 @@ fn plain_error(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn csp_hash_is_crlf_resilient() {
         let lf = "<script>\nconst x = 1;\n</script>";
         let crlf = "<script>\r\nconst x = 1;\r\n</script>";
         assert_eq!(
-            extract_tag_sha256(lf, "<script>", "</script>"),
-            extract_tag_sha256(crlf, "<script>", "</script>")
+            crate::mobile_web::inline_tag_sha256(lf, "<script>", "</script>"),
+            crate::mobile_web::inline_tag_sha256(crlf, "<script>", "</script>")
         );
     }
 }

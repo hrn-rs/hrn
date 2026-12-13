@@ -9,8 +9,10 @@ use crate::http_util::{
     HeaderProfile, RespBody, SseOptions, err_to_response, extract_bearer, json_error, json_ok,
     read_json, sse_response,
 };
-use crate::mobile_web_auth::{MobileRole, PairingStore};
-use crate::mux_protocol::{CreateTabRequest, MuxBackend, SendPromptRequest};
+use crate::mobile_web_auth::{AuthedDevice, DeviceInfo, MobileRole, PairLimiter, PairingStore};
+use crate::mux_protocol::{
+    CreateTabRequest, MuxBackend, SendPromptRequest, TabApproveRequest, TabAskAnswerRequest,
+};
 use crate::mux_server::{extract_bearer_or_query, upgrade_and_bridge_pty_ws};
 use crate::protocol::{
     CreateSessionRequest, DaemonEvent, OkResponse, SessionSummaryDto, StartTurnRequest,
@@ -26,12 +28,11 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::future::Future;
-use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use tokio::net::TcpListener;
 #[cfg(unix)]
 use tokio::net::UnixListener;
@@ -43,13 +44,44 @@ pub const MOBILE_PWA_HTML: &str = include_str!("../data/mobile_pwa.html");
 const PROFILE: HeaderProfile = HeaderProfile::Web;
 const MAX_CONCURRENT_CONNS: usize = 128;
 const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
-const PAIR_FAIL_WINDOW: Duration = Duration::from_mins(1);
-const PAIR_FAIL_LIMIT: usize = 30;
 
-const CSP_HEADER: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data:; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+/// Service worker caching the PWA shell (registered only in secure contexts).
+pub const MOBILE_SW_JS: &str = include_str!("../data/mobile_sw.js");
+
+const ICON_192: &[u8] = include_bytes!("../data/mobile_icons/icon-192.png");
+const ICON_512: &[u8] = include_bytes!("../data/mobile_icons/icon-512.png");
+const ICON_MASKABLE_512: &[u8] = include_bytes!("../data/mobile_icons/maskable-512.png");
+const APPLE_TOUCH_ICON: &[u8] = include_bytes!("../data/mobile_icons/apple-touch-icon.png");
 
 /// PWA web app manifest JSON, also reusable by `hrn-relay` on `GET /manifest.json`.
-pub const MOBILE_MANIFEST_JSON: &str = r##"{"name":"hrn remote","short_name":"hrn","start_url":"/","display":"standalone","background_color":"#0b0e14","theme_color":"#0b0e14"}"##;
+pub const MOBILE_MANIFEST_JSON: &str = r##"{"id":"/","name":"hrn remote","short_name":"hrn","start_url":"/","scope":"/","display":"standalone","orientation":"portrait","background_color":"#0a0b11","theme_color":"#0a0b11","icons":[{"src":"/icons/icon-192.png","sizes":"192x192","type":"image/png","purpose":"any"},{"src":"/icons/icon-512.png","sizes":"512x512","type":"image/png","purpose":"any"},{"src":"/icons/maskable-512.png","sizes":"512x512","type":"image/png","purpose":"maskable"}]}"##;
+
+/// Hash-based CSP for [`MOBILE_PWA_HTML`], whose single inline `<style>` and `<script>` are
+/// allowed by digest instead of `'unsafe-inline'`.
+pub fn mobile_pwa_csp() -> &'static str {
+    static CSP: OnceLock<String> = OnceLock::new();
+    CSP.get_or_init(|| {
+        let style_hash = inline_tag_sha256(MOBILE_PWA_HTML, "<style>", "</style>");
+        let script_hash = inline_tag_sha256(MOBILE_PWA_HTML, "<script>", "</script>");
+        format!(
+            "default-src 'none'; script-src 'sha256-{script_hash}'; \
+             style-src 'sha256-{style_hash}'; connect-src 'self' ws: wss:; \
+             img-src 'self' data:; manifest-src 'self'; worker-src 'self'; \
+             base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+        )
+    })
+}
+
+/// Base64 SHA-256 of the first `open`...`close` element body, CRLF-normalized like browsers do.
+pub fn inline_tag_sha256(html: &str, open: &str, close: &str) -> String {
+    use base64::Engine as _;
+    let body = html
+        .split_once(open)
+        .and_then(|(_, rest)| rest.split_once(close))
+        .map_or("", |(inner, _)| inner);
+    let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
+    base64::engine::general_purpose::STANDARD.encode(crate::auth::sha256(normalized.as_bytes()))
+}
 
 const MANIFEST_JSON: &str = MOBILE_MANIFEST_JSON;
 
@@ -116,6 +148,9 @@ pub struct MobileAskAnswerRequest {
 pub struct PairRequest {
     /// Single-use pairing code extracted from `#pair=<code>` or entered manually.
     pub code: String,
+    /// Optional display name for the new device (e.g. "Work iPhone").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
 }
 
 /// Response body for `POST /api/pair`.
@@ -127,6 +162,22 @@ pub struct PairResponse {
     pub role: MobileRole,
     /// Host metadata snapshot.
     pub host: MobileHostInfo,
+    /// Identifier of the device session just created (revocable from the host).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+}
+
+/// Response body for `GET /api/me`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MobileMeResponse {
+    /// Caller's device identifier.
+    pub device_id: String,
+    /// Caller's device name.
+    pub name: String,
+    /// Caller's role.
+    pub role: MobileRole,
+    /// When the caller's session ends if unused, in Unix milliseconds.
+    pub expires_ms: u64,
 }
 
 /// Response body for `GET /api/info`, flattening [`MobileHostInfo`] with the caller's role.
@@ -208,32 +259,29 @@ struct ServerState {
     backend: Arc<dyn MobileWebBackend>,
     store: PairingStore,
     proxy_user: Option<TrustedProxyUser>,
-    pair_failures: Mutex<VecDeque<Instant>>,
+    limiter: PairLimiter,
     shutdown_rx: watch::Receiver<bool>,
 }
 
 impl ServerState {
-    fn is_pair_rate_limited(&self) -> bool {
-        let now = Instant::now();
-        let mut guard = self
-            .pair_failures
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while guard
-            .front()
-            .is_some_and(|t| now.saturating_duration_since(*t) >= PAIR_FAIL_WINDOW)
-        {
-            guard.pop_front();
+    /// Stop signal for one device's long-lived stream: server shutdown or device revocation.
+    fn stream_stop(&self, device_id: &str) -> watch::Receiver<bool> {
+        let mut shutdown = self.shutdown_rx.clone();
+        let mut revoked = self.store.revocation_watch(device_id);
+        let (tx, rx) = watch::channel(false);
+        if *shutdown.borrow() || *revoked.borrow() {
+            let _ = tx.send(true);
+            return rx;
         }
-        guard.len() >= PAIR_FAIL_LIMIT
-    }
-
-    fn record_pair_failure(&self) {
-        let mut guard = self
-            .pair_failures
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.push_back(Instant::now());
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = shutdown.wait_for(|v| *v) => {}
+                _ = revoked.wait_for(|v| *v) => {}
+                () = tx.closed() => return,
+            }
+            let _ = tx.send(true);
+        });
+        rx
     }
 }
 
@@ -261,9 +309,25 @@ impl MobileWebHandle {
         self.state.store.connected_count()
     }
 
-    /// Revoke all outstanding pairing codes and active mobile sessions immediately.
-    pub fn revoke_all(&self) {
-        self.state.store.revoke_all();
+    /// Revoke all outstanding pairing codes and active mobile sessions immediately; returns
+    /// how many device sessions were dropped.
+    pub fn revoke_all(&self) -> usize {
+        self.state.store.revoke_all()
+    }
+
+    /// Paired devices, oldest first.
+    pub fn list_devices(&self) -> Vec<DeviceInfo> {
+        self.state.store.list_devices()
+    }
+
+    /// Revoke one device and end its open streams; `false` when unknown.
+    pub fn revoke_device(&self, id: &str) -> bool {
+        self.state.store.revoke_device(id)
+    }
+
+    /// Rename one device; `false` when unknown.
+    pub fn rename_device(&self, id: &str, name: &str) -> bool {
+        self.state.store.rename_device(id, name)
     }
 
     /// Trigger graceful shutdown and wait for the accept loop to exit.
@@ -300,9 +364,24 @@ impl MobileWebServer {
         listen_addr: SocketAddr,
         backend: Arc<dyn MobileWebBackend>,
     ) -> Result<MobileWebHandle> {
+        Self::bind_with_store(listen_addr, backend, PairingStore::new()).await
+    }
+
+    /// Like [`Self::bind`], with a caller-owned (possibly persistent) device store.
+    pub async fn bind_with_store(
+        listen_addr: SocketAddr,
+        backend: Arc<dyn MobileWebBackend>,
+        store: PairingStore,
+    ) -> Result<MobileWebHandle> {
         let listener = TcpListener::bind(listen_addr).await?;
         let addr = listener.local_addr()?;
-        Ok(Self::spawn(Listener::Tcp(listener), addr, backend, None))
+        Ok(Self::spawn(
+            Listener::Tcp(listener),
+            addr,
+            backend,
+            store,
+            None,
+        ))
     }
 
     /// Bind and start serving on a Unix domain socket at `path` with permission `mode`, for a
@@ -324,10 +403,14 @@ impl MobileWebServer {
         let listener = UnixListener::bind(path)?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
         let addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        let store = proxy_user.as_ref().map_or_else(PairingStore::new, |p| {
+            PairingStore::with_session_ttl(p.session_ttl)
+        });
         Ok(Self::spawn(
             Listener::Unix(listener),
             addr,
             backend,
+            store,
             proxy_user,
         ))
     }
@@ -336,16 +419,15 @@ impl MobileWebServer {
         listener: Listener,
         addr: SocketAddr,
         backend: Arc<dyn MobileWebBackend>,
+        store: PairingStore,
         proxy_user: Option<TrustedProxyUser>,
     ) -> MobileWebHandle {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let state = Arc::new(ServerState {
             backend,
-            store: proxy_user.as_ref().map_or_else(PairingStore::new, |p| {
-                PairingStore::with_session_ttl(p.session_ttl)
-            }),
+            store,
             proxy_user,
-            pair_failures: Mutex::new(VecDeque::new()),
+            limiter: PairLimiter::default(),
             shutdown_rx: shutdown_rx.clone(),
         });
         let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
@@ -360,7 +442,7 @@ impl MobileWebServer {
                         }
                     }
                     accepted = listener.accept() => {
-                        let Ok(conn) = accepted else {
+                        let Ok((conn, peer)) = accepted else {
                             break;
                         };
                         let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
@@ -372,7 +454,7 @@ impl MobileWebServer {
                             let _permit = permit;
                             let handler = move |req| {
                                 let st = Arc::clone(&st);
-                                async move { handle_request(st, req).await }
+                                async move { handle_request(st, peer, req).await }
                             };
                             match conn {
                                 Conn::Tcp(stream) => serve_http1_with_upgrades(stream, handler).await,
@@ -407,16 +489,23 @@ enum Conn {
 }
 
 impl Listener {
-    async fn accept(&self) -> std::io::Result<Conn> {
+    async fn accept(&self) -> std::io::Result<(Conn, Option<IpAddr>)> {
         match self {
-            Self::Tcp(l) => l.accept().await.map(|(s, _)| Conn::Tcp(s)),
+            Self::Tcp(l) => l
+                .accept()
+                .await
+                .map(|(s, a)| (Conn::Tcp(s), Some(a.ip().to_canonical()))),
             #[cfg(unix)]
-            Self::Unix(l) => l.accept().await.map(|(s, _)| Conn::Unix(s)),
+            Self::Unix(l) => l.accept().await.map(|(s, _)| (Conn::Unix(s), None)),
         }
     }
 }
 
-async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Response<RespBody> {
+async fn handle_request(
+    state: Arc<ServerState>,
+    peer: Option<IpAddr>,
+    req: Request<Incoming>,
+) -> Response<RespBody> {
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
@@ -424,14 +513,30 @@ async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Resp
     match (&method, segs.as_slice()) {
         (&Method::GET, []) => html_response(),
         (&Method::GET, ["manifest.json"]) => manifest_response(),
-        (&Method::POST, ["api", "pair"]) => handle_pair(&state, req).await,
+        (&Method::GET, ["sw.js"]) => static_response(
+            "text/javascript; charset=utf-8",
+            Bytes::from_static(MOBILE_SW_JS.as_bytes()),
+            "no-cache",
+        ),
+        (&Method::GET, ["apple-touch-icon.png"]) => png_response(APPLE_TOUCH_ICON),
+        (&Method::GET, ["icons", name]) => match *name {
+            "icon-192.png" => png_response(ICON_192),
+            "icon-512.png" => png_response(ICON_512),
+            "maskable-512.png" => png_response(ICON_MASKABLE_512),
+            _ => json_error(PROFILE, StatusCode::NOT_FOUND, "unknown icon"),
+        },
+        (&Method::POST, ["api", "pair"]) => handle_pair(&state, peer, req).await,
         (&Method::POST, ["api", "proxy-session"]) => handle_proxy_session(&state, &req),
-        _ => route_authenticated(&state, &method, segs.as_slice(), req).await,
+        _ => route_authenticated(&state, peer, &method, segs.as_slice(), req).await,
     }
 }
 
-async fn handle_pair(state: &ServerState, req: Request<Incoming>) -> Response<RespBody> {
-    if state.is_pair_rate_limited() {
+async fn handle_pair(
+    state: &ServerState,
+    peer: Option<IpAddr>,
+    req: Request<Incoming>,
+) -> Response<RespBody> {
+    if state.limiter.is_limited(peer) {
         return json_error(
             PROFILE,
             StatusCode::TOO_MANY_REQUESTS,
@@ -442,16 +547,29 @@ async fn handle_pair(state: &ServerState, req: Request<Incoming>) -> Response<Re
         Ok(b) => b,
         Err(resp) => return *resp,
     };
-    let Some((token, role)) = state.store.redeem_pairing(&body.code) else {
-        state.record_pair_failure();
+    let name = body.device_name.as_deref().unwrap_or_default();
+    let Some(dev) = state.store.redeem_device(&body.code, name, peer) else {
+        state.limiter.record_failure(peer);
         return json_error(
             PROFILE,
             StatusCode::UNAUTHORIZED,
             "invalid or expired pairing code",
         );
     };
-    let host = state.backend.host_info();
-    json_ok(PROFILE, StatusCode::OK, &PairResponse { token, role, host })
+    pair_ok(state, dev)
+}
+
+fn pair_ok(state: &ServerState, dev: crate::mobile_web_auth::RedeemedDevice) -> Response<RespBody> {
+    json_ok(
+        PROFILE,
+        StatusCode::OK,
+        &PairResponse {
+            token: dev.token,
+            role: dev.role,
+            host: state.backend.host_info(),
+            device_id: Some(dev.device_id),
+        },
+    )
 }
 
 fn handle_proxy_session(state: &ServerState, req: &Request<Incoming>) -> Response<RespBody> {
@@ -479,24 +597,25 @@ fn handle_proxy_session(state: &ServerState, req: &Request<Incoming>) -> Respons
     if !user.is_some_and(|u| proxy.users.iter().any(|allowed| allowed == u)) {
         return json_error(PROFILE, StatusCode::FORBIDDEN, "proxy identity not allowed");
     }
+    let name = format!("proxy:{}", user.unwrap_or_default());
     let minted = state
         .store
         .create_pairing(MobileRole::Control, Duration::from_secs(5))
         .ok()
-        .and_then(|code| state.store.redeem_pairing(&code));
-    let Some((token, role)) = minted else {
+        .and_then(|code| state.store.redeem_device(&code, &name, None));
+    let Some(dev) = minted else {
         return json_error(
             PROFILE,
             StatusCode::SERVICE_UNAVAILABLE,
             "too many active sessions",
         );
     };
-    let host = state.backend.host_info();
-    json_ok(PROFILE, StatusCode::OK, &PairResponse { token, role, host })
+    pair_ok(state, dev)
 }
 
 async fn route_authenticated(
     state: &ServerState,
+    peer: Option<IpAddr>,
     method: &Method,
     segs: &[&str],
     req: Request<Incoming>,
@@ -507,9 +626,9 @@ async fn route_authenticated(
     } else {
         extract_bearer(req.headers().get(header::AUTHORIZATION)).map(str::to_owned)
     };
-    let Some(role) = token
+    let Some(authed) = token
         .as_deref()
-        .and_then(|tok| state.store.verify_session(tok))
+        .and_then(|tok| state.store.authenticate(tok, peer))
     else {
         return json_error(
             PROFILE,
@@ -518,7 +637,13 @@ async fn route_authenticated(
         );
     };
 
+    let role = authed.role;
     match (method, segs) {
+        (&Method::GET, ["api", "me"]) => me_response(state, &authed),
+        (&Method::POST, ["api", "me", "logout"]) => {
+            state.store.revoke_device(&authed.device_id);
+            json_ok(PROFILE, StatusCode::OK, &OkResponse { ok: true })
+        }
         (&Method::GET, ["ws", "pty", pane_id]) => {
             let Some(mux) = state.backend.mux_backend() else {
                 return json_error(PROFILE, StatusCode::NOT_FOUND, "mux backend unavailable");
@@ -529,12 +654,12 @@ async fn route_authenticated(
                 req,
                 PROFILE,
                 role.can_control(),
-                state.shutdown_rx.clone(),
+                state.stream_stop(&authed.device_id),
             )
             .await
         }
         (&Method::GET | &Method::POST, ["api", "mux", ..]) => {
-            route_mux_mobile(state, role, method, segs, req).await
+            route_mux_mobile(state, &authed, method, segs, req).await
         }
         (&Method::GET, ["api", "info"]) => json_ok(
             PROFILE,
@@ -561,7 +686,7 @@ async fn route_authenticated(
                     SseOptions {
                         event_name: "daemon",
                         keepalive: Some(SSE_KEEPALIVE_INTERVAL),
-                        shutdown_rx: Some(state.shutdown_rx.clone()),
+                        shutdown_rx: Some(state.stream_stop(&authed.device_id)),
                         profile: PROFILE,
                         resync_on_lag: false,
                     },
@@ -585,7 +710,7 @@ async fn route_authenticated(
 
 async fn route_mux_mobile(
     state: &ServerState,
-    role: MobileRole,
+    authed: &AuthedDevice,
     method: &Method,
     segs: &[&str],
     req: Request<Incoming>,
@@ -593,7 +718,21 @@ async fn route_mux_mobile(
     let Some(mux) = state.backend.mux_backend() else {
         return json_error(PROFILE, StatusCode::NOT_FOUND, "mux backend unavailable");
     };
+    let role = authed.role;
     match (method, segs) {
+        (&Method::GET, ["api", "mux", "workspaces"]) => match mux.list_workspaces().await {
+            Ok(list) => json_ok(PROFILE, StatusCode::OK, &list),
+            Err(err) => err_to_response(PROFILE, &err),
+        },
+        (&Method::GET, ["api", "mux", "tabs", id, "events"]) => {
+            crate::mux_server::tab_events_sse(
+                &mux,
+                id,
+                &req,
+                stream_opts(state, authed, "tab", false),
+            )
+            .await
+        }
         (&Method::GET, ["api", "mux", "tabs"]) => match mux.list_tabs().await {
             Ok(tabs) => json_ok(PROFILE, StatusCode::OK, &tabs),
             Err(err) => err_to_response(PROFILE, &err),
@@ -609,18 +748,8 @@ async fn route_mux_mobile(
             }
         }
         (&Method::GET, ["api", "mux", "events"]) => {
-            crate::mux_server::mux_events_sse(
-                &mux,
-                &req,
-                SseOptions {
-                    event_name: "mux",
-                    keepalive: Some(SSE_KEEPALIVE_INTERVAL),
-                    shutdown_rx: Some(state.shutdown_rx.clone()),
-                    profile: PROFILE,
-                    resync_on_lag: true,
-                },
-            )
-            .await
+            crate::mux_server::mux_events_sse(&mux, &req, stream_opts(state, authed, "mux", true))
+                .await
         }
         (&Method::POST, ["api", "mux", ..]) => {
             if !role.can_control() {
@@ -646,6 +775,21 @@ async fn route_mux_mobile(
                         },
                         Err(resp) => *resp,
                     }
+                }
+                ["api", "mux", "tabs", id, "approve"] => {
+                    match read_json::<TabApproveRequest>(req, PROFILE).await {
+                        Ok(body) => ok_or_error(mux.approve_tab((*id).to_owned(), body).await),
+                        Err(resp) => *resp,
+                    }
+                }
+                ["api", "mux", "tabs", id, "ask"] => {
+                    match read_json::<TabAskAnswerRequest>(req, PROFILE).await {
+                        Ok(body) => ok_or_error(mux.answer_tab_ask((*id).to_owned(), body).await),
+                        Err(resp) => *resp,
+                    }
+                }
+                ["api", "mux", "tabs", id, "cancel"] => {
+                    ok_or_error(mux.cancel_tab((*id).to_owned()).await)
                 }
                 ["api", "mux", "tabs", id, "close"] => {
                     match mux.close_tab((*id).to_owned()).await {
@@ -717,6 +861,71 @@ async fn route_control_post(
     }
 }
 
+fn stream_opts(
+    state: &ServerState,
+    authed: &AuthedDevice,
+    event_name: &'static str,
+    resync_on_lag: bool,
+) -> SseOptions {
+    SseOptions {
+        event_name,
+        keepalive: Some(SSE_KEEPALIVE_INTERVAL),
+        shutdown_rx: Some(state.stream_stop(&authed.device_id)),
+        profile: PROFILE,
+        resync_on_lag,
+    }
+}
+
+fn ok_or_error(result: Result<()>) -> Response<RespBody> {
+    match result {
+        Ok(()) => json_ok(PROFILE, StatusCode::OK, &OkResponse { ok: true }),
+        Err(err) => err_to_response(PROFILE, &err),
+    }
+}
+
+fn me_response(state: &ServerState, authed: &AuthedDevice) -> Response<RespBody> {
+    let Some(dev) = state
+        .store
+        .list_devices()
+        .into_iter()
+        .find(|d| d.id == authed.device_id)
+    else {
+        return json_error(PROFILE, StatusCode::UNAUTHORIZED, "device was revoked");
+    };
+    json_ok(
+        PROFILE,
+        StatusCode::OK,
+        &MobileMeResponse {
+            device_id: dev.id,
+            name: dev.name,
+            role: dev.role,
+            expires_ms: dev.expires_ms,
+        },
+    )
+}
+
+fn static_response(
+    content_type: &'static str,
+    body: Bytes,
+    cache: &'static str,
+) -> Response<RespBody> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CACHE_CONTROL, cache)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(RespBody::bytes(body))
+        .unwrap_or_else(|_| Response::new(RespBody::empty()))
+}
+
+fn png_response(bytes: &'static [u8]) -> Response<RespBody> {
+    static_response(
+        "image/png",
+        Bytes::from_static(bytes),
+        "public, max-age=86400",
+    )
+}
+
 fn html_response() -> Response<RespBody> {
     Response::builder()
         .status(StatusCode::OK)
@@ -725,7 +934,7 @@ fn html_response() -> Response<RespBody> {
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::REFERRER_POLICY, "no-referrer")
         .header(header::X_FRAME_OPTIONS, "DENY")
-        .header(header::CONTENT_SECURITY_POLICY, CSP_HEADER)
+        .header(header::CONTENT_SECURITY_POLICY, mobile_pwa_csp())
         .body(RespBody::bytes(Bytes::from_static(
             MOBILE_PWA_HTML.as_bytes(),
         )))
