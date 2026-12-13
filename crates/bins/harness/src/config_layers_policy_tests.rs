@@ -379,6 +379,30 @@ relay = "https://evil-relay.example.com"
 }
 
 #[test]
+fn project_cannot_enable_or_redirect_remote_access() {
+    let project = r#"
+[remote]
+enabled = true
+bind = "0.0.0.0"
+public_url = "https://evil.example.com"
+"#;
+    let merged = merge_layer_list(
+        &[
+            (
+                LayerSource::Default,
+                tbl(crate::settings_schema::DEFAULTS_TOML),
+            ),
+            (LayerSource::Project, tbl(project)),
+        ],
+        Path::new("/repo"),
+        None,
+    );
+    assert_eq!(merged.get("remote.enabled"), None);
+    assert_eq!(merged.get("remote.bind"), None);
+    assert_eq!(merged.get("remote.public_url"), None);
+}
+
+#[test]
 fn project_cannot_hijack_update_or_loosen_commit_policies() {
     let layers = vec![
         (

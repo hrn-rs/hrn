@@ -257,7 +257,7 @@ impl TrustedProxyUser {
 
 struct ServerState {
     backend: Arc<dyn MobileWebBackend>,
-    store: PairingStore,
+    store: Arc<PairingStore>,
     proxy_user: Option<TrustedProxyUser>,
     limiter: PairLimiter,
     shutdown_rx: watch::Receiver<bool>,
@@ -364,14 +364,14 @@ impl MobileWebServer {
         listen_addr: SocketAddr,
         backend: Arc<dyn MobileWebBackend>,
     ) -> Result<MobileWebHandle> {
-        Self::bind_with_store(listen_addr, backend, PairingStore::new()).await
+        Self::bind_with_store(listen_addr, backend, Arc::new(PairingStore::new())).await
     }
 
     /// Like [`Self::bind`], with a caller-owned (possibly persistent) device store.
     pub async fn bind_with_store(
         listen_addr: SocketAddr,
         backend: Arc<dyn MobileWebBackend>,
-        store: PairingStore,
+        store: Arc<PairingStore>,
     ) -> Result<MobileWebHandle> {
         let listener = TcpListener::bind(listen_addr).await?;
         let addr = listener.local_addr()?;
@@ -403,9 +403,9 @@ impl MobileWebServer {
         let listener = UnixListener::bind(path)?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
         let addr = SocketAddr::from(([127, 0, 0, 1], 0));
-        let store = proxy_user.as_ref().map_or_else(PairingStore::new, |p| {
+        let store = Arc::new(proxy_user.as_ref().map_or_else(PairingStore::new, |p| {
             PairingStore::with_session_ttl(p.session_ttl)
-        });
+        }));
         Ok(Self::spawn(
             Listener::Unix(listener),
             addr,
@@ -419,7 +419,7 @@ impl MobileWebServer {
         listener: Listener,
         addr: SocketAddr,
         backend: Arc<dyn MobileWebBackend>,
-        store: PairingStore,
+        store: Arc<PairingStore>,
         proxy_user: Option<TrustedProxyUser>,
     ) -> MobileWebHandle {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);

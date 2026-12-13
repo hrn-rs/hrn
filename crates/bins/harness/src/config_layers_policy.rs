@@ -44,7 +44,7 @@ const PROJECT_BLOCKED_LLM_KEYS: &[&str] = &[
 
 /// Strip operator-only credential/provider definitions (`[[providers]]`), GC retention policies
 /// (`[gc]`), share/collab endpoints & redaction flags (`[share]`, `[collab]`), self-update
-/// coordinates (`[update]`), and billing/pool/tier settings (`[llm.*]`) from a
+/// coordinates (`[update]`), phone remote access (`[remote]`), and billing/pool/tier settings (`[llm.*]`) from a
 /// `LayerSource::Project` table before merging so a hostile repo cannot redirect OAuth/API tokens,
 /// hijack share/collab endpoints or `hrn update`, disable secret redaction, wipe operator sessions
 /// with `[gc] retain_days = 0`, or alter billing policies.
@@ -55,6 +55,7 @@ pub(super) fn sanitize_project_layer(tbl: &toml::Table) -> toml::Table {
     clean.remove("share");
     clean.remove("collab");
     clean.remove("update");
+    clean.remove("remote");
     if let Some(toml::Value::Table(llm)) = clean.get_mut("llm") {
         for key in PROJECT_BLOCKED_LLM_KEYS {
             llm.remove(*key);

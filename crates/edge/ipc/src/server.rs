@@ -21,6 +21,7 @@ use crate::protocol::{
     RestoreSessionRequest, RestoreSessionResponse, SessionSummaryDto, StartTurnRequest,
     SteerRequest,
 };
+use crate::remote_admin::{RemoteController, handle_remote_admin_request};
 use hrn_kernel::{BoxFuture, HrnError, Result};
 use http::{Method, Request, Response, StatusCode, header};
 use hyper::body::Incoming;
@@ -29,7 +30,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
 
@@ -66,6 +67,7 @@ struct ServerState {
     mux: Option<Arc<dyn MuxBackend>>,
     token: String,
     host_key: String,
+    remote: Arc<OnceLock<Arc<RemoteController>>>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
 }
@@ -73,6 +75,7 @@ struct ServerState {
 /// Handle returned by [`DaemonServer::bind`] allowing graceful shutdown and address inspection.
 pub struct DaemonHandle {
     addr: SocketAddr,
+    remote: Arc<OnceLock<Arc<RemoteController>>>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
     task: tokio::task::JoinHandle<()>,
@@ -82,6 +85,11 @@ impl DaemonHandle {
     /// Bound loopback socket address.
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Serve `/v1/remote/*` from `ctrl`; `false` if a controller was already attached.
+    pub fn attach_remote(&self, ctrl: Arc<RemoteController>) -> bool {
+        self.remote.set(ctrl).is_ok()
     }
 
     /// Subscribe to graceful shutdown notifications (including `POST /v1/shutdown`).
@@ -128,11 +136,13 @@ impl DaemonServer {
         let listener = TcpListener::bind(listen_addr).await?;
         let addr = listener.local_addr()?;
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let remote = Arc::new(OnceLock::new());
         let state = Arc::new(ServerState {
             backend,
             mux,
             token,
             host_key,
+            remote: Arc::clone(&remote),
             shutdown_tx: shutdown_tx.clone(),
             shutdown_rx: shutdown_rx.clone(),
         });
@@ -170,6 +180,7 @@ impl DaemonServer {
 
         Ok(DaemonHandle {
             addr,
+            remote,
             shutdown_tx,
             shutdown_rx: handle_rx,
             task,
@@ -226,6 +237,16 @@ async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Resp
             StatusCode::UNAUTHORIZED,
             "missing or invalid bearer token",
         );
+    }
+    if segs.get(..2) == Some(&["v1", "remote"]) {
+        return match state.remote.get() {
+            Some(ctrl) => handle_remote_admin_request(ctrl, &method, segs.as_slice(), req).await,
+            None => json_error(
+                PROFILE,
+                StatusCode::NOT_IMPLEMENTED,
+                "phone remote access is not enabled on this daemon",
+            ),
+        };
     }
     if segs.get(..2) == Some(&["v1", "mux"]) {
         return match &state.mux {
