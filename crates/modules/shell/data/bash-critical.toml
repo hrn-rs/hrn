@@ -1,37 +1,50 @@
 # Critical shell command rules that force an interactive approval prompt with an explicit
 # reason even in `write` (auto-edit) or `yolo` mode.
+#
+# `scope` (default `command`) picks what `pattern` is tested against:
+# - `command`: one simple command per candidate, starting at the real command word. Wrappers
+#   (`sudo`, `env`, `command`, `nice`, `exec`, ...) are stripped, word 0 is reduced to its file
+#   name without `.exe`/`.com`, and `bash -c`, `cmd /c`, `powershell -Command` scripts and
+#   `$(...)` / `( ... )` bodies are scanned as commands of their own. A quoted word that holds
+#   whitespace or shell operators is rendered as `'...'` with those characters replaced by `_`,
+#   so a `>` or `;` in the text is always a real operator. Anchor command words with `^`.
+# - `pipe`: `pattern` must match one command of a pipeline and `pipe_to` a later one.
+# - `raw`: the command text as typed.
 
 [[rule]]
 id = 'rm-root'
-pattern = '(?i)(^|[\s;&|])(sudo\s+)?rm\s+((-[a-z]+\s+|--(recursive|force|no-preserve-root)\s+)*)(-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|-[a-z]*r[a-z]*\s+-[a-z]*f[a-z]*|-[a-z]*f[a-z]*\s+-[a-z]*r[a-z]*|--recursive\s+--force|--force\s+--recursive)(\s+(--?[a-z0-9-]+))*\s+(/+($|[\s*])|~($|\s)|/+etc\b|/+usr\b|/+bin\b|/+boot\b)'
+pattern = '(?i)^rm\s+((-[a-z]+\s+|--(recursive|force|no-preserve-root)\s+)*)(-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|-[a-z]*r[a-z]*\s+-[a-z]*f[a-z]*|-[a-z]*f[a-z]*\s+-[a-z]*r[a-z]*|--recursive\s+--force|--force\s+--recursive)(\s+(--?[a-z0-9-]+))*\s+(/+($|[\s*])|~($|\s)|/+etc\b|/+usr\b|/+bin\b|/+boot\b)'
 reason = 'destructive recursive removal targeting root or a system directory'
 
 [[rule]]
 id = 'fork-bomb'
+scope = 'raw'
 pattern = ':\s*\(\s*\)\s*\{.*:\s*\|\s*:.*\}'
 reason = 'fork bomb pattern can exhaust system processes'
 
 [[rule]]
 id = 'fetch-pipe-shell'
-pattern = '(?i)\b(curl|wget)\b[^\n]*\|\s*(sudo\s+)?(ba|da|z|k|a)?sh\b'
+scope = 'pipe'
+pattern = '(?i)^(curl|wget)(\s|$)'
+pipe_to = '(?i)^(ba|da|z|k|a)?sh(\s|$)'
 reason = 'downloading and piping a remote script directly into a shell'
 
 [[rule]]
 id = 'passwd-write'
-pattern = '(?i)(>>?|tee\b|sed\s+-i|cp\b|mv\b)[^\n]*/etc/(passwd|shadow|sudoers)\b'
+pattern = '(?i)>>?\s*/etc/(passwd|shadow|sudoers)\b|^tee\s.*/etc/(passwd|shadow|sudoers)\b|^(cp|mv|install|ln)\s.*\s/etc/(passwd|shadow|sudoers)\S*$|^sed\s(.*\s)?(-[a-z]*i\S*|--in-place\S*)\s.*/etc/(passwd|shadow|sudoers)\b|^dd\s.*\bof=/etc/(passwd|shadow|sudoers)\b'
 reason = 'modifying system authentication file (/etc/passwd, /etc/shadow, or /etc/sudoers)'
 
 [[rule]]
 id = 'power-control'
-pattern = '(?i)(^|[\s;&|])(sudo\s+)?(shutdown|reboot|poweroff|halt)\b'
+pattern = '(?i)^(shutdown|reboot|poweroff|halt|stop-computer|restart-computer)(\s|$)|^systemctl(\s+-\S+)*\s+(poweroff|reboot|halt|kexec)(\s|$)|^(init|telinit)\s+[06](\s|$)'
 reason = 'system shutdown or reboot command'
 
 [[rule]]
 id = 'disk-format'
-pattern = '(?i)(^|[\s;&|])(sudo\s+)?(mkfs(\.[a-z0-9]+)?\b|format\s+[a-z]:|diskpart\b)'
+pattern = '(?i)^(mkfs(\.[a-z0-9]+)?|mke2fs|diskpart|format-volume|clear-disk)(\s|$)|^format\s+[a-z]:'
 reason = 'disk or filesystem formatting command'
 
 [[rule]]
 id = 'win-del-root'
-pattern = '(?i)(^|[\s;&|])(del|erase|rmdir|rd)\s+[^\n]*(/s|/q)[^\n]*[a-z]:\\'
+pattern = '(?i)^(del|erase|rmdir|rd)\s+.*(/s|/q).*[a-z]:\\'
 reason = 'destructive recursive Windows drive deletion'

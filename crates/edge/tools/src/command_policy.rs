@@ -10,7 +10,8 @@ pub use parse::{
     CommandSegment, SegmentSep, collapse_whitespace, extract_subshell_commands,
     has_unquoted_output_redirection, has_unquoted_subshell, is_excluded_compound_builtin,
     normalize_command_word, normalize_segment_words, pattern_matches, peel_env_prefixes,
-    shell_words, skip_command_wrappers, split_segments, strip_bin_prefix, unwrap_segment_command,
+    shell_words, shell_words_quoted, skip_command_wrappers, split_segments, strip_bin_prefix,
+    unwrap_segment_command,
 };
 
 /// Action taken when a `[shell] patterns` rule matches a shell segment.
