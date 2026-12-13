@@ -44,6 +44,7 @@
   --reasoning-rule:rgba(255,255,255,.07);
   --reasoning-ink:#949494;
   --approval-bg:var(--elevated);
+  --approval-rim:rgba(255,255,255,.55);
   --scrim:rgba(0,0,0,.45);
   --shadow:0 18px 44px -6px rgba(0,0,0,.42);
   --ambient-a:linear-gradient(160deg,rgba(21,24,45,.55) 0,rgba(21,24,45,0) 62%);
@@ -93,6 +94,7 @@
   --reasoning-rule:rgba(0,0,0,.09);
   --reasoning-ink:#5c616b;
   --approval-bg:#ffffff;
+  --approval-rim:rgba(0,0,0,.16);
   --scrim:rgba(20,24,32,.22);
   --shadow:0 14px 36px -8px rgba(20,24,32,.12);
   --ambient-a:linear-gradient(160deg,rgba(219,225,240,.7) 0,rgba(219,225,240,0) 62%);
@@ -186,7 +188,7 @@ keyframes spin{to{transform:rotate(360deg)}}
 }
 .copy-btn{min-height:44px;margin:-2px 0;min-width:56px;padding:0 10px;border-radius:7px;color:var(--muted);font:11.5px var(--sans)}
 .copy-btn:active{background:var(--fill-active);color:var(--ink)}
-.code-wrap pre{margin:0;padding:10px 12px;overflow-x:auto;font:12px/19px var(--mono);color:var(--code-ink);white-space:pre}
+.code-wrap pre{margin:0;padding:10px 12px;overflow-x:auto;font:12px/19px var(--mono);color:var(--code-ink);white-space:pre-wrap;overflow-wrap:anywhere}
 .raw-pre{margin:0;font:11.5px/18px var(--mono);color:var(--ink-3);white-space:pre-wrap;overflow-wrap:anywhere}
 
 .think{display:flex;flex-direction:column;gap:4px}
@@ -228,7 +230,7 @@ keyframes spin{to{transform:rotate(360deg)}}
 .blk-lbl{font:10.5px/16px var(--mono);color:var(--faint);padding:0 2px}
 .blk{
   padding:8px 12px;border-radius:8px;background:var(--code-bg);overflow-x:auto;
-  font:11.5px/18px var(--mono);color:var(--code-ink);white-space:pre;max-height:320px;overflow-y:auto;
+  font:11.5px/18px var(--mono);color:var(--code-ink);white-space:pre-wrap;overflow-wrap:anywhere;max-height:320px;overflow-y:auto;
 }
 .blk.cmd{background:none;padding:0 2px;color:var(--ink-2);white-space:pre-wrap;overflow-wrap:anywhere}
 .tool.err .blk.out{color:var(--ink-2)}
@@ -242,9 +244,9 @@ keyframes spin{to{transform:rotate(360deg)}}
 .n-add{font:11px var(--mono);color:var(--diff-add-ink);flex-shrink:0}
 .n-del{font:11px var(--mono);color:var(--diff-del-ink);flex-shrink:0}
 .diff-lines{padding:6px 0;overflow-x:auto}
-.dl{display:flex;padding:0 10px;min-width:max-content;font:12px/19px var(--mono);color:var(--ink-2)}
+.dl{display:flex;padding:0 10px;font:12px/19px var(--mono);color:var(--ink-2)}
 .dl .g{width:46px;flex-shrink:0;color:var(--faint);font-size:11px;white-space:pre}
-.dl .t{white-space:pre}
+.dl .t{flex:1;min-width:0;white-space:pre-wrap;overflow-wrap:anywhere}
 .dl.add{background:var(--diff-add-bg)}
 .dl.del{background:var(--diff-del-bg)}
 .dl.add .t{color:var(--diff-add-ink)}
@@ -280,12 +282,10 @@ keyframes spin{to{transform:rotate(360deg)}}
 .todo.in_progress{color:var(--ink)}
 .todo.completed{text-decoration:line-through;color:var(--muted)}
 
-.jump-btn{
-  position:absolute;right:16px;bottom:12px;min-height:44px;padding:0 14px;border-radius:10px;
-  background:var(--elevated);border:1px solid var(--border-glass);color:var(--ink-3);font-size:12px;
-  box-shadow:var(--shadow);z-index:5;display:inline-flex;align-items:center;gap:6px;
-}
-.jump-btn svg{width:10px;height:10px}
+.jump-btn{min-height:44px;display:inline-flex;align-items:center;flex-shrink:0;color:var(--ink-3)}
+.jump-btn>i{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 8px;border-radius:11px;border:1px solid var(--border-strong);font:10.5px var(--mono);font-style:normal}
+.jump-btn svg{width:9px;height:9px}
+.jump-btn:active>i{background:var(--fill-active);color:var(--ink)}
 
 .dock{flex-shrink:0;padding:0 12px max(10px,env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:8px}
 .glass{
@@ -293,7 +293,7 @@ keyframes spin{to{transform:rotate(360deg)}}
   -webkit-backdrop-filter:blur(28px) saturate(.15);backdrop-filter:blur(28px) saturate(.15);
 }
 .tray{overflow:hidden;display:flex;flex-direction:column;max-height:56dvh;background:var(--approval-bg);border-color:var(--border-strong)}
-.tray-rim{height:2px;background:color-mix(in srgb,var(--ink) 55%,transparent);flex-shrink:0;animation:rim 2.8s ease-in-out infinite}
+.tray-rim{height:2px;background:var(--approval-rim);flex-shrink:0;animation:rim 2.8s ease-in-out infinite}
 keyframes rim{0%,100%{opacity:.35}50%{opacity:.8}}
 .tray-body{padding:14px 16px 12px;display:flex;flex-direction:column;gap:6px;overflow-y:auto}
 .tray-head{display:flex;align-items:center;gap:10px;min-width:0}
@@ -509,7 +509,6 @@ media (max-width:440px){
 
   <div class="feed-wrap hidden" id="mainWrap">
     <main class="feed" id="feed"></main>
-    <button class="jump-btn hidden" id="jumpBtn" type="button"><span data-icon="down"></span>Latest</button>
   </div>
 
   <div class="term-wrap hidden" id="termWrap">
@@ -535,6 +534,7 @@ media (max-width:440px){
       <div class="comp-row" id="compRow">
         <span class="cpill hidden" id="compDriver"></span>
         <span class="cpill hidden" id="compModel"></span>
+        <button class="jump-btn hidden" id="jumpBtn" type="button" aria-label="Jump to latest"><i><span data-icon="down"></span>latest</i></button>
         <span class="comp-hint" id="compHint"></span>
         <button class="circle stop-btn hidden" id="stopBtn" type="button" aria-label="Stop"><i><b></b></i></button>
         <button class="circle send-btn" id="sendBtn" type="button" aria-label="Send"><i data-icon="up"></i></button>
@@ -909,12 +909,12 @@ function updateComposer() {
   compModel.classList.toggle("hidden", !model);
   if (state.activeView === "mux_tab") {
     promptInput.placeholder = state.busy ? "Queue the next prompt" : "Message " + ((tab && tab.title) || "this tab");
-    compHint.textContent = state.busy ? "queues" : "";
+    compHint.textContent = state.busy ? "Enter queues" : "";
     renderQueueCard();
     return;
   }
   promptInput.placeholder = state.busy ? "Steer the running agent" : "Message the agent";
-  compHint.textContent = state.busy ? "steers this turn" : "";
+  compHint.textContent = state.busy ? "Enter steers" : "";
 }
 
 // As on the desk: a running turn with an empty composer offers Stop, anything typed offers Send.
