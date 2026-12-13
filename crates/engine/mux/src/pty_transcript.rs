@@ -4,7 +4,8 @@
 //! Lines are decoded by the shared `hrn_edge_store` transcript parsers and mapped onto the same
 //! events the structured Claude backend emits. Each poll commits its events together with the
 //! byte cursor and mapper state in one `tab_events.sqlite` transaction; entries carrying a
-//! `uuid` are deduplicated per tab, which also covers `--resume` copying history into a new file.
+//! `uuid` (for AGY: step index, creation time and type) are deduplicated per tab, which also
+//! covers `--resume` copying history into a new file.
 
 use crate::event_store::{TabEventStore, TranscriptCursor, TranscriptEntry, apply_artifact_spills};
 use hrn_agents::parse_claude_todo_write;
@@ -176,12 +177,17 @@ impl TranscriptMapper {
             .map(str::to_owned);
         let mut out: Vec<(Option<String>, TabEvent)> = Vec::new();
         let source = self.parser.source();
+        let dedupe_key = uuid.clone().or_else(|| {
+            (source == TailSource::Agy)
+                .then(|| agy_dedupe_key(&val))
+                .flatten()
+        });
         let proceed = match source {
             TailSource::Agy => self.agy_record(&val, &mut out),
             _ => self.claude_record(&val, &mut out),
         };
         if !proceed {
-            return finish(uuid, out);
+            return finish(dedupe_key, out);
         }
 
         let message_id = (source == TailSource::Claude && str_of(&val, "type") == "assistant")
@@ -204,7 +210,7 @@ impl TranscriptMapper {
         if source == TailSource::Agy {
             self.agy_after_response(&val, &mut out);
         }
-        finish(uuid, out)
+        finish(dedupe_key, out)
     }
 
     /// Claude records that never reach the shared parser. Returns `true` to keep parsing.
@@ -601,6 +607,14 @@ impl TranscriptMapper {
             },
         ));
     }
+}
+
+/// AGY steps carry no `uuid`, and `step_index` restarts after a compaction, so the key also
+/// takes the step's creation time and type.
+fn agy_dedupe_key(val: &Value) -> Option<String> {
+    let step = val.get("step_index").and_then(Value::as_u64)?;
+    let created = str_of(val, "created_at");
+    (!created.is_empty()).then(|| format!("agy:{step}:{created}:{}", str_of(val, "type")))
 }
 
 fn finish(
@@ -1170,6 +1184,37 @@ mod tests {
         std::fs::write(&t2.path, format!("{}\n", lines[0])).expect("truncate");
         let events = poll_transcript(&store, &mut slot, &t2).expect("poll trunc");
         assert!(events.is_empty(), "{events:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_transcript_reread_in_the_same_generation_is_deduplicated() {
+        let dir = temp_dir("agy-reread");
+        let store = TabEventStore::open(&dir).expect("open store");
+        let t = TailTarget {
+            source: TailSource::Agy,
+            ..target(&dir, "transcript.jsonl", 1)
+        };
+        std::fs::write(&t.path, AGY_FIXTURE).expect("write fixture");
+        let mut slot = None;
+        let first = poll_transcript(&store, &mut slot, &t).expect("poll");
+        assert!(first.len() > 3, "{:?}", kinds(&first));
+
+        let head = AGY_FIXTURE.lines().take(2).collect::<Vec<_>>().join("\n") + "\n";
+        std::fs::write(&t.path, head).expect("truncate");
+        let events = poll_transcript(&store, &mut slot, &t).expect("poll trunc");
+        assert!(events.is_empty(), "{:?}", kinds(&events));
+
+        let other = TailTarget {
+            path: dir.join("other.jsonl"),
+            ..t.clone()
+        };
+        std::fs::write(&other.path, "").expect("other");
+        let empty = poll_transcript(&store, &mut slot, &other).expect("poll other");
+        assert!(empty.is_empty(), "{:?}", kinds(&empty));
+        std::fs::write(&t.path, AGY_FIXTURE).expect("rewrite fixture");
+        let back = poll_transcript(&store, &mut slot, &t).expect("poll back");
+        assert!(back.is_empty(), "{:?}", kinds(&back));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
