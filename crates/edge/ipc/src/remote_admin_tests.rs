@@ -186,7 +186,7 @@ async fn public_url_wins_and_bad_values_are_rejected_without_saving() {
         .expect("pair");
     assert!(pairing.url.starts_with("https://box.example.ts.net/#pair="));
     assert_eq!(pairing.role, MobileRole::Control);
-    let saves = saved.lock().expect("lock").len();
+    let save_count = saved.lock().expect("lock").len();
 
     for bad in ["ftp://x", "https://x/?a=1", "https://x/#frag"] {
         let err = ctrl
@@ -206,7 +206,7 @@ async fn public_url_wins_and_bad_values_are_rejected_without_saving() {
         .await
         .is_err()
     );
-    assert_eq!(saved.lock().expect("lock").len(), saves);
+    assert_eq!(saved.lock().expect("lock").len(), save_count);
     assert!(ctrl.status().await.bound.is_some(), "old listener stays up");
     ctrl.shutdown().await;
 }
