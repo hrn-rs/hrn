@@ -5,6 +5,7 @@
 # Other external crates are strictly confined to `crates/edge/*`, `crates/engine/*`, `crates/front/*`, `crates/bins/*`, and `xtask`.
 aes-gcm AES-256-GCM authenticated encryption for sealed share links and live collab frames
 arboard OS clipboard text and RGBA image read for TUI Ctrl+V image paste
+ml-kem pure-Rust ML-KEM-768 (FIPS 203) post-quantum KEM for pq-e2ee-v1, no IO
 base64 RFC 4648 base64 encoding/decoding for multimodal image attachments
 bytes buffer type for hyper HTTP/SSE streaming bodies
 clap CLI argument and subcommand parsing for the single hrn binary
@@ -17,6 +18,8 @@ globset compiled glob pattern matching for file discovery tool
 grep-matcher the `Matcher` trait of the in-process ripgrep engine: locates the match column inside an over-long line
 grep-regex regex matcher backing in-process ripgrep search tool
 grep-searcher in-process ripgrep line/context search engine
+hkdf HKDF-SHA256 key schedule for the pq-e2ee-v1 remote channel
+hmac HMAC-SHA256 handshake tags, finished MACs and relay host ids for pq-e2ee-v1
 http shared HTTP request/response types
 http-body streaming body trait for hyper
 http-body-util streaming body combinators for hyper
@@ -43,6 +46,9 @@ toml_edit comment-preserving TOML editor for hrn config set/reset, preset saves,
 unicode-width terminal display width of text for TUI wrapping, truncation and cursor placement
 vt100 virtual terminal screen emulator for ConPTY/PTY panes and cursor-position tracking
 win32job safe Win32 job objects: per-tree kill-on-close job and hrn-wide kill-on-close job without unsafe and without process-wrap's all-threads snapshot
+windows-sys DPAPI CryptProtectData/CryptUnprotectData FFI for the sealed remote device store, nothing else
+x25519-dalek pure-Rust X25519 (RFC 7748) classical KEM for pq-e2ee-v1, no IO
+zeroize wiping key material on drop in pq-e2ee-v1 and the sealed store
 ast-grep-core AST pattern matching and rewriting engine behind `ast_grep` / `ast_edit`
 tree-sitter-rust Rust grammar for the ast tools
 tree-sitter-python Python grammar for the ast tools

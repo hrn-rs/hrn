@@ -1,0 +1,21 @@
+[package]
+name = "hrn-edge-e2ee"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aes-gcm.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+ml-kem.workspace = true
+sha2.workspace = true
+x25519-dalek.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
