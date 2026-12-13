@@ -1062,9 +1062,18 @@ fn item_has_mux_tag(item: &Value, tag: &str) -> bool {
                     || h.get("tag").and_then(Value::as_str) == Some(tag)
                     || h.get("command")
                         .and_then(Value::as_str)
-                        .is_some_and(|c| c.contains("hook-sink"))
+                        .is_some_and(is_hook_sink_command)
             })
         })
+}
+
+/// An `hrn ... hook-sink --driver ...` command written by this or an older daemon, which may
+/// predate the `statusMessage` tag.
+fn is_hook_sink_command(command: &str) -> bool {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    words
+        .windows(2)
+        .any(|pair| pair == ["hook-sink", "--driver"])
 }
 
 fn codex_hook_command(hrn_exe: &Path, event: &str) -> String {
@@ -1511,6 +1520,27 @@ mod tests {
         assert!(!hooks_file.exists());
         assert!(!dir.join(".agents").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_hook_merge_keeps_user_hooks_that_mention_hook_sink() {
+        let existing = br#"{"hooks":{"Stop":[
+            {"hooks":[{"type":"command","command":"my-hook-sink.sh run"}]},
+            {"hooks":[{"type":"command","command":"observability-hook-sink --flush"}]},
+            {"hooks":[{"type":"command","command":"\"/old/hrn\" hook-sink --driver codex --event Stop"}]}
+        ]}}"#;
+        let merged = merge_codex_hooks_json(Some(existing), Path::new("/bin/hrn")).expect("merge");
+        let parsed: Value = serde_json::from_slice(&merged).expect("json");
+        let commands: Vec<&str> = parsed["hooks"]["Stop"]
+            .as_array()
+            .expect("stop")
+            .iter()
+            .map(|item| item["hooks"][0]["command"].as_str().expect("cmd"))
+            .collect();
+        assert_eq!(commands.len(), 3, "{commands:?}");
+        assert_eq!(commands[0], "my-hook-sink.sh run");
+        assert_eq!(commands[1], "observability-hook-sink --flush");
+        assert!(commands[2].contains("/bin/hrn"), "{commands:?}");
     }
 
     #[test]
