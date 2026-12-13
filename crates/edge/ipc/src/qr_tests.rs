@@ -325,8 +325,8 @@ fn half_block_and_ansi_renderers_produce_consistent_dimensions() {
     let size = qr.size();
     assert_eq!(size, 25); // 19 bytes -> V2 (25x25)
 
-    let normal = render_half_blocks(&qr, 2);
-    let inverted = render_half_blocks_inverted(&qr, 2);
+    let normal = qr.render_half_blocks_lines(2, false);
+    let inverted = qr.render_half_blocks_lines(2, true);
     let total = size + 4;
     assert_eq!(normal.len(), total.div_ceil(2));
     assert_eq!(inverted.len(), total.div_ceil(2));

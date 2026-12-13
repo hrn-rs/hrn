@@ -79,7 +79,7 @@ pub use protocol::{
     CAP_PTY_JSONL_TRANSCRIPT, CAP_TAB_EVENTS_SSE, CAP_TOOL_DURATION, CAP_TOOL_STATUS,
     CAP_TYPED_ERRORS, DAEMON_CAPABILITIES, daemon_capabilities,
 };
-pub use qr::{QrMatrix, render_half_blocks, render_half_blocks_inverted};
+pub use qr::QrMatrix;
 pub use relay_ws::{
     ServerWs, ServerWsEvent, ServerWsReader, ServerWsWriter, accept_loopback_ws, base64_decode,
     ws_accept_key,
