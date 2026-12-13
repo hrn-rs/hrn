@@ -14,7 +14,7 @@ use hrn_edge_ipc::{
 };
 use hrn_edge_proc::{ProcessJob, resolve_on_path};
 use hrn_edge_rt::lock_unpoisoned;
-use hrn_kernel::{ApprovalRequest, AskRequest, HrnError, Result};
+use hrn_kernel::{ApprovalDecision, ApprovalRequest, AskRequest, HrnError, Result};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,8 +33,39 @@ const DEFAULT_UNATTACHED_APPROVAL_TIMEOUT_SECS: u64 = 15 * 60;
 /// Maximum remembered `client_msg_id` entries per tab for optimistic-send idempotency.
 const MAX_SEEN_CLIENT_MSG_IDS: usize = 64;
 
+/// Resolved approval / ask ids remembered per tab so a retried answer is recognised.
+const MAX_RESOLVED_PROMPT_IDS: usize = 64;
+
 /// Maximum in-flight `ToolStart` timestamps remembered per tab for `ToolDone.duration_ms`.
 const MAX_TRACKED_TOOL_TIMERS: usize = 256;
+
+/// Whether an approval / ask answer is new, a repeat of the recorded one, or a different one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PromptClaim {
+    New,
+    Same,
+    Different,
+}
+
+fn claim_resolved<T: PartialEq + Clone>(
+    log: &Mutex<VecDeque<(String, T)>>,
+    id: &str,
+    answer: &T,
+) -> PromptClaim {
+    let mut log = lock_unpoisoned(log);
+    if let Some((_, prev)) = log.iter().find(|(seen, _)| seen == id) {
+        return if prev == answer {
+            PromptClaim::Same
+        } else {
+            PromptClaim::Different
+        };
+    }
+    if log.len() >= MAX_RESOLVED_PROMPT_IDS {
+        log.pop_front();
+    }
+    log.push_back((id.to_owned(), answer.clone()));
+    PromptClaim::New
+}
 
 /// Runtime state attached to a `TabBacking::Structured` tab.
 pub(crate) struct StructuredTabRuntime {
@@ -46,6 +77,9 @@ pub(crate) struct StructuredTabRuntime {
     pub(crate) pending_approvals: Mutex<HashMap<String, ApprovalRequest>>,
     pub(crate) pending_asks: Mutex<HashMap<String, AskRequest>>,
     pub(crate) seen_client_msg_ids: Mutex<VecDeque<String>>,
+    resolved_approvals: Mutex<VecDeque<(String, ApprovalDecision)>>,
+    resolved_asks: Mutex<VecDeque<(String, Option<serde_json::Value>)>>,
+    running_turn: Mutex<Option<String>>,
     tool_started_at: Mutex<HashMap<String, Instant>>,
     last_context_window: Mutex<Option<(Option<String>, u64)>>,
     turn_context_used: Mutex<Option<u64>>,
@@ -64,6 +98,9 @@ impl StructuredTabRuntime {
             pending_approvals: Mutex::new(HashMap::new()),
             pending_asks: Mutex::new(HashMap::new()),
             seen_client_msg_ids: Mutex::new(VecDeque::new()),
+            resolved_approvals: Mutex::new(VecDeque::new()),
+            resolved_asks: Mutex::new(VecDeque::new()),
+            running_turn: Mutex::new(None),
             tool_started_at: Mutex::new(HashMap::new()),
             last_context_window: Mutex::new(None),
             turn_context_used: Mutex::new(None),
@@ -108,6 +145,31 @@ impl StructuredTabRuntime {
     /// Check whether an approval prompt `id` is still unanswered.
     pub(crate) fn is_approval_pending(&self, id: &str) -> bool {
         lock_unpoisoned(&self.pending_approvals).contains_key(id)
+    }
+
+    /// Record `decision` for approval `id` unless the id was already resolved.
+    pub(crate) fn claim_approval(&self, id: &str, decision: &ApprovalDecision) -> PromptClaim {
+        claim_resolved(&self.resolved_approvals, id, decision)
+    }
+
+    /// Undo [`Self::claim_approval`] after the backend refused the answer.
+    pub(crate) fn forget_approval(&self, id: &str) {
+        lock_unpoisoned(&self.resolved_approvals).retain(|(seen, _)| seen != id);
+    }
+
+    /// Record `answers` for ask `id` unless the id was already resolved.
+    pub(crate) fn claim_ask(&self, id: &str, answers: Option<&serde_json::Value>) -> PromptClaim {
+        claim_resolved(&self.resolved_asks, id, &answers.cloned())
+    }
+
+    /// Undo [`Self::claim_ask`] after the backend refused the answer.
+    pub(crate) fn forget_ask(&self, id: &str) {
+        lock_unpoisoned(&self.resolved_asks).retain(|(seen, _)| seen != id);
+    }
+
+    /// Whether `turn_id` is the turn currently running on this tab.
+    pub(crate) fn is_turn_running(&self, turn_id: &str) -> bool {
+        lock_unpoisoned(&self.running_turn).as_deref() == Some(turn_id)
     }
 
     /// Number of currently unanswered `ask` prompts.
@@ -183,11 +245,16 @@ impl StructuredTabRuntime {
                         .map(|at| u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX));
                 }
             }
-            TabEvent::TurnError { .. } => {
+            TabEvent::TurnError { turn_id, .. } => {
                 lock_unpoisoned(&self.tool_started_at).clear();
+                self.end_turn(turn_id);
             }
-            TabEvent::TurnStart { .. } => {
+            TabEvent::TurnStart { turn_id, .. } => {
                 *lock_unpoisoned(&self.turn_context_used) = None;
+                *lock_unpoisoned(&self.running_turn) = Some(turn_id.clone());
+            }
+            TabEvent::ApprovalResolved { id, decision, .. } => {
+                let _ = self.claim_approval(id, decision);
             }
             TabEvent::LlmCall {
                 model,
@@ -201,12 +268,14 @@ impl StructuredTabRuntime {
                 self.fill_context_window(Some(model.as_str()), context_window);
             }
             TabEvent::TurnDone {
+                turn_id,
                 model,
                 context_window,
                 context_used,
                 ..
             } => {
                 lock_unpoisoned(&self.tool_started_at).clear();
+                self.end_turn(turn_id);
                 let last = lock_unpoisoned(&self.turn_context_used).take();
                 if context_used.is_none() {
                     *context_used = last;
@@ -224,6 +293,13 @@ impl StructuredTabRuntime {
                 *removed = Some(r);
             }
             _ => {}
+        }
+    }
+
+    fn end_turn(&self, turn_id: &str) {
+        let mut running = lock_unpoisoned(&self.running_turn);
+        if running.as_deref() == Some(turn_id) {
+            *running = None;
         }
     }
 

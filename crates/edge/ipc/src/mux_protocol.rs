@@ -1292,6 +1292,43 @@ pub struct TabAskAnswerRequest {
     pub answers: Option<serde_json::Value>,
 }
 
+/// Optional body of `POST /v1/mux/tabs/{id}/cancel` and `POST /api/mux/tabs/{id}/cancel`.
+///
+/// No body cancels whatever turn is running. With `turn_id`, only that turn is cancelled and
+/// a stale id answers `{"ok":true,"noop":true}`, so a retried cancel never stops a newer turn.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabCancelRequest {
+    /// Turn the caller saw running (`TabEvent::TurnStart.turn_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+}
+
+/// Result of a retry-safe tab mutation (approve, ask, turn-scoped cancel).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabMutationOutcome {
+    /// The mutation took effect now.
+    Applied,
+    /// The same approval/ask answer was already applied earlier.
+    Already,
+    /// The prompt was already resolved with a different answer.
+    AlreadyResolved,
+    /// `turn_id` names a turn that is no longer running; nothing was done.
+    Noop,
+}
+
+/// `200` body for retry-safe tab mutations: `{"ok":true}` plus `already` or `noop` when set.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabMutationResponse {
+    /// Always `true`.
+    pub ok: bool,
+    /// The same answer was already applied.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub already: bool,
+    /// Nothing to do (stale `turn_id`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub noop: bool,
+}
+
 /// Session control command kind sent to `POST /v1/mux/tabs/{id}/command`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -2431,6 +2468,35 @@ pub trait MuxBackend: Send + Sync + 'static {
                 "structured tab cancel is not supported by this backend".to_owned(),
             ))
         })
+    }
+    /// [`Self::approve_tab`] that answers a repeat of an already resolved approval with
+    /// [`TabMutationOutcome::Already`] (same decision) or [`TabMutationOutcome::AlreadyResolved`].
+    fn approve_tab_once(
+        &self,
+        tab_id: String,
+        req: TabApproveRequest,
+    ) -> BoxFuture<Result<TabMutationOutcome>> {
+        let fut = self.approve_tab(tab_id, req);
+        Box::pin(async move { fut.await.map(|()| TabMutationOutcome::Applied) })
+    }
+    /// [`Self::answer_tab_ask`] with the repeat rules of [`Self::approve_tab_once`].
+    fn answer_tab_ask_once(
+        &self,
+        tab_id: String,
+        req: TabAskAnswerRequest,
+    ) -> BoxFuture<Result<TabMutationOutcome>> {
+        let fut = self.answer_tab_ask(tab_id, req);
+        Box::pin(async move { fut.await.map(|()| TabMutationOutcome::Applied) })
+    }
+    /// Cancel scoped by [`TabCancelRequest::turn_id`]. Backends that do not track turns ignore
+    /// the id and cancel like [`Self::cancel_tab`].
+    fn cancel_tab_turn(
+        &self,
+        tab_id: String,
+        _req: TabCancelRequest,
+    ) -> BoxFuture<Result<TabMutationOutcome>> {
+        let fut = self.cancel_tab(tab_id);
+        Box::pin(async move { fut.await.map(|()| TabMutationOutcome::Applied) })
     }
     /// Execute a structured session action (`fork`, `rewind`, `compact`, `set_model`, `set_mode`).
     fn tab_session_action(

@@ -4,8 +4,8 @@
 use crate::auth::ct_eq;
 use crate::http_util::{
     HeaderProfile, RespBody, SseOptions, err_to_response, extract_bearer, extract_query_param,
-    json_error, json_ok, read_json, sse_resync_frame, sse_stream_response_with_lead,
-    sse_stream_response_with_replay, upgrade_websocket,
+    json_error, json_ok, read_body_bytes, read_json, sse_resync_frame,
+    sse_stream_response_with_lead, sse_stream_response_with_replay, upgrade_websocket,
 };
 use crate::mux_protocol::is_valid_artifact_id;
 use crate::mux_protocol::{
@@ -13,17 +13,19 @@ use crate::mux_protocol::{
     HookIngestBody, MuxBackend, MuxConfigDto, MuxPtyAttachment, PtyInputRequest, PtyResizeRequest,
     PtyWsControl, RenameTabRequest, RenameWorkspaceRequest, RestartTabRequest, RestartTabsRequest,
     SendPromptRequest, SubBatchRequest, SubSpawnRequest, SubWaitRequest, SwitchTransportRequest,
-    TabApproveRequest, TabAskAnswerRequest, TabSessionActionRequest, WaitTabsRequest,
+    TabApproveRequest, TabAskAnswerRequest, TabCancelRequest, TabMutationOutcome,
+    TabMutationResponse, TabSessionActionRequest, WaitTabsRequest,
 };
-use crate::protocol::OkResponse;
+use crate::protocol::{ErrorResponse, OkResponse};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use bytes::Bytes;
 use hrn_edge_http::{WsEvent, split_upgraded_ws};
-use http::{Method, Request, Response, StatusCode, header};
+use http::{HeaderMap, Method, Request, Response, StatusCode, header};
+use http_body::Body;
 use hyper::body::Incoming;
 use hyper::upgrade::OnUpgrade;
 use std::sync::Arc;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 
 /// Maximum single WebSocket frame accepted on a PTY stream (4 MiB — plenty for large pastes).
 const MAX_PTY_WS_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -591,20 +593,19 @@ pub(crate) async fn handle_mux_admin_request(
             }
         }
         (&Method::GET, ["v1", "mux", "tabs", id, "events"]) => {
-            handle_tab_events_sse(mux, shutdown_rx, id, &req).await
+            handle_tab_events_sse(mux, shutdown_rx, id, resume_cursor(&req)).await
         }
         (&Method::GET, ["v1", "mux", "tabs", id, "artifacts", artifact_id]) => {
             handle_tab_artifact(mux, id, artifact_id).await
         }
         (&Method::POST, ["v1", "mux", "tabs", id, "approve"]) => {
-            handle_tab_approve(mux, id, req).await
+            handle_tab_approve(mux, id, req.into_body(), LOOPBACK_PROFILE).await
         }
-        (&Method::POST, ["v1", "mux", "tabs", id, "ask"]) => handle_tab_ask(mux, id, req).await,
+        (&Method::POST, ["v1", "mux", "tabs", id, "ask"]) => {
+            handle_tab_ask(mux, id, req.into_body(), LOOPBACK_PROFILE).await
+        }
         (&Method::POST, ["v1", "mux", "tabs", id, "cancel"]) => {
-            match mux.cancel_tab((*id).to_owned()).await {
-                Ok(()) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &OkResponse { ok: true }),
-                Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
-            }
+            handle_tab_cancel(mux, id, req.into_body(), LOOPBACK_PROFILE).await
         }
         (&Method::POST, ["v1", "mux", "tabs", id, "command"]) => {
             handle_tab_command(mux, id, req).await
@@ -618,7 +619,7 @@ pub(crate) async fn handle_mux_admin_request(
         (&Method::GET, ["v1", "mux", "events"]) => {
             mux_events_sse(
                 mux,
-                &req,
+                resume_cursor(&req),
                 SseOptions {
                     event_name: "mux",
                     keepalive: Some(std::time::Duration::from_secs(15)),
@@ -635,10 +636,14 @@ pub(crate) async fn handle_mux_admin_request(
 
 /// Resume cursor of an SSE request: `?after_seq=N`, else `Last-Event-ID: N`, else `0`.
 pub(crate) fn resume_cursor(req: &Request<Incoming>) -> u64 {
-    let query_after = extract_query_param(req.uri().query(), "after_seq")
-        .and_then(|v| v.trim().parse::<u64>().ok());
-    let header_after = req
-        .headers()
+    resume_cursor_from(req.uri().query(), req.headers())
+}
+
+/// [`resume_cursor`] from a query string and headers.
+pub(crate) fn resume_cursor_from(query: Option<&str>, headers: &HeaderMap) -> u64 {
+    let query_after =
+        extract_query_param(query, "after_seq").and_then(|v| v.trim().parse::<u64>().ok());
+    let header_after = headers
         .get("last-event-id")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok());
@@ -649,10 +654,10 @@ pub(crate) fn resume_cursor(req: &Request<Incoming>) -> u64 {
 /// an `event: resync` frame when the cursor fell out of the window, then live events.
 pub(crate) async fn mux_events_sse(
     mux: &Arc<dyn MuxBackend>,
-    req: &Request<Incoming>,
+    after_seq: u64,
     opts: SseOptions,
 ) -> Response<RespBody> {
-    match mux.subscribe_mux_events_after(resume_cursor(req)).await {
+    match mux.subscribe_mux_events_after(after_seq).await {
         Ok(att) => {
             let mut lead = vec![Bytes::from_static(b": connected\n\n")];
             lead.extend(att.resync.as_ref().map(sse_resync_frame));
@@ -666,12 +671,12 @@ async fn handle_tab_events_sse(
     mux: &Arc<dyn MuxBackend>,
     shutdown_rx: &watch::Receiver<bool>,
     tab_id: &str,
-    req: &Request<Incoming>,
+    after_seq: u64,
 ) -> Response<RespBody> {
     tab_events_sse(
         mux,
         tab_id,
-        req,
+        after_seq,
         SseOptions {
             event_name: "tab",
             keepalive: Some(std::time::Duration::from_secs(15)),
@@ -688,14 +693,11 @@ async fn handle_tab_events_sse(
 pub(crate) async fn tab_events_sse(
     mux: &Arc<dyn MuxBackend>,
     tab_id: &str,
-    req: &Request<Incoming>,
+    after_seq: u64,
     opts: SseOptions,
 ) -> Response<RespBody> {
     let profile = opts.profile;
-    match mux
-        .subscribe_tab_events(tab_id.to_owned(), resume_cursor(req))
-        .await
-    {
+    match mux.subscribe_tab_events(tab_id.to_owned(), after_seq).await {
         Ok(att) => sse_stream_response_with_replay(att.replay, att.live_rx, opts, |env| env.seq),
         Err(err) => err_to_response(profile, &err),
     }
@@ -729,31 +731,111 @@ async fn handle_tab_artifact(
     }
 }
 
-async fn handle_tab_approve(
+/// `POST .../tabs/{id}/approve`, shared by the loopback daemon and the mobile listener.
+pub(crate) async fn handle_tab_approve<B>(
     mux: &Arc<dyn MuxBackend>,
     tab_id: &str,
-    req: Request<Incoming>,
-) -> Response<RespBody> {
-    match read_json::<TabApproveRequest>(req, LOOPBACK_PROFILE).await {
-        Ok(body) => match mux.approve_tab(tab_id.to_owned(), body).await {
-            Ok(()) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &OkResponse { ok: true }),
-            Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
-        },
+    body: B,
+    profile: HeaderProfile,
+) -> Response<RespBody>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
+    match crate::http_util::read_json_body::<TabApproveRequest, _>(body, profile).await {
+        Ok(req) => {
+            tab_mutation_response(profile, mux.approve_tab_once(tab_id.to_owned(), req).await)
+        }
         Err(resp) => *resp,
     }
 }
 
-async fn handle_tab_ask(
+/// `POST .../tabs/{id}/ask`, shared by the loopback daemon and the mobile listener.
+pub(crate) async fn handle_tab_ask<B>(
     mux: &Arc<dyn MuxBackend>,
     tab_id: &str,
-    req: Request<Incoming>,
-) -> Response<RespBody> {
-    match read_json::<TabAskAnswerRequest>(req, LOOPBACK_PROFILE).await {
-        Ok(body) => match mux.answer_tab_ask(tab_id.to_owned(), body).await {
-            Ok(()) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &OkResponse { ok: true }),
-            Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
-        },
+    body: B,
+    profile: HeaderProfile,
+) -> Response<RespBody>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
+    match crate::http_util::read_json_body::<TabAskAnswerRequest, _>(body, profile).await {
+        Ok(req) => tab_mutation_response(
+            profile,
+            mux.answer_tab_ask_once(tab_id.to_owned(), req).await,
+        ),
         Err(resp) => *resp,
+    }
+}
+
+/// `POST .../tabs/{id}/cancel` with an optional [`TabCancelRequest`]; an empty or `null` body
+/// is the legacy unscoped cancel.
+pub(crate) async fn handle_tab_cancel<B>(
+    mux: &Arc<dyn MuxBackend>,
+    tab_id: &str,
+    body: B,
+    profile: HeaderProfile,
+) -> Response<RespBody>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
+    let raw = match read_body_bytes(body, profile).await {
+        Ok(raw) => raw,
+        Err(resp) => return *resp,
+    };
+    let req = if raw.trim_ascii().is_empty() {
+        TabCancelRequest::default()
+    } else {
+        match serde_json::from_slice::<Option<TabCancelRequest>>(&raw) {
+            Ok(req) => req.unwrap_or_default(),
+            Err(e) => {
+                return json_error(
+                    profile,
+                    StatusCode::BAD_REQUEST,
+                    &format!("invalid JSON: {e}"),
+                );
+            }
+        }
+    };
+    tab_mutation_response(profile, mux.cancel_tab_turn(tab_id.to_owned(), req).await)
+}
+
+/// `200 {"ok":true[,"already"|"noop":true]}`, or `409 already_resolved`.
+pub(crate) fn tab_mutation_response(
+    profile: HeaderProfile,
+    result: hrn_kernel::Result<TabMutationOutcome>,
+) -> Response<RespBody> {
+    let ok = TabMutationResponse {
+        ok: true,
+        ..TabMutationResponse::default()
+    };
+    match result {
+        Ok(TabMutationOutcome::Applied) => json_ok(profile, StatusCode::OK, &ok),
+        Ok(TabMutationOutcome::Already) => json_ok(
+            profile,
+            StatusCode::OK,
+            &TabMutationResponse {
+                already: true,
+                ..ok
+            },
+        ),
+        Ok(TabMutationOutcome::Noop) => json_ok(
+            profile,
+            StatusCode::OK,
+            &TabMutationResponse { noop: true, ..ok },
+        ),
+        Ok(TabMutationOutcome::AlreadyResolved) => json_ok(
+            profile,
+            StatusCode::CONFLICT,
+            &ErrorResponse {
+                error: "prompt was already resolved with a different answer".to_owned(),
+                code: Some("already_resolved".to_owned()),
+            },
+        ),
+        Err(err) => err_to_response(profile, &err),
     }
 }
 
@@ -824,6 +906,46 @@ pub(crate) fn extract_bearer_or_query(req: &Request<Incoming>) -> Option<String>
 /// Upper bound on coalesced PTY output bytes sent per binary WebSocket frame.
 const WS_COALESCE_MAX_BYTES: usize = 64 * 1024;
 
+/// Queue depth between [`bridge_pty`] and the transport pumping its messages.
+const PTY_CHANNEL_DEPTH: usize = 64;
+
+/// One PTY stream message: the same text/binary messages the PTY WebSocket carries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PtyMsg {
+    /// JSON [`PtyWsControl`] from the client.
+    Text(String),
+    /// Raw PTY bytes (input from the client, output to it).
+    Binary(Bytes),
+}
+
+/// A pane attached by [`open_pty`], ready for [`bridge_pty`].
+pub(crate) struct PtyOpen {
+    attachment: MuxPtyAttachment,
+    allow_write: bool,
+}
+
+/// Attach `pane_id` for a PTY stream, first resizing it to `size` when the caller may write.
+pub(crate) async fn open_pty(
+    mux: &Arc<dyn MuxBackend>,
+    pane_id: &str,
+    can_control: bool,
+    size: Option<(u16, u16)>,
+) -> hrn_kernel::Result<PtyOpen> {
+    let allow_write = can_control && !mux.is_virtual_pane(pane_id);
+    if allow_write
+        && let Some((cols, rows)) = size
+        && cols > 0
+        && rows > 0
+    {
+        let _ = mux.pane_resize(pane_id.to_owned(), cols, rows).await;
+    }
+    let attachment = mux.attach_pane_pty(pane_id.to_owned()).await?;
+    Ok(PtyOpen {
+        attachment,
+        allow_write,
+    })
+}
+
 /// Upgrade an HTTP/1.1 WebSocket request and bridge it bidirectionally to a live `MuxBackend`
 /// PTY pane (used by both `/v1/mux/panes/{pane_id}/ws` and Mobile PWA `/ws/pty/{pane_id}`).
 pub(crate) async fn upgrade_and_bridge_pty_ws(
@@ -834,56 +956,196 @@ pub(crate) async fn upgrade_and_bridge_pty_ws(
     allow_write: bool,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Response<RespBody> {
-    let allow_write = allow_write && !mux.is_virtual_pane(&pane_id);
-    if allow_write
-        && let Some(cols) =
-            extract_query_param(req.uri().query(), "cols").and_then(|v| v.parse::<u16>().ok())
-        && let Some(rows) =
-            extract_query_param(req.uri().query(), "rows").and_then(|v| v.parse::<u16>().ok())
-        && cols > 0
-        && rows > 0
-    {
-        let _ = mux.pane_resize(pane_id.clone(), cols, rows).await;
-    }
-    let attachment = match mux.attach_pane_pty(pane_id.clone()).await {
-        Ok(att) => att,
+    let query = req.uri().query();
+    let size = extract_query_param(query, "cols")
+        .and_then(|v| v.parse::<u16>().ok())
+        .zip(extract_query_param(query, "rows").and_then(|v| v.parse::<u16>().ok()));
+    let open = match open_pty(&mux, &pane_id, allow_write, size).await {
+        Ok(open) => open,
         Err(err) => return err_to_response(profile, &err),
     };
     let (resp, on_upgrade) = match upgrade_websocket(req, profile) {
         Ok(pair) => pair,
         Err(err_resp) => return *err_resp,
     };
-    spawn_pty_ws_bridge(
-        mux,
-        pane_id,
-        attachment,
-        on_upgrade,
-        allow_write,
-        shutdown_rx,
-    );
+    tokio::spawn(async move {
+        let Ok(upgraded) = on_upgrade.await else {
+            return;
+        };
+        let (reader, writer) = split_upgraded_ws(upgraded, MAX_PTY_WS_MESSAGE_BYTES);
+        let (in_tx, in_rx) = mpsc::channel(PTY_CHANNEL_DEPTH);
+        let (out_tx, out_rx) = mpsc::channel(PTY_CHANNEL_DEPTH);
+        tokio::join!(
+            bridge_pty(mux, pane_id, open, shutdown_rx, in_rx, out_tx),
+            pump_pty_ws(reader, writer, in_tx, out_rx),
+        );
+    });
     resp
 }
 
+/// Carry [`PtyMsg`]s between a PTY WebSocket and [`bridge_pty`], answering pings here.
+///
+/// When the bridge ends (stop, pane gone) its sender drops and the socket gets a Close frame;
+/// when the peer goes away first `inbound` drops and the bridge ends.
+async fn pump_pty_ws(
+    mut reader: hrn_edge_http::UpgradedWsReader,
+    mut writer: hrn_edge_http::UpgradedWsWriter,
+    inbound: mpsc::Sender<PtyMsg>,
+    mut outbound: mpsc::Receiver<PtyMsg>,
+) {
+    let (pong_tx, mut pong_rx) = mpsc::channel::<Vec<u8>>(4);
+    let read = async move {
+        loop {
+            let msg = match reader.next_event().await {
+                Ok(WsEvent::Binary(bytes)) => PtyMsg::Binary(Bytes::from(bytes)),
+                Ok(WsEvent::Text(text)) => PtyMsg::Text(text),
+                Ok(WsEvent::Ping(payload)) => {
+                    if pong_tx.send(payload).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                Ok(WsEvent::Closed) | Err(_) => return,
+            };
+            // A bridge that already ended is about to drop `outbound` and close the socket.
+            let _ = inbound.send(msg).await;
+        }
+    };
+    let write = async move {
+        loop {
+            tokio::select! {
+                msg = outbound.recv() => {
+                    let sent = match msg {
+                        Some(PtyMsg::Binary(bytes)) => writer.send_binary(&bytes).await,
+                        Some(PtyMsg::Text(text)) => writer.send_text(&text).await,
+                        None => {
+                            let _ = writer.send_close().await;
+                            return;
+                        }
+                    };
+                    if sent.is_err() {
+                        return;
+                    }
+                }
+                Some(payload) = pong_rx.recv() => {
+                    if writer.send_pong(&payload).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    };
+    tokio::select! {
+        () = read => {}
+        () = write => {}
+    }
+}
+
+/// Bridge one attached PTY pane to a transport: pane output goes to `outbound` (coalesced,
+/// with a snapshot resync after lag), `inbound` input and resize controls go to the pane when
+/// writes are allowed. Returns on `stop`, when the pane output closes, when `outbound` is gone,
+/// or when `inbound` ends.
+pub(crate) async fn bridge_pty(
+    mux: Arc<dyn MuxBackend>,
+    pane_id: String,
+    open: PtyOpen,
+    mut stop: watch::Receiver<bool>,
+    mut inbound: mpsc::Receiver<PtyMsg>,
+    outbound: mpsc::Sender<PtyMsg>,
+) {
+    let PtyOpen {
+        attachment,
+        allow_write,
+    } = open;
+    if !attachment.initial_state.is_empty()
+        && outbound
+            .send(PtyMsg::Binary(Bytes::from(attachment.initial_state)))
+            .await
+            .is_err()
+    {
+        return;
+    }
+    let mut output_rx = attachment.output_rx;
+    loop {
+        tokio::select! {
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    return;
+                }
+            }
+            chunk = output_rx.recv() => {
+                let alive = match chunk {
+                    Ok(bytes) => {
+                        forward_pty_chunk(&*mux, &pane_id, bytes, &mut output_rx, &outbound).await
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        send_snapshot_resync(&*mux, &pane_id, &outbound).await
+                    }
+                    Err(broadcast::error::RecvError::Closed) => false,
+                };
+                if !alive {
+                    return;
+                }
+            }
+            msg = inbound.recv() => {
+                let Some(msg) = msg else {
+                    return;
+                };
+                if allow_write {
+                    apply_pty_input(&*mux, &pane_id, msg).await;
+                }
+            }
+        }
+    }
+}
+
+async fn apply_pty_input(mux: &dyn MuxBackend, pane_id: &str, msg: PtyMsg) {
+    match msg {
+        PtyMsg::Binary(bytes) => {
+            if !bytes.is_empty() {
+                let _ = mux.pane_write_raw(pane_id.to_owned(), bytes.to_vec()).await;
+            }
+        }
+        PtyMsg::Text(text) => match serde_json::from_str::<PtyWsControl>(&text) {
+            Ok(PtyWsControl::Resize { cols, rows }) => {
+                let _ = mux.pane_resize(pane_id.to_owned(), cols, rows).await;
+            }
+            Ok(PtyWsControl::Input { data }) => {
+                let _ = mux
+                    .pane_write_raw(pane_id.to_owned(), data.into_bytes())
+                    .await;
+            }
+            Err(_) => {}
+        },
+    }
+}
+
+/// `false` when `outbound` is gone.
 async fn send_snapshot_resync(
     mux: &dyn MuxBackend,
     pane_id: &str,
-    writer: &mut hrn_edge_http::UpgradedWsWriter,
-) -> hrn_kernel::Result<()> {
+    outbound: &mpsc::Sender<PtyMsg>,
+) -> bool {
     if let Ok(snap) = mux.pane_snapshot(pane_id.to_owned()).await
         && let Ok(state) = B64.decode(&snap.state_ansi_base64)
         && !state.is_empty()
     {
-        writer.send_binary(&state).await?;
+        return outbound
+            .send(PtyMsg::Binary(Bytes::from(state)))
+            .await
+            .is_ok();
     }
-    Ok(())
+    true
 }
 
-async fn drain_and_forward_pty_chunk(
+/// Send `first` plus whatever output is already queued, up to [`WS_COALESCE_MAX_BYTES`].
+/// `false` when the bridge should end.
+async fn forward_pty_chunk(
     mux: &dyn MuxBackend,
     pane_id: &str,
     first: Vec<u8>,
     output_rx: &mut broadcast::Receiver<Vec<u8>>,
-    writer: &mut hrn_edge_http::UpgradedWsWriter,
+    outbound: &mpsc::Sender<PtyMsg>,
 ) -> bool {
     let mut bytes = first;
     let mut lagged = false;
@@ -903,109 +1165,16 @@ async fn drain_and_forward_pty_chunk(
         }
     }
     let send_ok = if lagged {
-        send_snapshot_resync(mux, pane_id, writer).await.is_ok()
+        send_snapshot_resync(mux, pane_id, outbound).await
     } else if !bytes.is_empty() {
-        writer.send_binary(&bytes).await.is_ok()
+        outbound
+            .send(PtyMsg::Binary(Bytes::from(bytes)))
+            .await
+            .is_ok()
     } else {
         true
     };
-    if !send_ok {
-        return false;
-    }
-    if closed {
-        let _ = writer.send_close().await;
-        return false;
-    }
-    true
-}
-
-fn spawn_pty_ws_bridge(
-    mux: Arc<dyn MuxBackend>,
-    pane_id: String,
-    attachment: MuxPtyAttachment,
-    on_upgrade: OnUpgrade,
-    allow_write: bool,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
-    tokio::spawn(async move {
-        let Ok(upgraded) = on_upgrade.await else {
-            return;
-        };
-        let (mut reader, mut writer) = split_upgraded_ws(upgraded, MAX_PTY_WS_MESSAGE_BYTES);
-        if !attachment.initial_state.is_empty()
-            && writer.send_binary(&attachment.initial_state).await.is_err()
-        {
-            return;
-        }
-        let mut output_rx = attachment.output_rx;
-        loop {
-            tokio::select! {
-                changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
-                        let _ = writer.send_close().await;
-                        break;
-                    }
-                }
-                chunk = output_rx.recv() => {
-                    match chunk {
-                        Ok(bytes) => {
-                            if !drain_and_forward_pty_chunk(
-                                &*mux,
-                                &pane_id,
-                                bytes,
-                                &mut output_rx,
-                                &mut writer,
-                            )
-                            .await
-                            {
-                                break;
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Lagged(_)) => {
-                            if send_snapshot_resync(&*mux, &pane_id, &mut writer).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Closed) => {
-                            let _ = writer.send_close().await;
-                            break;
-                        }
-                    }
-                }
-                ev = reader.next_event() => {
-                    match ev {
-                        Ok(WsEvent::Binary(bytes)) => {
-                            if allow_write && !bytes.is_empty() {
-                                let _ = mux.pane_write_raw(pane_id.clone(), bytes).await;
-                            }
-                        }
-                        Ok(WsEvent::Text(text)) => {
-                            if allow_write
-                                && let Ok(ctrl) = serde_json::from_str::<PtyWsControl>(&text)
-                            {
-                                match ctrl {
-                                    PtyWsControl::Resize { cols, rows } => {
-                                        let _ = mux.pane_resize(pane_id.clone(), cols, rows).await;
-                                    }
-                                    PtyWsControl::Input { data } => {
-                                        let _ = mux
-                                            .pane_write_raw(pane_id.clone(), data.into_bytes())
-                                            .await;
-                                    }
-                                }
-                            }
-                        }
-                        Ok(WsEvent::Ping(payload)) => {
-                            if writer.send_pong(&payload).await.is_err() {
-                                break;
-                            }
-                        }
-                        Ok(WsEvent::Closed) | Err(_) => break,
-                    }
-                }
-            }
-        }
-    });
+    send_ok && !closed
 }
 
 fn upgrade_and_bridge_acp_ws(

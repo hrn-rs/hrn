@@ -8,19 +8,22 @@
 
 use crate::http_util::{
     HeaderProfile, RespBody, SseOptions, err_to_response, extract_bearer, json_error, json_ok,
-    read_json, sse_response,
+    read_json, read_json_body, sse_response,
 };
 use crate::mobile_web_auth::{AuthedDevice, DeviceInfo, MobileRole, PairLimiter, PairingStore};
-use crate::mux_protocol::{
-    CreateTabRequest, MuxBackend, SendPromptRequest, TabApproveRequest, TabAskAnswerRequest,
+use crate::mux_protocol::{CreateTabRequest, MuxBackend, SendPromptRequest};
+use crate::mux_server::{
+    extract_bearer_or_query, handle_tab_approve, handle_tab_ask, handle_tab_cancel,
+    resume_cursor_from, upgrade_and_bridge_pty_ws,
 };
-use crate::mux_server::{extract_bearer_or_query, upgrade_and_bridge_pty_ws};
 use crate::protocol::{DaemonEvent, OkResponse, SessionSummaryDto, StartTurnRequest, SteerRequest};
 use bytes::Bytes;
 use hrn_kernel::{
     ApprovalRequest, AskRequest, BoxFuture, DagNode, PermissionMode, Result, ThinkingLevel,
 };
-use http::{Method, Request, Response, StatusCode, header};
+use http::{HeaderMap, Method, Request, Response, StatusCode, header};
+use http_body_util::BodyExt;
+use http_body_util::combinators::UnsyncBoxBody;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -288,7 +291,25 @@ impl TrustedProxyUser {
     }
 }
 
-struct ServerState {
+/// Request body handed to [`dispatch`]: the HTTP body, or one reassembled from tunnel records.
+pub(crate) type DispatchBody =
+    UnsyncBoxBody<Bytes, Box<dyn std::error::Error + Send + Sync + 'static>>;
+
+/// One authenticated phone API request, independent of the transport it arrived on.
+pub(crate) struct DispatchRequest<'a> {
+    pub(crate) method: &'a Method,
+    /// Non-empty path segments, e.g. `["api", "mux", "tabs"]`.
+    pub(crate) segs: &'a [&'a str],
+    pub(crate) query: Option<&'a str>,
+    /// Request headers; only `Last-Event-ID` is read.
+    pub(crate) headers: &'a HeaderMap,
+    pub(crate) body: DispatchBody,
+    /// Interleave `: ping` comments into SSE responses. The tunnel turns this off: its own
+    /// keepalives run outside the session.
+    pub(crate) sse_keepalive: bool,
+}
+
+pub(crate) struct ServerState {
     backend: Arc<dyn MobileWebBackend>,
     store: Arc<PairingStore>,
     proxy_user: Option<TrustedProxyUser>,
@@ -646,6 +667,36 @@ fn handle_proxy_session(state: &ServerState, req: &Request<Incoming>) -> Respons
     pair_ok(state, dev)
 }
 
+/// Legacy bearer authentication of an HTTP request (`?token=` is also accepted on `/ws/pty/*`).
+pub(crate) fn authenticate(
+    state: &ServerState,
+    peer: Option<IpAddr>,
+    req: &Request<Incoming>,
+) -> std::result::Result<AuthedDevice, Box<Response<RespBody>>> {
+    let segs: Vec<&str> = req
+        .uri()
+        .path()
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let is_pty_ws = *req.method() == Method::GET && matches!(segs.as_slice(), ["ws", "pty", _]);
+    let token = if is_pty_ws {
+        extract_bearer_or_query(req)
+    } else {
+        extract_bearer(req.headers().get(header::AUTHORIZATION)).map(str::to_owned)
+    };
+    token
+        .as_deref()
+        .and_then(|tok| state.store.authenticate(tok, peer))
+        .ok_or_else(|| {
+            Box::new(json_error(
+                PROFILE,
+                StatusCode::UNAUTHORIZED,
+                "missing or invalid bearer token",
+            ))
+        })
+}
+
 async fn route_authenticated(
     state: &ServerState,
     peer: Option<IpAddr>,
@@ -653,46 +704,53 @@ async fn route_authenticated(
     segs: &[&str],
     req: Request<Incoming>,
 ) -> Response<RespBody> {
-    let is_pty_ws = *method == Method::GET && matches!(segs, ["ws", "pty", _]);
-    let token = if is_pty_ws {
-        extract_bearer_or_query(&req)
-    } else {
-        extract_bearer(req.headers().get(header::AUTHORIZATION)).map(str::to_owned)
+    let authed = match authenticate(state, peer, &req) {
+        Ok(authed) => authed,
+        Err(resp) => return *resp,
     };
-    let Some(authed) = token
-        .as_deref()
-        .and_then(|tok| state.store.authenticate(tok, peer))
-    else {
-        return json_error(
+    if let (&Method::GET, ["ws", "pty", pane_id]) = (method, segs) {
+        let Some(mux) = state.backend.mux_backend() else {
+            return json_error(PROFILE, StatusCode::NOT_FOUND, "mux backend unavailable");
+        };
+        return upgrade_and_bridge_pty_ws(
+            mux,
+            (*pane_id).to_owned(),
+            req,
             PROFILE,
-            StatusCode::UNAUTHORIZED,
-            "missing or invalid bearer token",
-        );
+            authed.role.can_control(),
+            state.stream_stop(&authed.device_id),
+        )
+        .await;
+    }
+    let (parts, body) = req.into_parts();
+    let request = DispatchRequest {
+        method,
+        segs,
+        query: parts.uri.query(),
+        headers: &parts.headers,
+        body: body.map_err(Into::into).boxed_unsync(),
+        sse_keepalive: true,
     };
+    dispatch(state, &authed, request).await
+}
 
+/// Every authenticated phone API route except `/ws/pty/*`, shared by the HTTP listener and the
+/// e2ee tunnel.
+pub(crate) async fn dispatch(
+    state: &ServerState,
+    authed: &AuthedDevice,
+    req: DispatchRequest<'_>,
+) -> Response<RespBody> {
     let role = authed.role;
+    let (method, segs) = (req.method, req.segs);
     match (method, segs) {
-        (&Method::GET, ["api", "me"]) => me_response(state, &authed),
+        (&Method::GET, ["api", "me"]) => me_response(state, authed),
         (&Method::POST, ["api", "me", "logout"]) => {
             state.store.revoke_device(&authed.device_id);
             json_ok(PROFILE, StatusCode::OK, &OkResponse { ok: true })
         }
-        (&Method::GET, ["ws", "pty", pane_id]) => {
-            let Some(mux) = state.backend.mux_backend() else {
-                return json_error(PROFILE, StatusCode::NOT_FOUND, "mux backend unavailable");
-            };
-            upgrade_and_bridge_pty_ws(
-                mux,
-                (*pane_id).to_owned(),
-                req,
-                PROFILE,
-                role.can_control(),
-                state.stream_stop(&authed.device_id),
-            )
-            .await
-        }
         (&Method::GET | &Method::POST | &Method::DELETE, ["api", "mux", ..]) => {
-            route_mux_mobile(state, &authed, method, segs, req).await
+            route_mux_mobile(state, authed, req).await
         }
         (&Method::GET, ["api", "info"]) => json_ok(
             PROFILE,
@@ -718,7 +776,7 @@ async fn route_authenticated(
                     rx,
                     SseOptions {
                         event_name: "daemon",
-                        keepalive: Some(SSE_KEEPALIVE_INTERVAL),
+                        keepalive: req.sse_keepalive.then_some(SSE_KEEPALIVE_INTERVAL),
                         shutdown_rx: Some(state.stream_stop(&authed.device_id)),
                         profile: PROFILE,
                         resync_on_lag: false,
@@ -735,7 +793,7 @@ async fn route_authenticated(
                     "view-only session cannot mutate",
                 );
             }
-            route_control_post(state, segs, req).await
+            route_control_post(state, segs, req.body).await
         }
         _ => json_error(PROFILE, StatusCode::NOT_FOUND, "unknown mobile API route"),
     }
@@ -765,14 +823,15 @@ async fn route_prompt_queue(
 async fn route_mux_mobile(
     state: &ServerState,
     authed: &AuthedDevice,
-    method: &Method,
-    segs: &[&str],
-    req: Request<Incoming>,
+    req: DispatchRequest<'_>,
 ) -> Response<RespBody> {
     let Some(mux) = state.backend.mux_backend() else {
         return json_error(PROFILE, StatusCode::NOT_FOUND, "mux backend unavailable");
     };
     let role = authed.role;
+    let (method, segs) = (req.method, req.segs);
+    let after_seq = resume_cursor_from(req.query, req.headers);
+    let keepalive = req.sse_keepalive;
     match (method, segs) {
         (&Method::GET, ["api", "mux", "workspaces"]) => match mux.list_workspaces().await {
             Ok(list) => json_ok(PROFILE, StatusCode::OK, &list),
@@ -782,8 +841,8 @@ async fn route_mux_mobile(
             crate::mux_server::tab_events_sse(
                 &mux,
                 id,
-                &req,
-                stream_opts(state, authed, "tab", false),
+                after_seq,
+                stream_opts(state, authed, "tab", false, keepalive),
             )
             .await
         }
@@ -802,8 +861,12 @@ async fn route_mux_mobile(
             }
         }
         (&Method::GET, ["api", "mux", "events"]) => {
-            crate::mux_server::mux_events_sse(&mux, &req, stream_opts(state, authed, "mux", true))
-                .await
+            crate::mux_server::mux_events_sse(
+                &mux,
+                after_seq,
+                stream_opts(state, authed, "mux", true, keepalive),
+            )
+            .await
         }
         (_, ["api", "mux", "tabs", id, "queue", queued_id, rest @ ..]) => {
             if !role.can_control() {
@@ -823,47 +886,43 @@ async fn route_mux_mobile(
                     "view-only session cannot mutate",
                 );
             }
-            match segs {
-                ["api", "mux", "tabs"] => match read_json::<CreateTabRequest>(req, PROFILE).await {
-                    Ok(body) => match mux.create_tab(body).await {
-                        Ok(tab) => json_ok(PROFILE, StatusCode::CREATED, &tab),
-                        Err(err) => err_to_response(PROFILE, &err),
-                    },
-                    Err(resp) => *resp,
+            route_mux_post(&mux, segs, req.body).await
+        }
+        _ => json_error(PROFILE, StatusCode::NOT_FOUND, "unknown mobile mux route"),
+    }
+}
+
+async fn route_mux_post(
+    mux: &Arc<dyn MuxBackend>,
+    segs: &[&str],
+    body: DispatchBody,
+) -> Response<RespBody> {
+    match segs {
+        ["api", "mux", "tabs"] => {
+            match read_json_body::<CreateTabRequest, _>(body, PROFILE).await {
+                Ok(body) => match mux.create_tab(body).await {
+                    Ok(tab) => json_ok(PROFILE, StatusCode::CREATED, &tab),
+                    Err(err) => err_to_response(PROFILE, &err),
                 },
-                ["api", "mux", "tabs", id, "prompt"] => {
-                    match read_json::<SendPromptRequest>(req, PROFILE).await {
-                        Ok(body) => match mux.send_prompt((*id).to_owned(), body).await {
-                            Ok(res) => json_ok(PROFILE, StatusCode::ACCEPTED, &res),
-                            Err(err) => err_to_response(PROFILE, &err),
-                        },
-                        Err(resp) => *resp,
-                    }
-                }
-                ["api", "mux", "tabs", id, "approve"] => {
-                    match read_json::<TabApproveRequest>(req, PROFILE).await {
-                        Ok(body) => ok_or_error(mux.approve_tab((*id).to_owned(), body).await),
-                        Err(resp) => *resp,
-                    }
-                }
-                ["api", "mux", "tabs", id, "ask"] => {
-                    match read_json::<TabAskAnswerRequest>(req, PROFILE).await {
-                        Ok(body) => ok_or_error(mux.answer_tab_ask((*id).to_owned(), body).await),
-                        Err(resp) => *resp,
-                    }
-                }
-                ["api", "mux", "tabs", id, "cancel"] => {
-                    ok_or_error(mux.cancel_tab((*id).to_owned()).await)
-                }
-                ["api", "mux", "tabs", id, "close"] => {
-                    match mux.close_tab((*id).to_owned()).await {
-                        Ok(()) => json_ok(PROFILE, StatusCode::OK, &OkResponse { ok: true }),
-                        Err(err) => err_to_response(PROFILE, &err),
-                    }
-                }
-                _ => json_error(PROFILE, StatusCode::NOT_FOUND, "unknown mobile mux route"),
+                Err(resp) => *resp,
             }
         }
+        ["api", "mux", "tabs", id, "prompt"] => {
+            match read_json_body::<SendPromptRequest, _>(body, PROFILE).await {
+                Ok(body) => match mux.send_prompt((*id).to_owned(), body).await {
+                    Ok(res) => json_ok(PROFILE, StatusCode::ACCEPTED, &res),
+                    Err(err) => err_to_response(PROFILE, &err),
+                },
+                Err(resp) => *resp,
+            }
+        }
+        ["api", "mux", "tabs", id, "approve"] => handle_tab_approve(mux, id, body, PROFILE).await,
+        ["api", "mux", "tabs", id, "ask"] => handle_tab_ask(mux, id, body, PROFILE).await,
+        ["api", "mux", "tabs", id, "cancel"] => handle_tab_cancel(mux, id, body, PROFILE).await,
+        ["api", "mux", "tabs", id, "close"] => match mux.close_tab((*id).to_owned()).await {
+            Ok(()) => json_ok(PROFILE, StatusCode::OK, &OkResponse { ok: true }),
+            Err(err) => err_to_response(PROFILE, &err),
+        },
         _ => json_error(PROFILE, StatusCode::NOT_FOUND, "unknown mobile mux route"),
     }
 }
@@ -871,11 +930,11 @@ async fn route_mux_mobile(
 async fn route_control_post(
     state: &ServerState,
     segs: &[&str],
-    req: Request<Incoming>,
+    req: DispatchBody,
 ) -> Response<RespBody> {
     match segs {
         ["api", "sessions", id, "turns"] => {
-            match read_json::<StartTurnRequest>(req, PROFILE).await {
+            match read_json_body::<StartTurnRequest, _>(req, PROFILE).await {
                 Ok(body) => match state.backend.start_turn((*id).to_owned(), body).await {
                     Ok(()) => json_ok(PROFILE, StatusCode::ACCEPTED, &OkResponse { ok: true }),
                     Err(err) => err_to_response(PROFILE, &err),
@@ -883,13 +942,15 @@ async fn route_control_post(
                 Err(resp) => *resp,
             }
         }
-        ["api", "sessions", id, "steer"] => match read_json::<SteerRequest>(req, PROFILE).await {
-            Ok(body) => match state.backend.steer((*id).to_owned(), body.text).await {
-                Ok(()) => json_ok(PROFILE, StatusCode::OK, &OkResponse { ok: true }),
-                Err(err) => err_to_response(PROFILE, &err),
-            },
-            Err(resp) => *resp,
-        },
+        ["api", "sessions", id, "steer"] => {
+            match read_json_body::<SteerRequest, _>(req, PROFILE).await {
+                Ok(body) => match state.backend.steer((*id).to_owned(), body.text).await {
+                    Ok(()) => json_ok(PROFILE, StatusCode::OK, &OkResponse { ok: true }),
+                    Err(err) => err_to_response(PROFILE, &err),
+                },
+                Err(resp) => *resp,
+            }
+        }
         ["api", "sessions", id, "interrupt"] => {
             match state.backend.interrupt((*id).to_owned()).await {
                 Ok(()) => json_ok(PROFILE, StatusCode::OK, &OkResponse { ok: true }),
@@ -897,7 +958,7 @@ async fn route_control_post(
             }
         }
         ["api", "sessions", id, "approve"] => {
-            match read_json::<MobileApproveRequest>(req, PROFILE).await {
+            match read_json_body::<MobileApproveRequest, _>(req, PROFILE).await {
                 Ok(body) => match state.backend.approve((*id).to_owned(), body).await {
                     Ok(()) => json_ok(PROFILE, StatusCode::OK, &OkResponse { ok: true }),
                     Err(err) => err_to_response(PROFILE, &err),
@@ -906,7 +967,7 @@ async fn route_control_post(
             }
         }
         ["api", "sessions", id, "ask"] => {
-            match read_json::<MobileAskAnswerRequest>(req, PROFILE).await {
+            match read_json_body::<MobileAskAnswerRequest, _>(req, PROFILE).await {
                 Ok(body) => match state.backend.answer_ask((*id).to_owned(), body).await {
                     Ok(()) => json_ok(PROFILE, StatusCode::OK, &OkResponse { ok: true }),
                     Err(err) => err_to_response(PROFILE, &err),
@@ -923,20 +984,14 @@ fn stream_opts(
     authed: &AuthedDevice,
     event_name: &'static str,
     resync_on_lag: bool,
+    keepalive: bool,
 ) -> SseOptions {
     SseOptions {
         event_name,
-        keepalive: Some(SSE_KEEPALIVE_INTERVAL),
+        keepalive: keepalive.then_some(SSE_KEEPALIVE_INTERVAL),
         shutdown_rx: Some(state.stream_stop(&authed.device_id)),
         profile: PROFILE,
         resync_on_lag,
-    }
-}
-
-fn ok_or_error(result: Result<()>) -> Response<RespBody> {
-    match result {
-        Ok(()) => json_ok(PROFILE, StatusCode::OK, &OkResponse { ok: true }),
-        Err(err) => err_to_response(PROFILE, &err),
     }
 }
 
@@ -1016,3 +1071,7 @@ fn manifest_response() -> Response<RespBody> {
 #[cfg(test)]
 #[path = "mobile_web_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "mobile_web_dispatch_tests.rs"]
+mod dispatch_tests;
