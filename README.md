@@ -13,11 +13,31 @@
 - Orchestration is built in: a Director, per-workspace Sub-directors with scoped tokens, flat leaf subagents (`hrn sub`), and wakeups that resume an idle orchestrator when delegated work finishes, at zero token cost while waiting.
 - Clients use the documented HTTP contract ([docs/DAEMON_HTTP_API.md](docs/DAEMON_HTTP_API.md)), with capability flags and a versioned protocol.
 
-Clients: the terminal UI (`hrn`, `hrn mux ...`) and [hrn-desk](https://github.com/hrn-rs/hrn-desk), a native desktop command center built on [gpui-hrn](https://github.com/hrn-rs/gpui-hrn).
+Clients: the terminal UI (`hrn`, `hrn mux ...`), [hrn-desk](https://github.com/hrn-rs/hrn-desk), a native desktop command center built on [gpui-hrn](https://github.com/hrn-rs/gpui-hrn), and phones, paired by QR from hrn-desk.
 
 ![hrn-desk: structured transcript with subagent activity and an inline ask form](docs/assets/hrn_01_transcript_framed.png)
 
-![hrn-desk: daemon settings (Ctrl+,)](docs/assets/hrn_04_settings_framed.png)
+<table>
+  <tr>
+    <td><img src="docs/assets/hrn_desk_light.png" alt="hrn-desk, light theme"></td>
+    <td><img src="docs/assets/hrn_desk_remote.png" alt="hrn-desk, Settings > Remote with the pairing QR"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>hrn-desk, light theme</sub></td>
+    <td align="center"><sub>Settings > Remote: pair a phone</sub></td>
+  </tr>
+</table>
+
+On the phone, the daemon's opt-in `[remote]` listener serves a PWA (dark and light, installable from Safari or Chrome). [hrn-mobile](https://github.com/hrn-rs/hrn-mobile) is the native Flutter client for Android and iPhone: it scans the same QR and talks to the same `/api/*` endpoints.
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/assets/hrn_pwa_dark.png" width="180" alt="Phone PWA, dark"><br><sub>PWA, dark</sub></td>
+    <td align="center"><img src="docs/assets/hrn_pwa_light.png" width="180" alt="Phone PWA, light"><br><sub>PWA, light</sub></td>
+    <td align="center"><a href="https://github.com/hrn-rs/hrn-mobile"><img src="docs/assets/hrn_mobile_pair.png" width="180" alt="hrn-mobile, pairing"></a><br><sub>hrn-mobile, pairing</sub></td>
+    <td align="center"><a href="https://github.com/hrn-rs/hrn-mobile"><img src="docs/assets/hrn_mobile_dark.png" width="180" alt="hrn-mobile, transcript"></a><br><sub>hrn-mobile, transcript</sub></td>
+  </tr>
+</table>
 
 The same binary also contains a standalone agent harness (`hrn chat`, `hrn exec`) with its own multi-provider LLM loop; it is one of the drivers the daemon can run, and is usable on its own.
 
@@ -65,7 +85,7 @@ Inside an `hrn-mux` shell pane, bare `hrn` opens `hrn chat` instead of nesting t
 
 ```mermaid
 flowchart TD
-    Clients["hrn TUI / hrn-desk / mobile PWA"]
+    Clients["hrn TUI / hrn-desk / phone PWA / hrn-mobile"]
     Daemon["hrn daemon: loopback HTTP + SSE + WS, hook sink, session store"]
     L3["L3 Director (tab 0, HRN_HUB_ADMIN=1)"]
 
