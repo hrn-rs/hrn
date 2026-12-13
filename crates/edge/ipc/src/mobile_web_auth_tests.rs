@@ -143,7 +143,7 @@ fn sliding_expiry_extends_on_use_up_to_hard_cap() {
             .authenticate_at(&dev.token, T0 + 90 * DAY_MS)
             .is_none()
     );
-    assert!(store.list_devices_at(T0 + 90 * DAY_MS).is_empty());
+    assert_eq!(store.list_devices_at(T0 + 90 * DAY_MS), Vec::new());
 }
 
 #[test]
