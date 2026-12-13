@@ -33,7 +33,20 @@ curl -fsSL https://raw.githubusercontent.com/hrn-rs/hrn/main/install.sh | sh
 irm https://raw.githubusercontent.com/hrn-rs/hrn/main/install.ps1 | iex
 ```
 
-Both install `hrn` and `hrn-ast` after checking the archive against the release's `SHA256SUMS.txt`: to `~/.local/bin` on Linux/macOS, and to `%LOCALAPPDATA%\hrn\bin` on Windows (added to the User PATH if missing). `HRN_VERSION=v0.1.1` pins a release, `HRN_INSTALL_DIR` changes the target, `HRN_NO_MODIFY_PATH=1` leaves the Windows PATH alone. Later, `hrn update` replaces both binaries in place from the latest release. Other platforms: [build from source](#install). Asset layout: [docs/RELEASES.md](docs/RELEASES.md).
+The scripts install `hrn` and `hrn-ast` after checking the archive against the release's `SHA256SUMS.txt`: to `~/.local/bin` on Linux/macOS, and to `%LOCALAPPDATA%\hrn\bin` on Windows (added to the User PATH if missing). `HRN_VERSION=v0.1.1` pins a release, `HRN_INSTALL_DIR` changes the target, `HRN_NO_MODIFY_PATH=1` leaves the Windows PATH alone. Later, `hrn update` replaces both binaries in place from the latest release. Other platforms: [build from source](#install). Asset layout: [docs/RELEASES.md](docs/RELEASES.md).
+
+Or through a package manager, [Homebrew](https://github.com/hrn-rs/homebrew-tap) on macOS/Linux and [Scoop](https://github.com/hrn-rs/scoop-bucket) on Windows:
+
+```bash
+brew install hrn-rs/tap/hrn
+```
+
+```powershell
+scoop bucket add hrn-rs https://github.com/hrn-rs/scoop-bucket
+scoop install hrn
+```
+
+Upgrade these with `brew upgrade hrn` / `scoop update hrn`.
 
 Then run `hrn` to start the daemon and open the multiplexer, or `hrn setup` to configure providers.
 
