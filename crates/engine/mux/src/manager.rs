@@ -25,7 +25,7 @@ use crate::session_store::{
     validate_resume_id,
 };
 use crate::structured::{
-    StructuredSpawnSpec, StructuredTabRuntime, default_transport_for_driver,
+    PromptClaim, StructuredSpawnSpec, StructuredTabRuntime, default_transport_for_driver,
     format_event_for_virtual_pane, spawn_structured_session, structured_protocol_for_driver,
     unattached_approval_timeout,
 };
@@ -38,6 +38,7 @@ use crate::tool_bridge::{MuxToolBridge, TabToolPublication};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use hrn_agents::AgentSessionUpdate;
 use hrn_edge_ipc::auth::{ct_eq, now_unix_ms};
+use hrn_edge_ipc::mux_protocol::{TabCancelRequest, TabMutationOutcome};
 use hrn_edge_ipc::{
     AcpBridgeAttachment, AcpBridgeEvent, AcpBridgeRegister, AcpDaemonMessage, AgentDriverKind,
     ChatTurnEntry, CreateTabRequest, CreateWorkspaceRequest, DiagnosticSeverity, HookIngestBody,
@@ -70,6 +71,8 @@ use prompt_queue::{
     take_queued,
 };
 mod pty_events;
+#[cfg(test)]
+mod retry_tests;
 
 const MUX_EVENT_CAPACITY: usize = 512;
 const MAX_CHAT_HISTORY: usize = 200;
@@ -499,6 +502,8 @@ pub struct MuxManager {
     transcript_tailer_started: AtomicBool,
     prompt_drainer_started: AtomicBool,
     pty_event_txs: Mutex<HashMap<String, broadcast::Sender<TabEventEnvelope>>>,
+    /// Running turn of each PTY tab, as read from its transcript.
+    pty_running_turns: Mutex<HashMap<String, String>>,
 }
 
 impl Drop for MuxManager {
@@ -566,6 +571,7 @@ impl MuxManager {
             transcript_tailer_started: AtomicBool::new(false),
             prompt_drainer_started: AtomicBool::new(false),
             pty_event_txs: Mutex::new(HashMap::new()),
+            pty_running_turns: Mutex::new(HashMap::new()),
         }
     }
 
@@ -4611,6 +4617,77 @@ impl MuxManager {
         runtime.session.resolve_ask(req.id, req.answers).await
     }
 
+    async fn approve_tab_once_inner(
+        &self,
+        tab_id: &str,
+        req: TabApproveRequest,
+    ) -> Result<TabMutationOutcome> {
+        let runtime = self.structured_runtime_for_tab(tab_id)?;
+        match runtime.claim_approval(&req.id, &req.decision) {
+            PromptClaim::Same => return Ok(TabMutationOutcome::Already),
+            PromptClaim::Different => return Ok(TabMutationOutcome::AlreadyResolved),
+            PromptClaim::New => {}
+        }
+        let id = req.id.clone();
+        let result = runtime.session.resolve_approval(req.id, req.decision).await;
+        if result.is_err() {
+            runtime.forget_approval(&id);
+        }
+        result.map(|()| TabMutationOutcome::Applied)
+    }
+
+    async fn answer_tab_ask_once_inner(
+        &self,
+        tab_id: &str,
+        req: TabAskAnswerRequest,
+    ) -> Result<TabMutationOutcome> {
+        let runtime = self.structured_runtime_for_tab(tab_id)?;
+        match runtime.claim_ask(&req.id, req.answers.as_ref()) {
+            PromptClaim::Same => return Ok(TabMutationOutcome::Already),
+            PromptClaim::Different => return Ok(TabMutationOutcome::AlreadyResolved),
+            PromptClaim::New => {}
+        }
+        let id = req.id.clone();
+        let result = runtime.session.resolve_ask(req.id, req.answers).await;
+        if result.is_err() {
+            runtime.forget_ask(&id);
+        }
+        result.map(|()| TabMutationOutcome::Applied)
+    }
+
+    async fn cancel_tab_turn_inner(
+        &self,
+        tab_id: &str,
+        req: TabCancelRequest,
+    ) -> Result<TabMutationOutcome> {
+        if let Some(turn_id) = req.turn_id.as_deref()
+            && !self.is_turn_running(tab_id, turn_id)?
+        {
+            return Ok(TabMutationOutcome::Noop);
+        }
+        self.cancel_tab_inner(tab_id)
+            .await
+            .map(|()| TabMutationOutcome::Applied)
+    }
+
+    /// Structured tabs track their own turns; PTY tabs use the turns read from the transcript.
+    fn is_turn_running(&self, tab_id: &str, turn_id: &str) -> Result<bool> {
+        let runtime = {
+            let guard = lock_unpoisoned(&self.state);
+            let tab = guard
+                .tabs
+                .get(tab_id)
+                .ok_or_else(|| HrnError::NotFound(format!("unknown tab `{tab_id}`")))?;
+            tab.backing.as_structured().cloned()
+        };
+        Ok(match runtime {
+            Some(runtime) => runtime.is_turn_running(turn_id),
+            None => lock_unpoisoned(&self.pty_running_turns)
+                .get(tab_id)
+                .is_some_and(|running| running == turn_id),
+        })
+    }
+
     async fn cancel_tab_inner(&self, tab_id: &str) -> Result<()> {
         let backing = {
             let guard = lock_unpoisoned(&self.state);
@@ -6231,6 +6308,33 @@ impl MuxBackend for MuxBackendHandle {
     fn cancel_tab(&self, tab_id: String) -> BoxFuture<Result<()>> {
         let this = Arc::clone(&self.0);
         Box::pin(async move { this.cancel_tab_inner(&tab_id).await })
+    }
+
+    fn approve_tab_once(
+        &self,
+        tab_id: String,
+        req: TabApproveRequest,
+    ) -> BoxFuture<Result<TabMutationOutcome>> {
+        let this = Arc::clone(&self.0);
+        Box::pin(async move { this.approve_tab_once_inner(&tab_id, req).await })
+    }
+
+    fn answer_tab_ask_once(
+        &self,
+        tab_id: String,
+        req: TabAskAnswerRequest,
+    ) -> BoxFuture<Result<TabMutationOutcome>> {
+        let this = Arc::clone(&self.0);
+        Box::pin(async move { this.answer_tab_ask_once_inner(&tab_id, req).await })
+    }
+
+    fn cancel_tab_turn(
+        &self,
+        tab_id: String,
+        req: TabCancelRequest,
+    ) -> BoxFuture<Result<TabMutationOutcome>> {
+        let this = Arc::clone(&self.0);
+        Box::pin(async move { this.cancel_tab_turn_inner(&tab_id, req).await })
     }
 
     fn tab_session_action(
@@ -9462,7 +9566,7 @@ Do you want to proceed?\n\
         caps: hrn_edge_ipc::BackendCaps,
         pub(super) prompts: Mutex<Vec<(String, Option<String>)>>,
         pub(super) cancels: std::sync::atomic::AtomicUsize,
-        approvals: Mutex<Vec<(String, ApprovalDecision)>>,
+        pub(super) approvals: Mutex<Vec<(String, ApprovalDecision)>>,
         updates_tx: mpsc::UnboundedSender<AgentSessionUpdate>,
     }
 

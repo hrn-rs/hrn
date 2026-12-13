@@ -5,7 +5,7 @@ use crate::event_store::artifact_mime;
 use crate::pty_transcript::{
     TRANSCRIPT_POLL_INTERVAL, TabTranscriptTail, TailTarget, poll_transcript, transcript_source,
 };
-use hrn_edge_ipc::{TabArtifact, TabEventEnvelope, is_valid_artifact_id};
+use hrn_edge_ipc::{TabArtifact, TabEvent, TabEventEnvelope, is_valid_artifact_id};
 use hrn_edge_rt::lock_unpoisoned;
 use hrn_kernel::{HrnError, Result};
 use std::collections::HashMap;
@@ -88,6 +88,7 @@ impl MuxManager {
 
     fn publish_transcript_events(&self, tab_id: &str, envs: Vec<TabEventEnvelope>) {
         let max_seq = envs.iter().map(|e| e.seq).max().unwrap_or(0);
+        self.track_pty_turns(tab_id, &envs);
         let tx = lock_unpoisoned(&self.pty_event_txs).get(tab_id).cloned();
         if let Some(tx) = tx {
             for env in envs {
@@ -97,6 +98,23 @@ impl MuxManager {
         let mut guard = lock_unpoisoned(&self.state);
         if let Some(tab) = guard.tabs.get_mut(tab_id) {
             tab.dto.last_seq = tab.dto.last_seq.max(max_seq);
+        }
+    }
+
+    fn track_pty_turns(&self, tab_id: &str, envs: &[TabEventEnvelope]) {
+        let mut running = lock_unpoisoned(&self.pty_running_turns);
+        for env in envs {
+            match &env.event {
+                TabEvent::TurnStart { turn_id, .. } => {
+                    running.insert(tab_id.to_owned(), turn_id.clone());
+                }
+                TabEvent::TurnDone { turn_id, .. } | TabEvent::TurnError { turn_id, .. }
+                    if running.get(tab_id) == Some(turn_id) =>
+                {
+                    running.remove(tab_id);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -116,6 +134,7 @@ impl MuxManager {
     /// Drop live subscribers and the persisted tail cursor of a closed tab.
     pub(super) fn forget_transcript_tab(&self, tab_id: &str) {
         lock_unpoisoned(&self.pty_event_txs).remove(tab_id);
+        lock_unpoisoned(&self.pty_running_turns).remove(tab_id);
         if let Some(store) = &self.event_store {
             store.delete_transcript_state(tab_id);
         }
@@ -366,6 +385,78 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), att.live_rx.recv()).await,
             Ok(Err(broadcast::error::RecvError::Closed))
         ));
+        drop(handle);
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn pty_cancel_is_scoped_to_the_transcript_turn() {
+        use hrn_edge_ipc::mux_protocol::{TabCancelRequest, TabMutationOutcome};
+        let (mgr, base) = make_test_manager("pty-cancel-turn", MuxConfigDto::default());
+        insert_virtual_tab(
+            &mgr,
+            "tab_7",
+            7,
+            None,
+            TabRole::Session,
+            AgentDriverKind::Claude,
+            &base.join("work"),
+        );
+        let handle = MuxBackendHandle(std::sync::Arc::clone(&mgr));
+        let env = |event: TabEvent| TabEventEnvelope {
+            tab_id: "tab_7".to_owned(),
+            seq: 1,
+            generation: 0,
+            timestamp_ms: 0,
+            turn_id: None,
+            step_id: None,
+            sub_id: None,
+            event,
+        };
+        let cancel = |turn: &str| TabCancelRequest {
+            turn_id: Some(turn.to_owned()),
+        };
+        mgr.publish_transcript_events(
+            "tab_7",
+            vec![env(TabEvent::TurnStart {
+                turn_id: "u1".to_owned(),
+                user_text: "list files".to_owned(),
+                client_msg_id: None,
+            })],
+        );
+        assert_eq!(
+            handle
+                .cancel_tab_turn("tab_7".to_owned(), cancel("u0"))
+                .await
+                .expect("stale"),
+            TabMutationOutcome::Noop
+        );
+        // Virtual tabs are ACP-backed: a cancel that passes the turn check hits the ACP refusal.
+        assert!(matches!(
+            handle
+                .cancel_tab_turn("tab_7".to_owned(), cancel("u1"))
+                .await,
+            Err(HrnError::Config(_))
+        ));
+        mgr.publish_transcript_events(
+            "tab_7",
+            vec![env(TabEvent::TurnDone {
+                turn_id: "u1".to_owned(),
+                model: None,
+                text: String::new(),
+                usage: None,
+                context_window: None,
+                context_used: None,
+            })],
+        );
+        assert_eq!(
+            handle
+                .cancel_tab_turn("tab_7".to_owned(), cancel("u1"))
+                .await
+                .expect("finished"),
+            TabMutationOutcome::Noop
+        );
         drop(handle);
         drop(mgr);
         let _ = std::fs::remove_dir_all(&base);

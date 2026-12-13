@@ -352,7 +352,38 @@ pub async fn read_json<T: DeserializeOwned>(
     req: Request<Incoming>,
     profile: HeaderProfile,
 ) -> std::result::Result<T, Box<Response<RespBody>>> {
-    let mut body = req.into_body();
+    read_json_body(req.into_body(), profile).await
+}
+
+/// [`read_json`] over a bare body, for callers that do not hold a `hyper` request.
+pub async fn read_json_body<T, B>(
+    body: B,
+    profile: HeaderProfile,
+) -> std::result::Result<T, Box<Response<RespBody>>>
+where
+    T: DeserializeOwned,
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
+    let buf = read_body_bytes(body, profile).await?;
+    serde_json::from_slice(&buf).map_err(|e| {
+        Box::new(json_error(
+            profile,
+            StatusCode::BAD_REQUEST,
+            &format!("invalid JSON: {e}"),
+        ))
+    })
+}
+
+/// Collect a request body bounded by [`MAX_REQUEST_BODY`].
+pub async fn read_body_bytes<B>(
+    mut body: B,
+    profile: HeaderProfile,
+) -> std::result::Result<Vec<u8>, Box<Response<RespBody>>>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
     let mut buf = Vec::new();
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|e| {
@@ -373,13 +404,7 @@ pub async fn read_json<T: DeserializeOwned>(
             buf.extend_from_slice(chunk);
         }
     }
-    serde_json::from_slice(&buf).map_err(|e| {
-        Box::new(json_error(
-            profile,
-            StatusCode::BAD_REQUEST,
-            &format!("invalid JSON: {e}"),
-        ))
-    })
+    Ok(buf)
 }
 
 /// Serialize `payload` as a JSON HTTP response with headers matching `profile`.
