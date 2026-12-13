@@ -29,6 +29,8 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_MAX_TAIL_LINE_BYTES: usize = 8 * 1024 * 1024;
 /// Bounded read chunk size per poll loop iteration (64 KiB).
 const READ_CHUNK_BYTES: usize = 64 * 1024;
+/// Bytes before the read offset kept to notice a file rewritten in place to a longer length.
+const REWRITE_PROBE_BYTES: usize = 64;
 
 /// Build a strictly read-only + immutable `SQLite` URI (`?mode=ro&immutable=1`) so opening an
 /// external or dry-run database never creates `-wal`/`-shm` sidecars or touches file timestamps.
@@ -1012,6 +1014,8 @@ pub struct JsonlTailer {
     partial: Vec<u8>,
     discarding_overlong: bool,
     max_line_bytes: usize,
+    /// Last bytes read, ending at `offset`.
+    probe: Vec<u8>,
 }
 
 impl JsonlTailer {
@@ -1024,6 +1028,7 @@ impl JsonlTailer {
             partial: Vec::new(),
             discarding_overlong: false,
             max_line_bytes: DEFAULT_MAX_TAIL_LINE_BYTES,
+            probe: Vec::new(),
         }
     }
 
@@ -1078,12 +1083,14 @@ impl JsonlTailer {
         self.offset = 0;
         self.partial.clear();
         self.discarding_overlong = false;
+        self.probe.clear();
     }
 
     /// Poll for newly appended complete lines since the previous call.
     ///
     /// - Returns `Ok(Vec::new())` if the file does not yet exist or has no new bytes.
-    /// - Resets automatically to offset `0` if the file shrank (rotation/truncation).
+    /// - Resets automatically to offset `0` if the file shrank (rotation/truncation), or grew but
+    ///   no longer holds the bytes last read just before the offset (rewritten in place).
     /// - Buffers incomplete trailing lines without `\n` until a subsequent poll completes them.
     ///
     /// # Errors
@@ -1121,7 +1128,7 @@ impl JsonlTailer {
             .metadata()
             .map_err(|e| HrnError::Io(format!("metadata `{}`: {e}", self.path.display())))?
             .len();
-        if len < self.offset {
+        if len < self.offset || (len > self.offset && !self.probe_still_matches(&mut file)) {
             self.reset();
         }
         if len == self.offset {
@@ -1142,10 +1149,43 @@ impl JsonlTailer {
             }
             self.offset = self.offset.saturating_add(u64::try_from(n).unwrap_or(0));
             if let Some(chunk) = buf.get(..n) {
+                self.remember_probe(chunk);
                 self.ingest_chunk(chunk, &mut lines);
             }
         }
         Ok(lines)
+    }
+
+    /// Read errors count as a match: a spurious reset would replay the whole file.
+    fn probe_still_matches(&self, file: &mut File) -> bool {
+        let Ok(probe_len) = u64::try_from(self.probe.len()) else {
+            return true;
+        };
+        if probe_len == 0 || probe_len > self.offset {
+            return true;
+        }
+        let mut current = vec![0u8; self.probe.len()];
+        if file.seek(SeekFrom::Start(self.offset - probe_len)).is_err()
+            || file.read_exact(&mut current).is_err()
+        {
+            return true;
+        }
+        current == self.probe
+    }
+
+    fn remember_probe(&mut self, chunk: &[u8]) {
+        if chunk.len() >= REWRITE_PROBE_BYTES {
+            self.probe.clear();
+            self.probe.extend_from_slice(
+                chunk
+                    .get(chunk.len() - REWRITE_PROBE_BYTES..)
+                    .unwrap_or_default(),
+            );
+        } else {
+            self.probe.extend_from_slice(chunk);
+            let excess = self.probe.len().saturating_sub(REWRITE_PROBE_BYTES);
+            self.probe.drain(..excess);
+        }
     }
 
     /// Poll newly completed lines and feed them incrementally through `parser`.
@@ -1619,6 +1659,36 @@ mod tests {
                 is_error: false,
             }
         );
+    }
+
+    #[test]
+    fn jsonl_tailer_restarts_when_the_file_is_rewritten_longer() {
+        let path = temp_path("transcript_rewrite.jsonl");
+        let mut tailer = JsonlTailer::new(path.clone());
+        fs::write(&path, b"{\"n\":1}\n{\"n\":2,\"pad\":\"xxxxxxxxxxxxxxxx").unwrap();
+        assert_eq!(tailer.poll_lines().unwrap(), vec![r#"{"n":1}"#.to_owned()]);
+        assert!(tailer.has_partial());
+
+        let rewritten =
+            "{\"m\":1,\"pad\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}\n{\"m\":2}\n";
+        fs::write(&path, rewritten).unwrap();
+        assert_eq!(
+            tailer.poll_lines().unwrap(),
+            vec![
+                r#"{"m":1,"pad":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#.to_owned(),
+                r#"{"m":2}"#.to_owned()
+            ]
+        );
+
+        let longer = format!("{{\"k\":1}}\n{rewritten}{{\"k\":2}}\n");
+        fs::write(&path, &longer).unwrap();
+        assert_eq!(tailer.poll_lines().unwrap().len(), 4);
+
+        let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(b"{\"k\":3}\n").unwrap();
+        drop(f);
+        assert_eq!(tailer.poll_lines().unwrap(), vec![r#"{"k":3}"#.to_owned()]);
+        let _ = fs::remove_file(&path);
     }
 
     #[test]
