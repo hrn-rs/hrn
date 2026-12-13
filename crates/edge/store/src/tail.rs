@@ -1269,7 +1269,7 @@ fn make_event(source: TailSource, timestamp_ms: Option<i64>, kind: TailEventKind
 }
 
 fn parse_json_object(line: &str) -> Option<Value> {
-    let trimmed = line.trim();
+    let trimmed = line.trim_start_matches('\u{FEFF}').trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -1658,6 +1658,18 @@ mod tests {
                 output: "clean".to_owned(),
                 is_error: false,
             }
+        );
+    }
+
+    #[test]
+    fn parsers_accept_a_utf8_bom_on_the_first_line() {
+        let line = "\u{FEFF}{\"type\":\"user\",\"text\":\"hello\"}";
+        let mut parser = TranscriptTailParser::new(TailSource::Agy);
+        assert_eq!(
+            parser.parse_line(line).first().map(|e| e.kind.clone()),
+            Some(TailEventKind::UserPrompt {
+                text: "hello".to_owned()
+            })
         );
     }
 
