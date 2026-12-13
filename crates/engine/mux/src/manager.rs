@@ -4441,12 +4441,8 @@ impl MuxManager {
                 .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
             if let Some(rt) = tab.backing.as_structured() {
                 rt.live_tx.subscribe()
-            } else if let Some(rx) = self.pty_live_subscribe(tab) {
-                rx
             } else {
-                let (tx, rx) = broadcast::channel(1);
-                drop(tx);
-                rx
+                self.pty_live_subscribe(tab)
             }
         };
         let replay = self.read_tab_events_after(tab_id, after_seq)?;
