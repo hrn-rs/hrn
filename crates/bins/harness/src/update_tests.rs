@@ -61,6 +61,53 @@ fn update_check_parses_release() {
     assert_eq!(stable_from_list.tag_name, "v9.2.1");
 }
 
+// Asset names produced by .github/workflows/release.yml; see docs/RELEASES.md.
+#[test]
+fn update_selects_published_release_assets() {
+    let names = [
+        "hrn-x86_64-pc-windows-msvc.zip",
+        "hrn-x86_64-unknown-linux-gnu.tar.gz",
+        "hrn-aarch64-apple-darwin.tar.gz",
+        "SHA256SUMS.txt",
+    ];
+    let rel = ReleaseInfo {
+        tag_name: "v0.1.1".to_owned(),
+        prerelease: false,
+        draft: false,
+        html_url: String::new(),
+        assets: names
+            .iter()
+            .map(|n| ReleaseAsset {
+                name: (*n).to_owned(),
+                browser_download_url: format!(
+                    "https://github.com/hrn-rs/hrn/releases/download/v0.1.1/{n}"
+                ),
+                size: 1,
+            })
+            .collect(),
+    };
+    for (os, arch, want) in [
+        ("windows", "x86_64", names[0]),
+        ("linux", "x86_64", names[1]),
+        ("darwin", "aarch64", names[2]),
+    ] {
+        let (bin, sums) = select_release_assets(&rel, os, arch).expect("select assets");
+        assert_eq!(bin.name, want);
+        assert_eq!(sums.name, "SHA256SUMS.txt");
+    }
+    assert!(select_release_assets(&rel, "linux", "aarch64").is_err());
+
+    let sums = format!(
+        "{}  hrn-x86_64-unknown-linux-gnu.tar.gz\n{}  hrn-aarch64-apple-darwin.tar.gz\n",
+        "a".repeat(64),
+        "b".repeat(64)
+    );
+    assert_eq!(
+        parse_sha256_for_asset(&sums, "hrn-aarch64-apple-darwin.tar.gz").expect("digest"),
+        "b".repeat(64)
+    );
+}
+
 #[test]
 fn update_replace_rename_dance() {
     let dir = temp_dir("rename");
@@ -210,6 +257,16 @@ fn update_archive_rejects_zip_slip_and_symlinks() {
     ]);
     let extracted =
         extract_release_binaries("hrn.tar.gz", &valid, MAX_ASSET_BYTES).expect("valid tar.gz");
+    assert_eq!(extracted.hrn, b"HRN_BIN");
+    assert_eq!(extracted.hrn_ast.as_deref(), Some(b"AST_BIN".as_slice()));
+
+    let flat = build_tar_gz(&[
+        (hrn_exe_name(), b'0', b"HRN_BIN"),
+        (hrn_ast_exe_name(), b'0', b"AST_BIN"),
+        ("LICENSE", b'0', b"MIT"),
+    ]);
+    let extracted = extract_release_binaries("hrn-x86_64-unknown-linux-gnu.tar.gz", &flat, 1024)
+        .expect("flat release tar.gz");
     assert_eq!(extracted.hrn, b"HRN_BIN");
     assert_eq!(extracted.hrn_ast.as_deref(), Some(b"AST_BIN".as_slice()));
 }

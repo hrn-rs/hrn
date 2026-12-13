@@ -21,6 +21,22 @@ Clients: the terminal UI (`hrn`, `hrn mux ...`) and [hrn-desk](https://github.co
 
 The same binary also contains a standalone agent harness (`hrn chat`, `hrn exec`) with its own multi-provider LLM loop; it is one of the drivers the daemon can run, and is usable on its own.
 
+## Quickstart
+
+Prebuilt binaries (Windows x64, Linux x64, macOS Apple silicon):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hrn-rs/hrn/main/install.sh | sh
+```
+
+```powershell
+irm https://raw.githubusercontent.com/hrn-rs/hrn/main/install.ps1 | iex
+```
+
+Both install `hrn` and `hrn-ast` after checking the archive against the release's `SHA256SUMS.txt`: to `~/.local/bin` on Linux/macOS, and to `%LOCALAPPDATA%\hrn\bin` on Windows (added to the User PATH if missing). `HRN_VERSION=v0.1.1` pins a release, `HRN_INSTALL_DIR` changes the target, `HRN_NO_MODIFY_PATH=1` leaves the Windows PATH alone. Later, `hrn update` replaces both binaries in place from the latest release. Other platforms: [build from source](#install). Asset layout: [docs/RELEASES.md](docs/RELEASES.md).
+
+Then run `hrn` to start the daemon and open the multiplexer, or `hrn setup` to configure providers.
+
 ## Entry points
 
 | Command | What it does |
@@ -152,11 +168,11 @@ Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). The original design spec 
 
 ## Install
 
-Needs Rust 1.97 or newer (edition 2024). Optional, depending on what you use: `claude`, `codex`, `agy`, `git`, Chrome/Edge/Brave (`browser` module), language servers (`lsp` module).
+From source. Needs Rust 1.97 or newer (edition 2024). Optional, depending on what you use: `claude`, `codex`, `agy`, `git`, Chrome/Edge/Brave (`browser` module), language servers (`lsp` module).
 
 ```bash
 # From GitHub
-cargo install --git https://github.com/hrn-rs/hrn --tag v0.1.0 --locked hrn
+cargo install --git https://github.com/hrn-rs/hrn --tag v0.1.1 --locked hrn
 
 # From a clone
 git clone https://github.com/hrn-rs/hrn && cd hrn
@@ -169,7 +185,7 @@ cargo build --release -p hrn-ast --locked
 cargo build --release -p hrn --no-default-features --locked
 ```
 
-The `v0.1.0` release has no binary assets attached yet, so `hrn update` has nothing to install; build from source as above.
+`hrn update` also works on a source build: it replaces the running `hrn` (and `hrn-ast` beside it) with the release archive for this platform.
 
 ### Configure and run
 
