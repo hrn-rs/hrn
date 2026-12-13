@@ -22,7 +22,7 @@ A new target needs a matrix entry in `release.yml`, a target case in both instal
 
 ## Dry run
 
-`gh workflow run release.yml --ref <branch>` builds and checksums everything and keeps the files as workflow artifacts for 7 days, without touching any release. Publishing from a manual run needs `-f publish=true -f tag=vX.Y.Z` with an existing tag.
+A pull request that touches `release.yml`, `install.sh` or `install.ps1` runs the workflow in dry mode, and so does `gh workflow run release.yml --ref <branch>` (once the workflow is on `main`): it builds and checksums everything and keeps the files as workflow artifacts for 7 days, without touching any release. Publishing from a manual run needs `-f publish=true -f tag=vX.Y.Z` with an existing tag.
 
 ## Cutting a release
 

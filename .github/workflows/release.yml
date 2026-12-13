@@ -7,6 +7,12 @@ name: Release
 on:
   push:
     tags: ['v*']
+  # Dry run for changes to the release path itself; never publishes.
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - install.sh
+      - install.ps1
   workflow_dispatch:
     inputs:
       publish:
@@ -141,7 +147,7 @@ jobs:
   publish:
     name: Publish
     needs: checksums
-    if: github.event_name == 'push' || inputs.publish
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
