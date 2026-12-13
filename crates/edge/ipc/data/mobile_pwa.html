@@ -86,7 +86,7 @@ button{cursor:pointer;border:none;background:none;padding:0}
 .feed-wrap{position:relative;flex:1;min-height:0;display:flex;flex-direction:column}
 .feed{
   flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;
-  padding:14px 12px 24px;display:flex;flex-direction:column;gap:10px;
+  padding:14px 12px 72px;display:flex;flex-direction:column;gap:10px;
 }
 .feed>*{flex-shrink:0}
 .empty-state{
@@ -347,7 +347,7 @@ select.field-in{appearance:auto}
         <span class="title" id="titleEl">hrn remote</span>
         <span class="pill" id="rolePill"></span>
       </div>
-      <div class="subtitle" id="subEl">Pocket supervision</div>
+      <div class="subtitle hidden" id="subEl"></div>
     </div>
     <div class="mode-toggle hidden" id="modeToggle">
       <button class="mode-btn active" id="modeChatBtn" type="button">Chat</button>
@@ -634,7 +634,8 @@ function updateHeader() {
   if (state.model) parts.push(state.model);
   if (state.host && state.host.host_name) parts.push(state.host.host_name);
   if (state.transport === "relay" && state.relay.room) parts.push("E2E room");
-  subEl.textContent = parts.join(" · ") || "Pocket supervision";
+  subEl.textContent = parts.join(" · ");
+  subEl.classList.toggle("hidden", parts.length === 0);
 
   updateComposer();
   updateTermBar();
@@ -694,7 +695,7 @@ function scrollToBottom(force) {
 feed.addEventListener("scroll", () => {
   const dist = feed.scrollHeight - feed.scrollTop - feed.clientHeight;
   state.autoScroll = dist < 110;
-  jumpBtn.classList.toggle("hidden", state.autoScroll);
+  jumpBtn.classList.toggle("hidden", dist < feed.clientHeight);
 });
 jumpBtn.addEventListener("click", () => { state.autoScroll = true; scrollToBottom(true); });
 
