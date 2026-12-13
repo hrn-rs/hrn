@@ -2862,6 +2862,7 @@ mod tests {
             pending_approvals: 0,
             attention: hrn_edge_ipc::TabAttention::None,
             subagents: Vec::new(),
+            queued_prompts: Vec::new(),
         }
     }
 

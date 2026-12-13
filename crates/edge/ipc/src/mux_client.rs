@@ -5,11 +5,12 @@ use crate::auth::ct_eq;
 use crate::client::{IpcClient, collect_body, parse_error_response};
 use crate::mux_protocol::{
     AcpBridgeEvent, AcpBridgeRegister, AcpDaemonMessage, CreateTabRequest, CreateWorkspaceRequest,
-    MAX_WAIT_TIMEOUT_SECS, MuxConfigDto, MuxEventEnvelope, PaneSnapshotDto, PruneTabsResponse,
-    PtyInputRequest, PtyResizeRequest, PtyWsControl, RenameTabRequest, RenameWorkspaceRequest,
-    RestartTabRequest, RestartTabsRequest, RestartTabsResponse, SendPromptRequest, SubBatchRequest,
-    SubResultDto, SubSpawnRequest, SubWaitRequest, SubagentPaneDto, TabDto, TabEventEnvelope,
-    WaitTabsRequest, WaitTabsResponse, WorkspaceDto,
+    MAX_WAIT_TIMEOUT_SECS, MuxConfigDto, MuxEventEnvelope, PaneSnapshotDto, PromptMode,
+    PruneTabsResponse, PtyInputRequest, PtyResizeRequest, PtyWsControl, RenameTabRequest,
+    RenameWorkspaceRequest, RestartTabRequest, RestartTabsRequest, RestartTabsResponse,
+    SendPromptRequest, SendPromptResponse, SubBatchRequest, SubResultDto, SubSpawnRequest,
+    SubWaitRequest, SubagentPaneDto, TabDto, TabEventEnvelope, WaitTabsRequest, WaitTabsResponse,
+    WorkspaceDto,
 };
 use crate::mux_protocol::{TabArtifact, is_valid_artifact_id};
 use crate::protocol::OkResponse;
@@ -293,7 +294,7 @@ impl IpcClient {
         workspace_id: &str,
         tab_id: &str,
         prompt: String,
-    ) -> Result<()> {
+    ) -> Result<SendPromptResponse> {
         self.ws_send_tab_prompt_req(
             workspace_id,
             tab_id,
@@ -301,6 +302,7 @@ impl IpcClient {
                 prompt,
                 notify_tab_id: None,
                 client_msg_id: None,
+                mode: PromptMode::Queue,
             },
         )
         .await
@@ -312,15 +314,13 @@ impl IpcClient {
         workspace_id: &str,
         tab_id: &str,
         req: &SendPromptRequest,
-    ) -> Result<()> {
-        let _: OkResponse = self
-            .request_json(
-                Method::POST,
-                &format!("/v1/ws/{workspace_id}/tabs/{tab_id}/prompt"),
-                Some(req),
-            )
-            .await?;
-        Ok(())
+    ) -> Result<SendPromptResponse> {
+        self.request_json(
+            Method::POST,
+            &format!("/v1/ws/{workspace_id}/tabs/{tab_id}/prompt"),
+            Some(req),
+        )
+        .await
     }
 
     /// Rename a tab strictly inside `workspace_id`.
@@ -488,28 +488,55 @@ impl IpcClient {
     }
 
     /// Submit a prompt to `tab_id` using its driver's verified submit protocol.
-    pub async fn send_tab_prompt(&self, tab_id: &str, prompt: String) -> Result<()> {
+    pub async fn send_tab_prompt(
+        &self,
+        tab_id: &str,
+        prompt: String,
+    ) -> Result<SendPromptResponse> {
         self.send_tab_prompt_req(
             tab_id,
             &SendPromptRequest {
                 prompt,
                 notify_tab_id: None,
                 client_msg_id: None,
+                mode: PromptMode::Queue,
             },
         )
         .await
     }
 
     /// Submit a prompt request (including optional wakeup target) to `tab_id`.
-    pub async fn send_tab_prompt_req(&self, tab_id: &str, req: &SendPromptRequest) -> Result<()> {
-        let _: OkResponse = self
-            .request_json(
-                Method::POST,
-                &format!("/v1/mux/tabs/{tab_id}/prompt"),
-                Some(req),
-            )
-            .await?;
-        Ok(())
+    pub async fn send_tab_prompt_req(
+        &self,
+        tab_id: &str,
+        req: &SendPromptRequest,
+    ) -> Result<SendPromptResponse> {
+        self.request_json(
+            Method::POST,
+            &format!("/v1/mux/tabs/{tab_id}/prompt"),
+            Some(req),
+        )
+        .await
+    }
+
+    /// Drop a prompt waiting in `tab_id`'s daemon-side queue.
+    pub async fn cancel_queued_prompt(&self, tab_id: &str, queued_id: &str) -> Result<TabDto> {
+        self.request_json::<(), _>(
+            Method::DELETE,
+            &format!("/v1/mux/tabs/{tab_id}/queue/{queued_id}"),
+            None,
+        )
+        .await
+    }
+
+    /// Move a queued prompt to the front of `tab_id`'s queue and interrupt the running turn.
+    pub async fn steer_queued_prompt(&self, tab_id: &str, queued_id: &str) -> Result<TabDto> {
+        self.request_json::<(), _>(
+            Method::POST,
+            &format!("/v1/mux/tabs/{tab_id}/queue/{queued_id}/steer"),
+            None,
+        )
+        .await
     }
 
     /// Resolve a pending tool approval on a structured tab (`POST /v1/mux/tabs/{id}/approve`).

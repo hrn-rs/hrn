@@ -67,7 +67,7 @@ Tab and hook tokens are rotated when a tab restarts or switches transport; reque
   "host_key": "SHA256:<hex>",
   "sessions": 0,
   "protocol_version": 1,
-  "capabilities": ["file_diff", "tool_duration", "tool_status", "pty_jsonl_transcript", "artifacts", "tab_events_sse", "context_window", "mux_events_replay", "typed_errors"]
+  "capabilities": ["file_diff", "tool_duration", "tool_status", "pty_jsonl_transcript", "artifacts", "tab_events_sse", "context_window", "mux_events_replay", "typed_errors", "prompt_queue"]
 }
 ```
 
@@ -85,6 +85,7 @@ Tab and hook tokens are rotated when a tab restarts or switches transport; reque
 
 | `mux_events_replay` | `GET /v1/mux/events` resumes from `after_seq` / `Last-Event-ID` and reports gaps as `event: resync`. |
 | `typed_errors` | Error bodies carry `code`, and statuses follow the table in [Errors](#errors). |
+| `prompt_queue` | A prompt to a busy structured tab waits in `queued_prompts` and can be cancelled or steered, see [Prompt queue](#prompt-queue). |
 
 `POST /v1/shutdown` (admin) stops the daemon. `hrn mux stop` uses it.
 
@@ -139,7 +140,9 @@ All paths below are under `/v1/mux` and need the admin token.
 | `GET /tabs/{id}` | - | `TabDto` |
 | `POST /tabs` | `CreateTabRequest` | `201` `TabDto` |
 | `POST /tabs/{id}/rename` | `{"title": "..."}` | `TabDto` |
-| `POST /tabs/{id}/prompt` | `SendPromptRequest` | `202` `{"ok": true}` |
+| `POST /tabs/{id}/prompt` | `SendPromptRequest` | `202` `SendPromptResponse` |
+| `DELETE /tabs/{id}/queue/{queued_id}` | - | `TabDto` |
+| `POST /tabs/{id}/queue/{queued_id}/steer` | - | `202` `TabDto` |
 | `POST /tabs/{id}/cancel` | - | `{"ok": true}` |
 | `POST /tabs/{id}/restart` | `RestartTabRequest` | `TabDto` |
 | `POST /tabs/restart` | `RestartTabsRequest` | `{"restarted": TabDto[], "failed": [{"tab_id", "error"}]}` |
@@ -177,7 +180,22 @@ All paths below are under `/v1/mux` and need the admin token.
 
 Only `driver` and `cwd` are required. `driver` is one of `claude`, `codex`, `agy`, `hrn`, `shell`; `role` is `session` (default), `subdirector` or `director`. Without `transport` the daemon picks the driver default: `codex` starts on `codex_app_server` (falling back to PTY if the app-server cannot start), every other driver starts on PTY.
 
-`SendPromptRequest`: `{"prompt": "...", "notify_tab_id"?: "...", "client_msg_id"?: "..."}`. `client_msg_id` comes back on the matching `turn_start` event so a client can reconcile an optimistic echo; the last 64 ids per tab are remembered and a repeated id is not sent twice.
+`SendPromptRequest`: `{"prompt": "...", "notify_tab_id"?: "...", "client_msg_id"?: "...", "mode"?: "queue" | "steer"}`. `client_msg_id` comes back on the matching `turn_start` event so a client can reconcile an optimistic echo; the last 64 ids per tab are remembered and a repeated id is not sent twice (a repeat of a still-queued prompt answers with that queue item).
+
+`SendPromptResponse`: `{"ok": true, "delivery": "sent" | "queued", "queued"?: QueuedPrompt, "position"?: 1}`. Daemons before `prompt_queue` answer `{"ok": true}`, which means `sent`.
+
+### Prompt queue
+
+With the `prompt_queue` capability, a prompt sent to a structured tab (`transport.kind` `structured` or `acp`) whose `status` is `working` or `waiting_input`, or whose queue is not empty, is not handed to the agent. It is appended to the tab's `queued_prompts` and the response says `"delivery": "queued"` with its 1-based `position`. When the running turn ends (`turn_done`, or `turn_error` on a structured tab) the daemon sends the oldest queued prompt; the next one waits for that turn, and so on. Every change to the queue comes as a `tab_updated` event on `GET /v1/mux/events`. A queued prompt keeps its `client_msg_id`, so its `turn_start` can be matched as usual. `notify_tab_id` is armed when the prompt is actually sent.
+
+`QueuedPrompt`: `{"id": "qp_7", "prompt": "...", "client_msg_id"?: "...", "queued_at_ms": 1765600000000, "steer"?: true}`.
+
+- `DELETE /tabs/{id}/queue/{queued_id}` drops a queued prompt; `404` once it was sent or dropped.
+- `POST /tabs/{id}/queue/{queued_id}/steer` moves it to the front, marks it `steer`, and interrupts the running turn (as `POST /tabs/{id}/cancel`); the prompt goes out when the interrupted turn ends.
+- `"mode": "steer"` on `POST /tabs/{id}/prompt` does both in one call. On an idle tab with an empty queue it just sends.
+- An external ACP tab (`{"kind": "acp"}`) queues, but cannot be interrupted, so a steered prompt only moves to the front.
+- PTY tabs never queue in the daemon: the prompt is typed in right away and the CLI holds it as type-ahead (Codex PTY tabs use `codex queue` after the first prompt). `mode` is ignored there.
+- If the tab exits, its queued prompts are dropped.
 
 `TabSessionActionRequest` is tagged by `action`:
 
@@ -288,6 +306,7 @@ Without the capability (0.1.0) the bus has no replay and a dropped frame shows o
   "created_at_ms": 1765600000000,
   "updated_at_ms": 1765600000000,
   "turn_done_at_ms": 1765600000000,
+  "queued_prompts": [{"id": "qp_7", "prompt": "...", "queued_at_ms": 1765600000000}],
   "subagents": []
 }
 ```
@@ -296,7 +315,8 @@ Without the capability (0.1.0) the bus has no replay and a dropped frame shows o
 - `status`: `starting`, `idle`, `working`, `waiting_input`, `exited`, `error`.
 - `attention` (omitted when `none`): `approval`, `ask`, `error`, `stalled`. It lets a client show an inbox without opening every tab's event stream.
 - `capabilities` is present on structured tabs and absent on plain PTY tabs.
-- `last_seq` and `pending_approvals` are omitted when zero; `chat_history` is omitted when empty; `exit_code` appears once the main process has exited.
+- `queued_prompts` lists prompts waiting for the running turn, oldest first (see [Prompt queue](#prompt-queue)).
+- `last_seq` and `pending_approvals` are omitted when zero; `chat_history` and `queued_prompts` are omitted when empty; `exit_code` appears once the main process has exited.
 - `subagents` lists `SubagentPaneDto` entries (`id`, `role`, `runtime`, `tier`, `status`, `summary?`, `artifact_path?`, ...).
 
 ## Tab events

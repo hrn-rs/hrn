@@ -257,11 +257,7 @@ async fn route_workspace_scoped(
                     .send_workspace_prompt(ws_id.to_owned(), (*tid).to_owned(), body)
                     .await
                 {
-                    Ok(()) => json_ok(
-                        LOOPBACK_PROFILE,
-                        StatusCode::ACCEPTED,
-                        &OkResponse { ok: true },
-                    ),
+                    Ok(res) => json_ok(LOOPBACK_PROFILE, StatusCode::ACCEPTED, &res),
                     Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
                 },
                 Err(resp) => *resp,
@@ -544,14 +540,28 @@ pub(crate) async fn handle_mux_admin_request(
         (&Method::POST, ["v1", "mux", "tabs", id, "prompt"]) => {
             match read_json::<SendPromptRequest>(req, LOOPBACK_PROFILE).await {
                 Ok(body) => match mux.send_prompt((*id).to_owned(), body).await {
-                    Ok(()) => json_ok(
-                        LOOPBACK_PROFILE,
-                        StatusCode::ACCEPTED,
-                        &OkResponse { ok: true },
-                    ),
+                    Ok(res) => json_ok(LOOPBACK_PROFILE, StatusCode::ACCEPTED, &res),
                     Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
                 },
                 Err(resp) => *resp,
+            }
+        }
+        (&Method::DELETE, ["v1", "mux", "tabs", id, "queue", qid]) => {
+            match mux
+                .cancel_queued_prompt((*id).to_owned(), (*qid).to_owned())
+                .await
+            {
+                Ok(tab) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &tab),
+                Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+            }
+        }
+        (&Method::POST, ["v1", "mux", "tabs", id, "queue", qid, "steer"]) => {
+            match mux
+                .steer_queued_prompt((*id).to_owned(), (*qid).to_owned())
+                .await
+            {
+                Ok(tab) => json_ok(LOOPBACK_PROFILE, StatusCode::ACCEPTED, &tab),
+                Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
             }
         }
         (&Method::POST, ["v1", "mux", "tabs", "restart"]) => {

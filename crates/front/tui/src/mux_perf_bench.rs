@@ -197,6 +197,7 @@ fn build_realistic_state(cols: u16, rows: u16, dense_screen: bool) -> MuxAppStat
             } else {
                 Vec::new()
             },
+            queued_prompts: Vec::new(),
         })
         .collect();
 

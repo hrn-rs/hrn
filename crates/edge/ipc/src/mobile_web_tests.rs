@@ -713,6 +713,7 @@ impl MockMuxBackend {
             pending_approvals: 0,
             attention: crate::TabAttention::None,
             subagents: Vec::new(),
+            queued_prompts: Vec::new(),
         };
         Self {
             state: Mutex::new(MockMuxState {
@@ -779,18 +780,23 @@ impl MuxBackend for MockMuxBackend {
             pending_approvals: 0,
             attention: crate::TabAttention::None,
             subagents: Vec::new(),
+            queued_prompts: Vec::new(),
         };
         st.tabs.push(tab.clone());
         Box::pin(async move { Ok(tab) })
     }
 
-    fn send_prompt(&self, tab_id: String, req: SendPromptRequest) -> BoxFuture<Result<()>> {
+    fn send_prompt(
+        &self,
+        tab_id: String,
+        req: SendPromptRequest,
+    ) -> BoxFuture<Result<crate::SendPromptResponse>> {
         self.state
             .lock()
             .expect("lock")
             .prompts
             .push((tab_id, req.prompt));
-        Box::pin(async { Ok(()) })
+        Box::pin(async { Ok(crate::SendPromptResponse::sent()) })
     }
 
     fn close_tab(&self, tab_id: String) -> BoxFuture<Result<()>> {

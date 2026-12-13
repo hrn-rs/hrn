@@ -115,6 +115,7 @@ hrn mux ls                                        # list tabs and subagent count
 hrn mux new claude --cwd /path/to/repo            # spawn a tab (driver: claude, codex, agy, hrn, shell)
 hrn mux new claude --transport structured         # spawn a structured claude -p tab
 hrn mux send tab_2 "Run the test suite"           # send a prompt
+hrn mux send tab_2 --steer "Stop, fix the build"  # interrupt a busy structured tab and send next
 hrn mux wait tab_2 tab_3 --on idle                # block until the tabs settle
 hrn mux screen tab_2                              # print a tab's screen
 hrn mux restart tab_2                             # restart a tab, resuming its CLI session

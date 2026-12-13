@@ -10,8 +10,9 @@ use hrn_edge_ipc::{
     ApproveRequest, CreateSessionRequest, CreateTabRequest, DaemonBackend, DaemonEvent,
     DaemonHandle, DaemonServer, HookIngestBody, IpcClient, MuxBackend, MuxEvent, MuxEventEnvelope,
     MuxEventLog, MuxEventsAttachment, MuxPtyAttachment, PaneSnapshotDto, PtyInputRequest,
-    RestartTabRequest, SendPromptRequest, SessionSummaryDto, StartTurnRequest, SubBatchRequest,
-    SubResultDto, SubSpawnRequest, SubWaitRequest, SubagentPaneDto, SwitchTransportRequest, TabDto,
+    RestartTabRequest, SendPromptRequest, SendPromptResponse, SessionSummaryDto, StartTurnRequest,
+    SubBatchRequest, SubResultDto, SubSpawnRequest, SubWaitRequest, SubagentPaneDto,
+    SwitchTransportRequest, TabDto,
 };
 use hrn_kernel::{BoxFuture, HrnError, Result};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -85,7 +86,11 @@ impl MuxBackend for ContractMux {
     fn create_tab(&self, _req: CreateTabRequest) -> BoxFuture<Result<TabDto>> {
         fail("busy")
     }
-    fn send_prompt(&self, tab_id: String, _req: SendPromptRequest) -> BoxFuture<Result<()>> {
+    fn send_prompt(
+        &self,
+        tab_id: String,
+        _req: SendPromptRequest,
+    ) -> BoxFuture<Result<SendPromptResponse>> {
         fail(&tab_id)
     }
     fn close_tab(&self, tab_id: String) -> BoxFuture<Result<()>> {

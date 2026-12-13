@@ -49,10 +49,11 @@ pub use mux_protocol::{
     DEFAULT_MAX_TABS_PER_WORKSPACE, DEFAULT_MAX_TOTAL_TABS, DEFAULT_NOTIFY_MAX_PER_HOUR,
     DiagnosticSeverity, DiffState, DriverAvailabilityDto, HookIngestBody, MAX_WAIT_TIMEOUT_SECS,
     MuxBackend, MuxConfigDto, MuxEvent, MuxEventEnvelope, MuxEventsAttachment, MuxPtyAttachment,
-    MuxResync, MuxResyncReason, MuxStartupView, NotifySound, PaneSnapshotDto, PruneTabsResponse,
-    PtyInputRequest, PtyResizeRequest, PtyWsControl, RenameTabRequest, RenameWorkspaceRequest,
-    RestartTabFailure, RestartTabRequest, RestartTabsRequest, RestartTabsResponse,
-    RoleAgentConfigDto, SavedWorkspaceDto, SendPromptRequest, StructuredProtocol, SubBatchItem,
+    MuxResync, MuxResyncReason, MuxStartupView, NotifySound, PaneSnapshotDto, PromptDelivery,
+    PromptMode, PruneTabsResponse, PtyInputRequest, PtyResizeRequest, PtyWsControl,
+    QueuedPromptDto, RenameTabRequest, RenameWorkspaceRequest, RestartTabFailure,
+    RestartTabRequest, RestartTabsRequest, RestartTabsResponse, RoleAgentConfigDto,
+    SavedWorkspaceDto, SendPromptRequest, SendPromptResponse, StructuredProtocol, SubBatchItem,
     SubBatchRequest, SubResultDto, SubSpawnRequest, SubWaitRequest, SubagentPaneDto,
     SubagentStatus, SubagentTier, SwitchTransportRequest, TabApproveRequest, TabAskAnswerRequest,
     TabAttention, TabDto, TabEvent, TabEventEnvelope, TabEventsAttachment, TabRole,
@@ -71,7 +72,7 @@ pub use protocol::{
     SessionSummaryDto, StartTurnRequest, SteerRequest,
 };
 pub use protocol::{
-    CAP_ARTIFACTS, CAP_CONTEXT_WINDOW, CAP_FILE_DIFF, CAP_MUX_EVENTS_REPLAY,
+    CAP_ARTIFACTS, CAP_CONTEXT_WINDOW, CAP_FILE_DIFF, CAP_MUX_EVENTS_REPLAY, CAP_PROMPT_QUEUE,
     CAP_PTY_JSONL_TRANSCRIPT, CAP_TAB_EVENTS_SSE, CAP_TOOL_DURATION, CAP_TOOL_STATUS,
     CAP_TYPED_ERRORS, DAEMON_CAPABILITIES, daemon_capabilities,
 };

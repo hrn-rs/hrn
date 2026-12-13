@@ -302,6 +302,10 @@ pub(crate) enum MuxCommand {
         /// Do not register an automatic wakeup notification for this turn.
         #[arg(long, conflicts_with = "notify")]
         no_notify: bool,
+        /// On a busy structured tab, interrupt the running turn and send this prompt next
+        /// (otherwise it waits behind the turn and any earlier queued prompts).
+        #[arg(long)]
+        steer: bool,
     },
     /// Sleep at 0 API tokens until one or more tabs finish their turn, change state, or exit.
     Wait {

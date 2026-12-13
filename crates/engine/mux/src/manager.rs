@@ -44,11 +44,12 @@ use hrn_edge_ipc::{
     MAX_WAIT_TIMEOUT_SECS, MUX_EVENT_RETAINED, MuxBackend, MuxConfigDto, MuxEvent,
     MuxEventEnvelope, MuxEventLog, MuxEventsAttachment, MuxPtyAttachment, PaneSnapshotDto,
     PruneTabsResponse, PtyInputRequest, RestartTabFailure, RestartTabRequest, RestartTabsRequest,
-    RestartTabsResponse, SavedWorkspaceDto, SendPromptRequest, StructuredProtocol, SubBatchRequest,
-    SubResultDto, SubSpawnRequest, SubWaitRequest, SubagentPaneDto, SubagentStatus, SubagentTier,
-    SwitchTransportRequest, TabApproveRequest, TabAskAnswerRequest, TabAttention, TabDto, TabEvent,
-    TabEventEnvelope, TabEventsAttachment, TabRole, TabSessionActionRequest, TabStatus,
-    TabTransport, WaitTabsRequest, WaitTabsResponse, WorkspaceDto, generate_token,
+    RestartTabsResponse, SavedWorkspaceDto, SendPromptRequest, SendPromptResponse,
+    StructuredProtocol, SubBatchRequest, SubResultDto, SubSpawnRequest, SubWaitRequest,
+    SubagentPaneDto, SubagentStatus, SubagentTier, SwitchTransportRequest, TabApproveRequest,
+    TabAskAnswerRequest, TabAttention, TabDto, TabEvent, TabEventEnvelope, TabEventsAttachment,
+    TabRole, TabSessionActionRequest, TabStatus, TabTransport, WaitTabsRequest, WaitTabsResponse,
+    WorkspaceDto, generate_token,
 };
 use hrn_edge_proc::{ProcessJob, PtyPane, VirtualPane, remove_worktree};
 use hrn_edge_rt::lock_unpoisoned;
@@ -63,6 +64,11 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
+mod prompt_queue;
+use prompt_queue::{
+    Enqueue, PromptParts, PromptSource, QueueTake, enqueue_if_busy, response_for_known_client_msg,
+    take_queued,
+};
 mod pty_events;
 
 const MUX_EVENT_CAPACITY: usize = 512;
@@ -282,6 +288,8 @@ struct TabEntry {
     seen_hook: bool,
     agy_waiting_background: bool,
     pending_turn_done: Option<PendingTurnDone>,
+    /// `notify_tab_id` of queued prompts, keyed by queue item id.
+    queued_notify: HashMap<String, String>,
     watchers: HashMap<String, TabWatch>,
     persisted_watch: PersistedWatchRoles,
     inbox: OrchestratorInbox,
@@ -489,6 +497,7 @@ pub struct MuxManager {
     shutting_down: AtomicBool,
     restoring_sessions: AtomicBool,
     transcript_tailer_started: AtomicBool,
+    prompt_drainer_started: AtomicBool,
     pty_event_txs: Mutex<HashMap<String, broadcast::Sender<TabEventEnvelope>>>,
 }
 
@@ -555,6 +564,7 @@ impl MuxManager {
             shutting_down: AtomicBool::new(false),
             restoring_sessions: AtomicBool::new(false),
             transcript_tailer_started: AtomicBool::new(false),
+            prompt_drainer_started: AtomicBool::new(false),
             pty_event_txs: Mutex::new(HashMap::new()),
         }
     }
@@ -562,6 +572,7 @@ impl MuxManager {
     /// Ensure the background orchestrator wakeup dispatcher is running (idempotent, leak-free).
     pub fn ensure_notification_dispatcher(self: &Arc<Self>) {
         self.ensure_transcript_tailer();
+        self.ensure_prompt_queue_drainer();
         if self
             .dispatcher_started
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -1945,6 +1956,7 @@ impl MuxManager {
             seen_hook: false,
             agy_waiting_background: false,
             pending_turn_done: None,
+            queued_notify: HashMap::new(),
             watchers,
             persisted_watch: PersistedWatchRoles::default(),
             inbox: OrchestratorInbox::default(),
@@ -2069,6 +2081,7 @@ impl MuxManager {
             seen_hook: false,
             agy_waiting_background: false,
             pending_turn_done: None,
+            queued_notify: HashMap::new(),
             watchers,
             persisted_watch: PersistedWatchRoles::default(),
             inbox: OrchestratorInbox::default(),
@@ -2195,6 +2208,7 @@ impl MuxManager {
                             prompt,
                             notify_tab_id,
                             client_msg_id: None,
+                            mode: hrn_edge_ipc::PromptMode::Queue,
                         },
                     )
                     .await;
@@ -2214,7 +2228,11 @@ impl MuxManager {
         clippy::too_many_lines,
         reason = "dispatches prompt across PTY, external ACP, and structured tab backings with state rollback"
     )]
-    async fn send_prompt_inner(&self, tab_id: String, req: SendPromptRequest) -> Result<()> {
+    async fn dispatch_prompt(
+        &self,
+        tab_id: String,
+        source: PromptSource,
+    ) -> Result<Option<SendPromptResponse>> {
         enum PromptDispatch {
             Pty {
                 driver: AgentDriverKind,
@@ -2232,75 +2250,138 @@ impl MuxManager {
                 client_msg_id: Option<String>,
             },
         }
-
-        let prompt = req.prompt.trim().to_owned();
-        if prompt.is_empty() {
-            return Err(HrnError::Config("prompt cannot be empty".to_owned()));
+        enum Locked {
+            Dispatch(PromptDispatch, TabDto, Option<ChatTurnEntry>, String),
+            Queued(SendPromptResponse, TabDto, bool),
+            Changed(TabDto),
         }
-        let notify_observer = self.validate_notify_observer(req.notify_tab_id.as_deref(), None)?;
-        let (dispatch, updated_tab, chat_entry) = {
+
+        let request = match source {
+            PromptSource::Request(req) => {
+                let prompt = req.prompt.trim().to_owned();
+                if prompt.is_empty() {
+                    return Err(HrnError::Config("prompt cannot be empty".to_owned()));
+                }
+                let notify = self.validate_notify_observer(req.notify_tab_id.as_deref(), None)?;
+                Some(PromptParts {
+                    prompt,
+                    client_msg_id: req.client_msg_id,
+                    notify,
+                    mode: req.mode,
+                })
+            }
+            PromptSource::Drain => None,
+        };
+        let locked = {
             let mut guard = lock_unpoisoned(&self.state);
             let tab = guard
                 .tabs
                 .get_mut(&tab_id)
                 .ok_or_else(|| HrnError::NotFound(format!("unknown tab `{tab_id}`")))?;
-            if !tab.backing.is_alive() {
-                tab.initial_prompt_pending = false;
-                return Err(HrnError::InvalidState(format!(
-                    "tab `{tab_id}` has already exited"
-                )));
-            }
-            if let Some(rt) = tab.backing.as_structured()
-                && let Some(cid) = req.client_msg_id.as_deref()
-                && rt.record_client_msg_id(cid)
-            {
-                return Ok(());
-            }
-            tab.initial_prompt_pending = false;
-            tab.agy_waiting_background = false;
-            tab.pending_turn_done = None;
-            if let Some(observer) = notify_observer.as_deref() {
-                register_tab_watch(&mut tab.watchers, &tab_id, observer, true);
-            }
-            let use_queue = tab.prompt_count > 0;
-            tab.prompt_count = tab.prompt_count.saturating_add(1);
-            if tab.dto.driver != AgentDriverKind::Shell {
-                tab.dto.status = TabStatus::Working;
-            }
-            tab.dto.updated_at_ms = now_unix_ms();
-            let entry = if tab.backing.is_structured() {
-                None
-            } else {
-                let e = ChatTurnEntry {
-                    role: "user".to_owned(),
-                    text: prompt.clone(),
-                    timestamp_ms: tab.dto.updated_at_ms,
-                };
-                push_chat_entry(&mut tab.dto.chat_history, e.clone());
-                Some(e)
+            let parts = match request {
+                None => match take_queued(tab) {
+                    QueueTake::Next(parts) => Some(Ok(parts)),
+                    QueueTake::Empty => return Ok(None),
+                    QueueTake::Dropped => None,
+                },
+                Some(parts) => {
+                    if !tab.backing.is_alive() {
+                        tab.initial_prompt_pending = false;
+                        return Err(HrnError::InvalidState(format!(
+                            "tab `{tab_id}` has already exited"
+                        )));
+                    }
+                    if let Some(rt) = tab.backing.as_structured()
+                        && let Some(cid) = parts.client_msg_id.as_deref()
+                        && rt.record_client_msg_id(cid)
+                    {
+                        return Ok(Some(response_for_known_client_msg(tab, cid)));
+                    }
+                    match enqueue_if_busy(tab, parts) {
+                        Enqueue::SendNow(parts) => Some(Ok(parts)),
+                        Enqueue::Queued {
+                            response,
+                            interrupt,
+                        } => {
+                            tab.initial_prompt_pending = false;
+                            Some(Err(Locked::Queued(response, tab.snapshot_dto(), interrupt)))
+                        }
+                    }
+                }
             };
-            let dispatch = match &tab.backing {
-                TabBacking::Pty { pane, .. } => PromptDispatch::Pty {
-                    driver: tab.dto.driver,
-                    cwd: tab.cwd.clone(),
-                    pane: Arc::clone(pane),
-                    cli_session_id: tab.dto.cli_session_id.clone(),
-                    use_codex_queue: use_queue,
-                },
-                TabBacking::ExternalAcp {
-                    pane, control_tx, ..
-                } => PromptDispatch::Acp {
-                    pane: Arc::clone(pane),
-                    control_tx: control_tx.clone(),
-                },
-                TabBacking::Structured { runtime, .. } => PromptDispatch::Structured {
-                    runtime: Arc::clone(runtime),
-                    client_msg_id: req.client_msg_id,
-                },
-            };
-            let snap = tab.snapshot_dto();
-            let _ = cancel_pending_turn_done_locked(&mut guard, &tab_id);
-            (dispatch, snap, entry)
+            match parts {
+                None => Locked::Changed(tab.snapshot_dto()),
+                Some(Err(queued)) => queued,
+                Some(Ok(parts)) => {
+                    let PromptParts {
+                        prompt,
+                        client_msg_id,
+                        notify,
+                        ..
+                    } = parts;
+                    tab.initial_prompt_pending = false;
+                    tab.agy_waiting_background = false;
+                    tab.pending_turn_done = None;
+                    if let Some(observer) = notify.as_deref() {
+                        register_tab_watch(&mut tab.watchers, &tab_id, observer, true);
+                    }
+                    let use_queue = tab.prompt_count > 0;
+                    tab.prompt_count = tab.prompt_count.saturating_add(1);
+                    if tab.dto.driver != AgentDriverKind::Shell {
+                        tab.dto.status = TabStatus::Working;
+                    }
+                    tab.dto.updated_at_ms = now_unix_ms();
+                    let entry = if tab.backing.is_structured() {
+                        None
+                    } else {
+                        let e = ChatTurnEntry {
+                            role: "user".to_owned(),
+                            text: prompt.clone(),
+                            timestamp_ms: tab.dto.updated_at_ms,
+                        };
+                        push_chat_entry(&mut tab.dto.chat_history, e.clone());
+                        Some(e)
+                    };
+                    let dispatch = match &tab.backing {
+                        TabBacking::Pty { pane, .. } => PromptDispatch::Pty {
+                            driver: tab.dto.driver,
+                            cwd: tab.cwd.clone(),
+                            pane: Arc::clone(pane),
+                            cli_session_id: tab.dto.cli_session_id.clone(),
+                            use_codex_queue: use_queue,
+                        },
+                        TabBacking::ExternalAcp {
+                            pane, control_tx, ..
+                        } => PromptDispatch::Acp {
+                            pane: Arc::clone(pane),
+                            control_tx: control_tx.clone(),
+                        },
+                        TabBacking::Structured { runtime, .. } => PromptDispatch::Structured {
+                            runtime: Arc::clone(runtime),
+                            client_msg_id,
+                        },
+                    };
+                    let snap = tab.snapshot_dto();
+                    let _ = cancel_pending_turn_done_locked(&mut guard, &tab_id);
+                    Locked::Dispatch(dispatch, snap, entry, prompt)
+                }
+            }
+        };
+        let (dispatch, updated_tab, chat_entry, prompt) = match locked {
+            Locked::Dispatch(dispatch, snap, entry, prompt) => (dispatch, snap, entry, prompt),
+            Locked::Queued(response, snap, interrupt) => {
+                self.emit(MuxEvent::TabUpdated { tab: snap });
+                self.tab_notify.notify_waiters();
+                if interrupt {
+                    self.cancel_tab_inner(&tab_id).await?;
+                }
+                return Ok(Some(response));
+            }
+            Locked::Changed(snap) => {
+                self.emit(MuxEvent::TabUpdated { tab: snap });
+                self.tab_notify.notify_waiters();
+                return Ok(None);
+            }
         };
 
         match dispatch {
@@ -2375,7 +2456,7 @@ impl MuxManager {
         }
         self.emit(MuxEvent::TabUpdated { tab: updated_tab });
         self.tab_notify.notify_waiters();
-        Ok(())
+        Ok(Some(SendPromptResponse::sent()))
     }
 
     async fn close_tab_inner(&self, tab_id: String, reason: TabCloseReason) -> Result<()> {
@@ -4199,6 +4280,7 @@ impl MuxManager {
             seen_hook: false,
             agy_waiting_background: false,
             pending_turn_done: None,
+            queued_notify: HashMap::new(),
             watchers: HashMap::new(),
             persisted_watch: PersistedWatchRoles::default(),
             inbox: OrchestratorInbox::default(),
@@ -5589,9 +5671,25 @@ impl MuxBackend for MuxBackendHandle {
         Box::pin(async move { res })
     }
 
-    fn send_prompt(&self, tab_id: String, req: SendPromptRequest) -> BoxFuture<Result<()>> {
+    fn send_prompt(
+        &self,
+        tab_id: String,
+        req: SendPromptRequest,
+    ) -> BoxFuture<Result<SendPromptResponse>> {
         let this = Arc::clone(&self.0);
+        this.ensure_prompt_queue_drainer();
         Box::pin(async move { this.send_prompt_inner(tab_id, req).await })
+    }
+
+    fn cancel_queued_prompt(&self, tab_id: String, queued_id: String) -> BoxFuture<Result<TabDto>> {
+        let res = self.0.cancel_queued_prompt_inner(&tab_id, &queued_id);
+        Box::pin(async move { res })
+    }
+
+    fn steer_queued_prompt(&self, tab_id: String, queued_id: String) -> BoxFuture<Result<TabDto>> {
+        let this = Arc::clone(&self.0);
+        this.ensure_prompt_queue_drainer();
+        Box::pin(async move { this.steer_queued_prompt_inner(&tab_id, &queued_id).await })
     }
 
     fn close_tab(&self, tab_id: String) -> BoxFuture<Result<()>> {
@@ -5990,8 +6088,9 @@ impl MuxBackend for MuxBackendHandle {
         workspace_id: String,
         tab_id: String,
         req: SendPromptRequest,
-    ) -> BoxFuture<Result<()>> {
+    ) -> BoxFuture<Result<SendPromptResponse>> {
         let this = Arc::clone(&self.0);
+        this.ensure_prompt_queue_drainer();
         Box::pin(async move {
             this.ensure_tab_in_workspace(&workspace_id, &tab_id)?;
             let _ =
@@ -6530,6 +6629,7 @@ fn build_initial_tab_dto(spec: InitialTabDtoSpec<'_>) -> TabDto {
         last_seq: 0,
         pending_approvals: 0,
         attention: TabAttention::None,
+        queued_prompts: Vec::new(),
     }
 }
 
@@ -8218,6 +8318,7 @@ Do you want to proceed?\n\
                     prompt: "check status".to_owned(),
                     notify_tab_id: None,
                     client_msg_id: None,
+                    mode: hrn_edge_ipc::PromptMode::Queue,
                 },
             )
             .await
@@ -8376,6 +8477,7 @@ Do you want to proceed?\n\
             seen_hook: false,
             agy_waiting_background: false,
             pending_turn_done: None,
+            queued_notify: HashMap::new(),
             watchers: HashMap::new(),
             persisted_watch: PersistedWatchRoles::default(),
             inbox: OrchestratorInbox::default(),
@@ -9355,10 +9457,11 @@ Do you want to proceed?\n\
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    struct MockStructuredSession {
+    pub(super) struct MockStructuredSession {
         protocol: StructuredProtocol,
         caps: hrn_edge_ipc::BackendCaps,
-        prompts: Mutex<Vec<(String, Option<String>)>>,
+        pub(super) prompts: Mutex<Vec<(String, Option<String>)>>,
+        pub(super) cancels: std::sync::atomic::AtomicUsize,
         approvals: Mutex<Vec<(String, ApprovalDecision)>>,
         updates_tx: mpsc::UnboundedSender<AgentSessionUpdate>,
     }
@@ -9401,6 +9504,7 @@ Do you want to proceed?\n\
         }
 
         fn cancel(&self) -> BoxFuture<Result<()>> {
+            self.cancels.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Ok(()) })
         }
 
@@ -9444,7 +9548,7 @@ Do you want to proceed?\n\
         }
     }
 
-    fn insert_mock_structured_tab(
+    pub(super) fn insert_mock_structured_tab(
         mgr: &Arc<MuxManager>,
         tab_id: &str,
         index: usize,
@@ -9467,6 +9571,7 @@ Do you want to proceed?\n\
                 ..hrn_edge_ipc::BackendCaps::default()
             },
             prompts: Mutex::new(Vec::new()),
+            cancels: std::sync::atomic::AtomicUsize::new(0),
             approvals: Mutex::new(Vec::new()),
             updates_tx: tx.clone(),
         });
@@ -9526,6 +9631,7 @@ Do you want to proceed?\n\
             seen_hook: false,
             agy_waiting_background: false,
             pending_turn_done: None,
+            queued_notify: HashMap::new(),
             watchers: HashMap::new(),
             persisted_watch: PersistedWatchRoles::default(),
             inbox: OrchestratorInbox::default(),
@@ -9671,6 +9777,7 @@ Do you want to proceed?\n\
                     prompt: "still alive".to_owned(),
                     notify_tab_id: None,
                     client_msg_id: None,
+                    mode: hrn_edge_ipc::PromptMode::Queue,
                 },
             )
             .await
@@ -9702,6 +9809,7 @@ Do you want to proceed?\n\
                         prompt: "run tests".to_owned(),
                         notify_tab_id: Some("tab_0".to_owned()),
                         client_msg_id: Some("cmsg-1".to_owned()),
+                        mode: hrn_edge_ipc::PromptMode::Queue,
                     },
                 )
                 .await
@@ -10325,6 +10433,7 @@ Do you want to proceed?\n\
             protocol: StructuredProtocol::ClaudeStreamJson,
             caps: hrn_agents::claude_caps(),
             prompts: Mutex::new(Vec::new()),
+            cancels: std::sync::atomic::AtomicUsize::new(0),
             approvals: Mutex::new(Vec::new()),
             updates_tx: tx2,
         });
