@@ -160,15 +160,6 @@ impl QrMatrix {
     }
 }
 
-/// Render `matrix` as UTF-8 half-block lines where dark modules map to foreground glyphs.
-pub fn render_half_blocks(matrix: &QrMatrix, quiet_zone: usize) -> Vec<String> {
-    matrix.render_half_blocks_lines(quiet_zone, false)
-}
-/// Render `matrix` as UTF-8 half-block lines where light modules map to foreground glyphs
-/// (white quiet zone and light modules on a dark terminal background).
-pub fn render_half_blocks_inverted(matrix: &QrMatrix, quiet_zone: usize) -> Vec<String> {
-    matrix.render_half_blocks_lines(quiet_zone, true)
-}
 #[derive(Clone)]
 struct Grid {
     size: usize,
