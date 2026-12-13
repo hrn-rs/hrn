@@ -142,15 +142,12 @@ pub(crate) async fn dispatch_remote(overlays: &[PathBuf], command: RemoteCommand
             trust_user_header,
             proxy_session_mins,
         } => {
-            let (cfg, ..) = wiring::load_config_with_discovery(overlays).await?;
             let role = if view {
                 hrn_edge_ipc::MobileRole::View
             } else {
                 hrn_edge_ipc::MobileRole::Control
             };
             crate::remote_web::run_pair(
-                &cfg,
-                &database_location()?,
                 &run_file_location()?,
                 &crate::remote_web::PairOptions {
                     role,

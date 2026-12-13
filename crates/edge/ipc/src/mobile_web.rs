@@ -194,31 +194,67 @@ pub struct MobileInfoResponse {
 }
 
 /// Backend port connecting [`MobileWebServer`] to a local `hrn` daemon or live TUI session.
+///
+/// Only the live `/remote` hub serves `/api/sessions/*`; mux-only backends keep the defaults,
+/// which list no sessions and answer everything else with `404`.
 pub trait MobileWebBackend: Send + Sync + 'static {
     /// Static or dynamic host metadata.
     fn host_info(&self) -> MobileHostInfo;
     /// List known sessions (most recently updated first).
-    fn list_sessions(&self) -> BoxFuture<Result<Vec<SessionSummaryDto>>>;
+    fn list_sessions(&self) -> BoxFuture<Result<Vec<SessionSummaryDto>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
     /// Create a new session on the host.
-    fn create_session(&self, req: CreateSessionRequest) -> BoxFuture<Result<SessionSummaryDto>>;
+    fn create_session(&self, _req: CreateSessionRequest) -> BoxFuture<Result<SessionSummaryDto>> {
+        no_sessions()
+    }
     /// Fetch the full transcript and pending interactive prompts for `session_id`.
-    fn session_transcript(&self, session_id: &str) -> BoxFuture<Result<SessionTranscriptDto>>;
+    fn session_transcript(&self, _session_id: &str) -> BoxFuture<Result<SessionTranscriptDto>> {
+        no_sessions()
+    }
     /// Start a new turn on `session_id`.
-    fn start_turn(&self, session_id: String, req: StartTurnRequest) -> BoxFuture<Result<()>>;
+    fn start_turn(&self, _session_id: String, _req: StartTurnRequest) -> BoxFuture<Result<()>> {
+        no_sessions()
+    }
     /// Inject a steering message into a running turn on `session_id`.
-    fn steer(&self, session_id: String, text: String) -> BoxFuture<Result<()>>;
+    fn steer(&self, _session_id: String, _text: String) -> BoxFuture<Result<()>> {
+        no_sessions()
+    }
     /// Interrupt an active turn on `session_id`.
-    fn interrupt(&self, session_id: String) -> BoxFuture<Result<()>>;
+    fn interrupt(&self, _session_id: String) -> BoxFuture<Result<()>> {
+        no_sessions()
+    }
     /// Answer a pending approval request for `session_id`.
-    fn approve(&self, session_id: String, req: MobileApproveRequest) -> BoxFuture<Result<()>>;
+    fn approve(&self, _session_id: String, _req: MobileApproveRequest) -> BoxFuture<Result<()>> {
+        no_sessions()
+    }
     /// Answer a pending `ask` form for `session_id`.
-    fn answer_ask(&self, session_id: String, req: MobileAskAnswerRequest) -> BoxFuture<Result<()>>;
+    fn answer_ask(
+        &self,
+        _session_id: String,
+        _req: MobileAskAnswerRequest,
+    ) -> BoxFuture<Result<()>> {
+        no_sessions()
+    }
     /// Subscribe to live [`DaemonEvent`] updates for `session_id`.
-    fn subscribe(&self, session_id: String) -> BoxFuture<Result<broadcast::Receiver<DaemonEvent>>>;
+    fn subscribe(
+        &self,
+        _session_id: String,
+    ) -> BoxFuture<Result<broadcast::Receiver<DaemonEvent>>> {
+        no_sessions()
+    }
     /// Optional local `hrn-mux` multiplexer backend for multi-agent tabs and binary PTY `WebSockets`.
     fn mux_backend(&self) -> Option<Arc<dyn MuxBackend>> {
         None
     }
+}
+
+fn no_sessions<T: Send + 'static>() -> BoxFuture<Result<T>> {
+    Box::pin(async {
+        Err(hrn_kernel::HrnError::NotFound(
+            "this host serves mux tabs only (`/api/mux/*`)".to_owned(),
+        ))
+    })
 }
 
 /// Identity a reverse proxy in front of a Unix-socket server vouches for.
