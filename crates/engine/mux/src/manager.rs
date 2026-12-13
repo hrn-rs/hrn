@@ -4388,10 +4388,20 @@ impl MuxManager {
     }
 
     fn read_tab_events_after(&self, tab_id: &str, after_seq: u64) -> Result<Vec<TabEventEnvelope>> {
-        match &self.event_store {
-            Some(store) => store.read_after(tab_id, after_seq, DEFAULT_REPLAY_LIMIT),
-            None => Ok(Vec::new()),
+        let Some(store) = &self.event_store else {
+            return Ok(Vec::new());
+        };
+        // The live receiver only sees events sent after it subscribed, so the replay has to reach
+        // the end of the table.
+        let mut out = store.read_after(tab_id, after_seq, DEFAULT_REPLAY_LIMIT)?;
+        let mut page_len = out.len();
+        while page_len == DEFAULT_REPLAY_LIMIT {
+            let last = out.last().map_or(after_seq, |e| e.seq);
+            let page = store.read_after(tab_id, last, DEFAULT_REPLAY_LIMIT)?;
+            page_len = page.len();
+            out.extend(page);
         }
+        Ok(out)
     }
 
     fn emit_structured_subagent_activity(&self, tab_id: &str, sub: &SubagentPaneDto) {
@@ -9512,6 +9522,42 @@ Do you want to proceed?\n\
         assert_eq!(failed.seq, 0, "a non-durable event must carry seq 0");
         let other = mgr.append_tab_event("tab_2", EventMeta::default(), ev());
         assert_eq!(other.seq, 0);
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn replay_returns_every_event_past_the_page_size() {
+        let (mgr, base) = make_test_manager("replay-pages", MuxConfigDto::default());
+        let work_dir = base.join("work");
+        insert_virtual_tab(
+            &mgr,
+            "tab_1",
+            1,
+            None,
+            TabRole::Session,
+            AgentDriverKind::Shell,
+            &work_dir,
+        );
+        let total = DEFAULT_REPLAY_LIMIT as u64 + 3;
+        for _ in 0..total {
+            mgr.append_tab_event(
+                "tab_1",
+                EventMeta::default(),
+                TabEvent::Diagnostic {
+                    severity: DiagnosticSeverity::Info,
+                    message: "x".to_owned(),
+                    artifact: None,
+                },
+            );
+        }
+        let replay = MuxBackendHandle(Arc::clone(&mgr))
+            .subscribe_tab_events("tab_1".to_owned(), 1)
+            .await
+            .expect("subscribe")
+            .replay;
+        assert_eq!(replay.len() as u64, total - 1);
+        assert_eq!(replay.last().map(|e| e.seq), Some(total));
         drop(mgr);
         let _ = std::fs::remove_dir_all(&base);
     }
