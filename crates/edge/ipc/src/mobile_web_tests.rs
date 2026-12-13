@@ -73,6 +73,7 @@ impl MobileWebBackend for MockMobileBackend {
             active_session_id: Some("s1".to_owned()),
             models: vec!["sonnet".to_owned(), "opus".to_owned()],
             version: "0.1.0".to_owned(),
+            capabilities: vec!["prompt_queue".to_owned()],
         }
     }
 
@@ -673,6 +674,8 @@ struct MockMuxState {
     approvals: Vec<(String, String)>,
     asks: Vec<(String, String)>,
     cancels: Vec<String>,
+    steered: Vec<(String, String)>,
+    dropped: Vec<(String, String)>,
     tab_replay: Vec<crate::mux_protocol::TabEventEnvelope>,
     mux_tx: broadcast::Sender<MuxEventEnvelope>,
     tab_tx: broadcast::Sender<crate::mux_protocol::TabEventEnvelope>,
@@ -732,6 +735,8 @@ impl MockMuxBackend {
                 approvals: Vec::new(),
                 asks: Vec::new(),
                 cancels: Vec::new(),
+                steered: Vec::new(),
+                dropped: Vec::new(),
                 tab_replay: Vec::new(),
                 mux_tx,
                 tab_tx,
@@ -783,6 +788,24 @@ impl MuxBackend for MockMuxBackend {
     fn cancel_tab(&self, tab_id: String) -> BoxFuture<Result<()>> {
         self.state.lock().expect("lock").cancels.push(tab_id);
         Box::pin(async { Ok(()) })
+    }
+
+    fn steer_queued_prompt(&self, tab_id: String, queued_id: String) -> BoxFuture<Result<TabDto>> {
+        self.state
+            .lock()
+            .expect("lock")
+            .steered
+            .push((tab_id.clone(), queued_id));
+        self.get_tab(tab_id)
+    }
+
+    fn cancel_queued_prompt(&self, tab_id: String, queued_id: String) -> BoxFuture<Result<TabDto>> {
+        self.state
+            .lock()
+            .expect("lock")
+            .dropped
+            .push((tab_id.clone(), queued_id));
+        self.get_tab(tab_id)
     }
 
     fn list_tabs(&self) -> BoxFuture<Result<Vec<TabDto>>> {

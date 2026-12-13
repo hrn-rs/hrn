@@ -16,6 +16,7 @@ impl MobileWebBackend for NoSessions {
             active_session_id: None,
             models: Vec::new(),
             version: "0.0.0".to_owned(),
+            capabilities: Vec::new(),
         }
     }
     fn list_sessions(&self) -> BoxFuture<Result<Vec<SessionSummaryDto>>> {

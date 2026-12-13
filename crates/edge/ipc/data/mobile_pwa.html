@@ -1395,7 +1395,7 @@ async function sendPromptOrSteer() {
   promptInput.value = "";
   autoGrowInput();
   if (state.activeView === "mux_tab" && state.activeTabId) {
-    if (state.busy) {
+    if (state.busy && !daemonQueue()) {
       tabQueue(state.activeTabId).push({ id: newMsgId(), text, steering: false });
       renderQueueCard();
       return;
@@ -2007,9 +2007,39 @@ function dropQueued(msgId) {
   }
 }
 
+// Daemons with `prompt_queue` hold prompts for a busy tab themselves; older ones would start a
+// second turn, so the phone keeps its own queue for them.
+function daemonQueue() {
+  return Boolean(state.host && Array.isArray(state.host.capabilities) && state.host.capabilities.includes("prompt_queue"));
+}
+
+function upsertTab(tab) {
+  if (!tab || !tab.id) return;
+  const i = state.muxTabs.findIndex((t) => t.id === tab.id);
+  if (i >= 0) state.muxTabs[i] = tab; else state.muxTabs.push(tab);
+  if (tab.id === state.activeTabId) renderQueueCard();
+}
+
+async function queueAction(method, item, suffix) {
+  const tabId = state.activeTabId;
+  item.steering = suffix === "/steer";
+  renderQueueCard();
+  try {
+    upsertTab(await apiJson(method, "/api/mux/tabs/" + encodeURIComponent(tabId) + "/queue/" + encodeURIComponent(item.id) + suffix));
+  } catch (err) {
+    item.steering = false;
+    renderQueueCard();
+    showToast(err.message || "Queue update failed", true);
+  }
+}
+
 async function postTabPrompt(tabId, item) {
   try {
-    await apiJson("POST", "/api/mux/tabs/" + encodeURIComponent(tabId) + "/prompt", { prompt: item.text, client_msg_id: item.id });
+    const res = await apiJson("POST", "/api/mux/tabs/" + encodeURIComponent(tabId) + "/prompt", { prompt: item.text, client_msg_id: item.id });
+    if (res && res.delivery === "queued") {
+      upsertTab(await apiJson("GET", "/api/mux/tabs/" + encodeURIComponent(tabId)));
+      return;
+    }
     if (tabId === state.activeTabId && !state.tabEvents) showToast("Prompt sent", false);
   } catch (err) {
     item.sent = false;
@@ -2053,7 +2083,11 @@ async function steerQueued(item) {
 
 function renderQueueCard() {
   clearEl(queueWrap);
-  const q = state.activeTabId ? tabQueue(state.activeTabId) : [];
+  const remote = daemonQueue();
+  const tab = remote ? currentMuxTab() : null;
+  const q = !state.activeTabId ? []
+    : remote ? ((tab && tab.queued_prompts) || []).map((p) => ({ id: p.id, text: p.prompt, steering: Boolean(p.steer) }))
+    : tabQueue(state.activeTabId);
   const waiting = q.filter((x) => !x.sent);
   const show = state.activeView === "mux_tab" && waiting.length > 0 && state.role === "control" && !isTerminalView();
   queueWrap.classList.toggle("hidden", !show);
@@ -2069,10 +2103,11 @@ function renderQueueCard() {
   const steer = el("button", "btn accent", "Steer");
   steer.type = "button";
   steer.disabled = item.steering;
-  steer.addEventListener("click", () => steerQueued(item));
+  steer.addEventListener("click", () => (remote ? queueAction("POST", item, "/steer") : steerQueued(item)));
   const cancel = el("button", "btn ghost", "Cancel");
   cancel.type = "button";
   cancel.addEventListener("click", () => {
+    if (remote) { queueAction("DELETE", item, ""); return; }
     const i = q.indexOf(item);
     if (i >= 0) q.splice(i, 1);
     renderQueueCard();
