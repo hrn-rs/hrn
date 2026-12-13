@@ -294,7 +294,7 @@ impl ChatBackend {
         let root = self
             .session
             .clone()
-            .ok_or_else(|| HrnError::Store("no active root session".to_owned()))?;
+            .ok_or_else(|| HrnError::NotFound("no active root session".to_owned()))?;
         let record = self
             .runtime
             .agents()
@@ -313,7 +313,7 @@ impl ChatBackend {
         let meta = self
             .store
             .get_session(&child_sid)?
-            .ok_or_else(|| HrnError::Store(format!("unknown child session `{child_sid}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown child session `{child_sid}`")))?;
         let nodes = match &meta.head_node_id {
             Some(head) => self.store.load_branch(&meta.id, head)?,
             None => Vec::new(),
@@ -363,7 +363,7 @@ impl ChatBackend {
         let root = self
             .session
             .clone()
-            .ok_or_else(|| HrnError::Store("no active root session".to_owned()))?;
+            .ok_or_else(|| HrnError::NotFound("no active root session".to_owned()))?;
         let record = self
             .runtime
             .agents()
@@ -394,7 +394,7 @@ impl ChatBackend {
         let root = self
             .session
             .clone()
-            .ok_or_else(|| HrnError::Store("no active root session".to_owned()))?;
+            .ok_or_else(|| HrnError::NotFound("no active root session".to_owned()))?;
         let _ = self.runtime.agents().revive_to_idle(&root, agent_id)?;
         Ok(format!("revived agent `{agent_id}`"))
     }

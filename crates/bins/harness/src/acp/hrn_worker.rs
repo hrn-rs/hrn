@@ -820,7 +820,7 @@ impl WorkerState {
         let mut meta = self
             .store
             .get_session(session_id)?
-            .ok_or_else(|| HrnError::Store(format!("unknown session `{session_id}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown session `{session_id}`")))?;
         meta.model = Some(model_id.to_owned());
         self.store.update_session(&meta)
     }
@@ -831,7 +831,7 @@ impl WorkerState {
         let mut meta = self
             .store
             .get_session(session_id)?
-            .ok_or_else(|| HrnError::Store(format!("unknown session `{session_id}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown session `{session_id}`")))?;
         meta.permission_mode = mode;
         self.store.update_session(&meta)?;
         Ok(mode)
@@ -1108,7 +1108,7 @@ fn rewind_session_head(
 ) -> Result<Option<String>> {
     let mut meta = store
         .get_session(session_id)?
-        .ok_or_else(|| HrnError::Store(format!("unknown session `{session_id}`")))?;
+        .ok_or_else(|| HrnError::NotFound(format!("unknown session `{session_id}`")))?;
     let Some(cur_head) = meta.head_node_id.clone() else {
         return Ok(None);
     };

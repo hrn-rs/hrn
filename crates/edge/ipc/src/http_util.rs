@@ -2,6 +2,7 @@
 //! helpers used by both [`crate::DaemonServer`] and [`crate::MobileWebServer`].
 
 use crate::auth::ct_eq;
+use crate::mux_protocol::{MuxResync, MuxResyncReason};
 use crate::protocol::{DaemonEvent, ErrorResponse};
 use bytes::Bytes;
 use hrn_kernel::HrnError;
@@ -87,6 +88,28 @@ pub struct SseOptions {
     pub shutdown_rx: Option<watch::Receiver<bool>>,
     /// Response header profile controlling security headers on the SSE response.
     pub profile: HeaderProfile,
+    /// Report a lagged subscriber with an `event: resync` frame (see [`MuxResync`]) instead
+    /// of a `: lagged` comment.
+    pub resync_on_lag: bool,
+}
+
+/// `event: resync` SSE frame carrying `resync`.
+#[must_use]
+pub fn sse_resync_frame(resync: &MuxResync) -> Bytes {
+    let json = serde_json::to_string(resync).unwrap_or_else(|_| "{}".to_owned());
+    Bytes::from(format!("event: resync\ndata: {json}\n\n"))
+}
+
+fn lag_frame(missed: u64, resync: bool) -> Bytes {
+    if resync {
+        sse_resync_frame(&MuxResync {
+            reason: MuxResyncReason::Lagged,
+            missed: Some(missed),
+            latest_seq: None,
+        })
+    } else {
+        Bytes::from(format!(": lagged {missed} events\n\n"))
+    }
 }
 
 /// Stream [`DaemonEvent`]s from `rx` as a Server-Sent Events HTTP response.
@@ -107,6 +130,7 @@ where
     let (tx, body_rx) = mpsc::channel::<Bytes>(64);
     let event_name = opts.event_name;
     let keepalive = opts.keepalive;
+    let resync_on_lag = opts.resync_on_lag;
     let mut shutdown_rx = opts.shutdown_rx;
     tokio::spawn(async move {
         if tx
@@ -156,8 +180,7 @@ where
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
-                        let frame = format!(": lagged {n} events\n\n");
-                        if tx.send(Bytes::from(frame)).await.is_err() {
+                        if tx.send(lag_frame(n, resync_on_lag)).await.is_err() {
                             break;
                         }
                     }
@@ -189,7 +212,7 @@ where
 /// forwarding ephemeral (`seq == 0`) live deltas without overwriting `Last-Event-ID`.
 pub fn sse_stream_response_with_replay<T, F>(
     initial: Vec<T>,
-    mut rx: broadcast::Receiver<T>,
+    rx: broadcast::Receiver<T>,
     opts: SseOptions,
     seq_fn: F,
 ) -> Response<RespBody>
@@ -197,8 +220,45 @@ where
     T: Clone + Serialize + Send + 'static,
     F: Fn(&T) -> u64 + Send + 'static,
 {
+    replay_then_live(Vec::new(), initial, rx, opts, seq_fn, true)
+}
+
+/// Write the raw `lead` frames (comments, a `resync` notice), then `initial`, then live events.
+/// Live events are dropped only when `initial` already carried them; past that they go out
+/// as they come, even out of seq order.
+pub fn sse_stream_response_with_lead<T, F>(
+    lead: Vec<Bytes>,
+    initial: Vec<T>,
+    rx: broadcast::Receiver<T>,
+    opts: SseOptions,
+    seq_fn: F,
+) -> Response<RespBody>
+where
+    T: Clone + Serialize + Send + 'static,
+    F: Fn(&T) -> u64 + Send + 'static,
+{
+    replay_then_live(lead, initial, rx, opts, seq_fn, false)
+}
+
+fn replay_then_live<T, F>(
+    lead: Vec<Bytes>,
+    initial: Vec<T>,
+    mut rx: broadcast::Receiver<T>,
+    opts: SseOptions,
+    seq_fn: F,
+    dedup_live: bool,
+) -> Response<RespBody>
+where
+    T: Clone + Serialize + Send + 'static,
+    F: Fn(&T) -> u64 + Send + 'static,
+{
     let (body_tx, body_rx) = mpsc::channel::<Bytes>(128);
     tokio::spawn(async move {
+        for frame in lead {
+            if body_tx.send(frame).await.is_err() {
+                return;
+            }
+        }
         let mut last_persisted_seq = 0u64;
         for item in initial {
             let seq = seq_fn(&item);
@@ -245,7 +305,7 @@ where
                         if seq > 0 && seq <= last_persisted_seq {
                             continue;
                         }
-                        if seq > last_persisted_seq {
+                        if dedup_live && seq > last_persisted_seq {
                             last_persisted_seq = seq;
                         }
                         if let Ok(json) = serde_json::to_string(&item) {
@@ -260,8 +320,7 @@ where
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
-                        let frame = format!(": lagged {n} events\n\n");
-                        if body_tx.send(Bytes::from(frame)).await.is_err() {
+                        if body_tx.send(lag_frame(n, opts.resync_on_lag)).await.is_err() {
                             break;
                         }
                     }
@@ -343,6 +402,128 @@ pub fn json_ok<T: Serialize>(
         .unwrap_or_else(|_| Response::new(RespBody::empty()))
 }
 
+/// Wire error kinds of the daemon HTTP API: the one table that decides an error's status and
+/// its `code` (see `docs/DAEMON_HTTP_API.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorKind {
+    /// Malformed or semantically invalid request.
+    BadRequest,
+    /// Missing or invalid credentials.
+    Unauthorized,
+    /// Valid credentials that may not touch this resource.
+    Forbidden,
+    /// The route or the addressed entity does not exist.
+    NotFound,
+    /// The route exists but not for this method.
+    MethodNotAllowed,
+    /// Another operation on the same entity is in flight.
+    Conflict,
+    /// The entity's current state forbids the operation.
+    InvalidState,
+    /// Request body above [`MAX_REQUEST_BODY`].
+    PayloadTooLarge,
+    /// Body in a content type the route does not take.
+    UnsupportedMediaType,
+    /// Caller exceeded a rate limit.
+    RateLimited,
+    /// A dependency of the route is not up yet.
+    Unavailable,
+    /// Daemon-side failure (storage, I/O, provider, bug).
+    Internal,
+    /// The daemon was started without the feature behind the route (mux disabled).
+    NotImplemented,
+}
+
+impl ErrorKind {
+    /// HTTP status for this kind.
+    #[must_use]
+    pub const fn status(self) -> StatusCode {
+        match self {
+            Self::BadRequest => StatusCode::BAD_REQUEST,
+            Self::Unauthorized => StatusCode::UNAUTHORIZED,
+            Self::Forbidden => StatusCode::FORBIDDEN,
+            Self::NotFound => StatusCode::NOT_FOUND,
+            Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
+            Self::Conflict | Self::InvalidState => StatusCode::CONFLICT,
+            Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+            Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::NotImplemented => StatusCode::NOT_IMPLEMENTED,
+        }
+    }
+
+    /// Stable `code` string carried in the error body.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::BadRequest => "bad_request",
+            Self::Unauthorized => "unauthorized",
+            Self::Forbidden => "forbidden",
+            Self::NotFound => "not_found",
+            Self::MethodNotAllowed => "method_not_allowed",
+            Self::Conflict => "conflict",
+            Self::InvalidState => "invalid_state",
+            Self::PayloadTooLarge => "payload_too_large",
+            Self::UnsupportedMediaType => "unsupported_media_type",
+            Self::RateLimited => "rate_limited",
+            Self::Unavailable => "unavailable",
+            Self::Internal => "internal",
+            Self::NotImplemented => "not_implemented",
+        }
+    }
+
+    /// Kind of a handler-built error that only names a status.
+    #[must_use]
+    pub fn from_status(status: StatusCode) -> Self {
+        match status {
+            StatusCode::BAD_REQUEST => Self::BadRequest,
+            StatusCode::UNAUTHORIZED => Self::Unauthorized,
+            StatusCode::FORBIDDEN => Self::Forbidden,
+            StatusCode::NOT_FOUND => Self::NotFound,
+            StatusCode::METHOD_NOT_ALLOWED => Self::MethodNotAllowed,
+            StatusCode::CONFLICT => Self::Conflict,
+            StatusCode::PAYLOAD_TOO_LARGE => Self::PayloadTooLarge,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE => Self::UnsupportedMediaType,
+            StatusCode::TOO_MANY_REQUESTS => Self::RateLimited,
+            StatusCode::SERVICE_UNAVAILABLE => Self::Unavailable,
+            StatusCode::NOT_IMPLEMENTED => Self::NotImplemented,
+            _ => Self::Internal,
+        }
+    }
+
+    /// Kind of an engine error.
+    #[must_use]
+    pub const fn of(err: &HrnError) -> Self {
+        match err {
+            HrnError::Auth(_) => Self::Unauthorized,
+            HrnError::Config(_) | HrnError::Tool(_) => Self::BadRequest,
+            HrnError::NotFound(_) => Self::NotFound,
+            HrnError::Conflict(_) => Self::Conflict,
+            HrnError::InvalidState(_) => Self::InvalidState,
+            HrnError::Cancelled
+            | HrnError::Provider { .. }
+            | HrnError::Store(_)
+            | HrnError::Io(_)
+            | HrnError::MaxSteps(_)
+            | HrnError::Internal(_) => Self::Internal,
+        }
+    }
+}
+
+/// Return a JSON [`ErrorResponse`] of `kind` with `msg`.
+pub fn kind_error(profile: HeaderProfile, kind: ErrorKind, msg: &str) -> Response<RespBody> {
+    json_ok(
+        profile,
+        kind.status(),
+        &ErrorResponse {
+            error: msg.to_owned(),
+            code: Some(kind.code().to_owned()),
+        },
+    )
+}
+
 /// Return a JSON [`ErrorResponse`] with `status` and `msg`.
 pub fn json_error(profile: HeaderProfile, status: StatusCode, msg: &str) -> Response<RespBody> {
     json_ok(
@@ -350,6 +531,7 @@ pub fn json_error(profile: HeaderProfile, status: StatusCode, msg: &str) -> Resp
         status,
         &ErrorResponse {
             error: msg.to_owned(),
+            code: Some(ErrorKind::from_status(status).code().to_owned()),
         },
     )
 }
@@ -369,15 +551,9 @@ pub fn text_error(profile: HeaderProfile, status: StatusCode, msg: &str) -> Resp
         .unwrap_or_else(|_| Response::new(RespBody::empty()))
 }
 
-/// Map an [`HrnError`] to a standard JSON error response with appropriate HTTP status.
+/// Map an [`HrnError`] to a JSON error response through [`ErrorKind::of`].
 pub fn err_to_response(profile: HeaderProfile, err: &HrnError) -> Response<RespBody> {
-    let status = match err {
-        HrnError::Auth(_) => StatusCode::UNAUTHORIZED,
-        HrnError::Config(_) | HrnError::Tool(_) => StatusCode::BAD_REQUEST,
-        HrnError::Store(_) => StatusCode::NOT_FOUND,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    json_error(profile, status, &err.to_string())
+    kind_error(profile, ErrorKind::of(err), &err.to_string())
 }
 
 /// Extract the trimmed token from an `Authorization: Bearer <token>` header.
@@ -486,4 +662,44 @@ pub fn upgrade_websocket(
     let on_upgrade = hyper::upgrade::on(req);
     let resp = hrn_edge_http::ws_upgrade_response(&key, RespBody::empty());
     Ok((resp, on_upgrade))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_status_built_error_keeps_the_kind_it_was_built_from() {
+        let kinds = [
+            ErrorKind::BadRequest,
+            ErrorKind::Unauthorized,
+            ErrorKind::Forbidden,
+            ErrorKind::NotFound,
+            ErrorKind::MethodNotAllowed,
+            ErrorKind::Conflict,
+            ErrorKind::PayloadTooLarge,
+            ErrorKind::UnsupportedMediaType,
+            ErrorKind::RateLimited,
+            ErrorKind::Unavailable,
+            ErrorKind::Internal,
+            ErrorKind::NotImplemented,
+        ];
+        for kind in kinds {
+            assert_eq!(ErrorKind::from_status(kind.status()), kind);
+        }
+        // Shares 409 with `Conflict`, so only an engine error can carry it.
+        assert_eq!(ErrorKind::InvalidState.status(), StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn storage_failures_are_internal_and_missing_entities_are_not_found() {
+        assert_eq!(
+            ErrorKind::of(&HrnError::Store("database is locked".into())),
+            ErrorKind::Internal
+        );
+        assert_eq!(
+            ErrorKind::of(&HrnError::NotFound("unknown tab `t`".into())),
+            ErrorKind::NotFound
+        );
+    }
 }

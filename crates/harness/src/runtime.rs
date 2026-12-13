@@ -691,7 +691,7 @@ impl AgentRuntime {
         let mut meta = self
             .store
             .get_session(session_id)?
-            .ok_or_else(|| HrnError::Store(format!("unknown session `{session_id}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown session `{session_id}`")))?;
         let turn_id = self.next_id("turn");
         emit(
             &io.events,
@@ -829,7 +829,7 @@ impl AgentRuntime {
         let source = self
             .store
             .get_session(source_session_id)?
-            .ok_or_else(|| HrnError::Store(format!("unknown session `{source_session_id}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown session `{source_session_id}`")))?;
         let target = target_node_id
             .map(str::to_owned)
             .or_else(|| source.head_node_id.clone())
@@ -914,7 +914,7 @@ impl AgentRuntime {
         let mut meta = self
             .store
             .get_session(session_id)?
-            .ok_or_else(|| HrnError::Store(format!("unknown session `{session_id}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown session `{session_id}`")))?;
         let branch = self.store.load_branch(session_id, target_node_id)?;
         meta.head_node_id = Some(target_node_id.to_owned());
         meta.updated_at_ms = self.clock.now_ms();
@@ -939,7 +939,7 @@ impl AgentRuntime {
         let mut meta = self
             .store
             .get_session(session_id)?
-            .ok_or_else(|| HrnError::Store(format!("unknown session `{session_id}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown session `{session_id}`")))?;
         let switch_role = role.unwrap_or("temporary").to_owned();
         self.append_payload(
             &mut meta,
@@ -975,7 +975,7 @@ impl AgentRuntime {
         let mut meta = self
             .store
             .get_session(session_id)?
-            .ok_or_else(|| HrnError::Store(format!("unknown session `{session_id}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown session `{session_id}`")))?;
         cwd.clone_into(&mut meta.cwd);
         if branch.is_some() {
             meta.branch = branch;
@@ -1060,7 +1060,7 @@ impl AgentRuntime {
         let mut meta = self
             .store
             .get_session(session_id)?
-            .ok_or_else(|| HrnError::Store(format!("unknown session `{session_id}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown session `{session_id}`")))?;
         self.append_payload(
             &mut meta,
             DagPayload::TodoBoard {
@@ -1599,7 +1599,7 @@ impl AgentRuntime {
         let mut meta = self
             .store
             .get_session(session_id)?
-            .ok_or_else(|| HrnError::Store(format!("unknown session `{session_id}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown session `{session_id}`")))?;
         let policy = self.policy_for(meta.model.as_deref());
         let outcome = self
             .compact_branch_walk(&mut meta, &policy, reason, instructions, cancel, events)
@@ -1682,7 +1682,7 @@ impl AgentRuntime {
         let meta = self
             .store
             .get_session(session_id)?
-            .ok_or_else(|| HrnError::Store(format!("unknown session `{session_id}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown session `{session_id}`")))?;
         let branch = self.load_head_branch(&meta)?;
         let policy = self.policy_for(meta.model.as_deref());
         let projected = project_branch(&branch, &policy);
@@ -2109,7 +2109,7 @@ impl AgentRuntime {
         let meta = self
             .store
             .get_session(session_id)?
-            .ok_or_else(|| HrnError::Store(format!("unknown session `{session_id}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown session `{session_id}`")))?;
         let branch = self.load_head_branch(&meta)?;
         Ok(diagnose_interrupt(&meta, &branch))
     }
@@ -2123,7 +2123,7 @@ impl AgentRuntime {
         let mut meta = self
             .store
             .get_session(session_id)?
-            .ok_or_else(|| HrnError::Store(format!("unknown session `{session_id}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown session `{session_id}`")))?;
         let branch = self.load_head_branch(&meta)?;
         match diagnose_interrupt(&meta, &branch) {
             InterruptDiagnosis::Clean => Ok(false),
@@ -2169,7 +2169,7 @@ impl AgentRuntime {
         let mut meta = self
             .store
             .get_session(session_id)?
-            .ok_or_else(|| HrnError::Store(format!("unknown session `{session_id}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown session `{session_id}`")))?;
         let branch = self.load_head_branch(&meta)?;
         let diagnosis = diagnose_interrupt(&meta, &branch);
         if !diagnosis.is_interrupted() {
@@ -2299,7 +2299,7 @@ impl AgentRuntime {
         let meta = self
             .store
             .get_session(session_id)?
-            .ok_or_else(|| HrnError::Store(format!("unknown session `{session_id}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown session `{session_id}`")))?;
         let branch = self.load_head_branch(&meta)?;
         let has_messages = branch
             .iter()
@@ -2432,7 +2432,7 @@ impl AgentRuntime {
         let mut meta = self
             .store
             .get_session(session_id)?
-            .ok_or_else(|| HrnError::Store(format!("unknown session `{session_id}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown session `{session_id}`")))?;
         let now = self.clock.now_ms();
         let (text, _) = crate::goal::apply_op(
             &mut meta.goal,
@@ -2458,7 +2458,7 @@ impl AgentRuntime {
         let mut meta = self
             .store
             .get_session(session_id)?
-            .ok_or_else(|| HrnError::Store(format!("unknown session `{session_id}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown session `{session_id}`")))?;
         meta.goal = None;
         self.store.update_session(&meta)
     }
@@ -2471,7 +2471,7 @@ impl AgentRuntime {
         Ok(self
             .store
             .get_session(session_id)?
-            .ok_or_else(|| HrnError::Store(format!("unknown session `{session_id}`")))?
+            .ok_or_else(|| HrnError::NotFound(format!("unknown session `{session_id}`")))?
             .goal)
     }
 }
@@ -2848,7 +2848,7 @@ impl AgentRuntime {
         let meta = self
             .store
             .get_session(session_id)?
-            .ok_or_else(|| HrnError::Store(format!("unknown session `{session_id}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown session `{session_id}`")))?;
         let branch = self.load_head_branch(&meta)?;
         let (prompt, reply) = extract_session_pair(&branch);
         if prompt.trim().is_empty() && reply.trim().is_empty() {

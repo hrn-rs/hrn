@@ -28,6 +28,13 @@ pub const CAP_TAB_EVENTS_SSE: &str = "tab_events_sse";
 /// backend reports one or the model family is known.
 pub const CAP_CONTEXT_WINDOW: &str = "context_window";
 
+/// Capability: `GET /v1/mux/events` resumes from `after_seq` / `Last-Event-ID` and announces a
+/// gap with an `event: resync` frame.
+pub const CAP_MUX_EVENTS_REPLAY: &str = "mux_events_replay";
+
+/// Capability: error bodies carry a stable `code` and statuses follow one kind-to-status table.
+pub const CAP_TYPED_ERRORS: &str = "typed_errors";
+
 /// Additive feature flags advertised by this daemon build on `/v1/health` and `run.json`.
 pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAP_FILE_DIFF,
@@ -37,6 +44,8 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAP_ARTIFACTS,
     CAP_TAB_EVENTS_SSE,
     CAP_CONTEXT_WINDOW,
+    CAP_MUX_EVENTS_REPLAY,
+    CAP_TYPED_ERRORS,
 ];
 
 /// Owned copy of [`DAEMON_CAPABILITIES`] for wire payloads.
@@ -160,6 +169,10 @@ pub struct OkResponse {
 pub struct ErrorResponse {
     /// Human-readable error message.
     pub error: String,
+    /// Stable machine-readable error kind (see `docs/DAEMON_HTTP_API.md`); absent on daemons
+    /// without [`CAP_TYPED_ERRORS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 /// One SSE event envelope emitted on `GET /v1/sessions/{id}/events`.

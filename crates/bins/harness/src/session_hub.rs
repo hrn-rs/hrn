@@ -404,7 +404,9 @@ impl SessionHub {
         let chan = self.channel(&session_id);
         Box::pin(async move {
             if store.get_session(&session_id)?.is_none() {
-                return Err(HrnError::Store(format!("unknown session `{session_id}`")));
+                return Err(HrnError::NotFound(format!(
+                    "unknown session `{session_id}`"
+                )));
             }
             Ok(chan.subscribe())
         })
@@ -518,7 +520,7 @@ pub(crate) fn load_session_transcript(
 ) -> Result<SessionTranscriptDto> {
     let meta = store
         .get_session(session_id)?
-        .ok_or_else(|| HrnError::Store(format!("unknown session `{session_id}`")))?;
+        .ok_or_else(|| HrnError::NotFound(format!("unknown session `{session_id}`")))?;
     let nodes = match meta.head_node_id.as_deref() {
         Some(head) => store.load_branch(&meta.id, head)?,
         None => Vec::new(),

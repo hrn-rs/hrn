@@ -454,7 +454,7 @@ impl Tool for SubagentTool {
             }
             let batch = prepare_subagent_batch(&runtime, &ctx, &args, parent_profile.as_ref())?;
             let parent = runtime.store.get_session(&ctx.session_id)?.ok_or_else(|| {
-                HrnError::Store(format!("unknown parent session `{}`", ctx.session_id))
+                HrnError::NotFound(format!("unknown parent session `{}`", ctx.session_id))
             })?;
             let launch = Launch {
                 runtime: &runtime,

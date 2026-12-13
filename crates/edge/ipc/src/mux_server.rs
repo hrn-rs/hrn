@@ -4,8 +4,8 @@
 use crate::auth::ct_eq;
 use crate::http_util::{
     HeaderProfile, RespBody, SseOptions, err_to_response, extract_bearer, extract_query_param,
-    json_error, json_ok, read_json, sse_stream_response, sse_stream_response_with_replay,
-    upgrade_websocket,
+    json_error, json_ok, read_json, sse_resync_frame, sse_stream_response_with_lead,
+    sse_stream_response_with_replay, upgrade_websocket,
 };
 use crate::mux_protocol::is_valid_artifact_id;
 use crate::mux_protocol::{
@@ -17,6 +17,7 @@ use crate::mux_protocol::{
 };
 use crate::protocol::OkResponse;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use bytes::Bytes;
 use hrn_edge_http::{WsEvent, split_upgraded_ws};
 use http::{Method, Request, Response, StatusCode, header};
 use hyper::body::Incoming;
@@ -604,20 +605,50 @@ pub(crate) async fn handle_mux_admin_request(
         (&Method::GET, ["v1", "mux", "acp", "bridge"]) => {
             upgrade_and_bridge_acp_ws(Arc::clone(mux), req, LOOPBACK_PROFILE, shutdown_rx.clone())
         }
-        (&Method::GET, ["v1", "mux", "events"]) => match mux.subscribe_mux_events().await {
-            Ok(rx) => sse_stream_response(
-                rx,
+        (&Method::GET, ["v1", "mux", "events"]) => {
+            mux_events_sse(
+                mux,
+                &req,
                 SseOptions {
                     event_name: "mux",
                     keepalive: Some(std::time::Duration::from_secs(15)),
                     shutdown_rx: Some(shutdown_rx.clone()),
                     profile: LOOPBACK_PROFILE,
+                    resync_on_lag: true,
                 },
-                |env| env.seq,
-            ),
-            Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
-        },
+            )
+            .await
+        }
         _ => json_error(LOOPBACK_PROFILE, StatusCode::NOT_FOUND, "unknown mux route"),
+    }
+}
+
+/// Resume cursor of an SSE request: `?after_seq=N`, else `Last-Event-ID: N`, else `0`.
+pub(crate) fn resume_cursor(req: &Request<Incoming>) -> u64 {
+    let query_after = extract_query_param(req.uri().query(), "after_seq")
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    let header_after = req
+        .headers()
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    query_after.or(header_after).unwrap_or(0)
+}
+
+/// `GET /v1/mux/events` (and the web `/api/mux/events`): replay after the resume cursor, or
+/// an `event: resync` frame when the cursor fell out of the window, then live events.
+pub(crate) async fn mux_events_sse(
+    mux: &Arc<dyn MuxBackend>,
+    req: &Request<Incoming>,
+    opts: SseOptions,
+) -> Response<RespBody> {
+    match mux.subscribe_mux_events_after(resume_cursor(req)).await {
+        Ok(att) => {
+            let mut lead = vec![Bytes::from_static(b": connected\n\n")];
+            lead.extend(att.resync.as_ref().map(sse_resync_frame));
+            sse_stream_response_with_lead(lead, att.replay, att.live_rx, opts, |env| env.seq)
+        }
+        Err(err) => err_to_response(opts.profile, &err),
     }
 }
 
@@ -627,14 +658,7 @@ async fn handle_tab_events_sse(
     tab_id: &str,
     req: &Request<Incoming>,
 ) -> Response<RespBody> {
-    let query_after = extract_query_param(req.uri().query(), "after_seq")
-        .and_then(|v| v.trim().parse::<u64>().ok());
-    let header_after = req
-        .headers()
-        .get("last-event-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<u64>().ok());
-    let after_seq = query_after.or(header_after).unwrap_or(0);
+    let after_seq = resume_cursor(req);
     match mux.subscribe_tab_events(tab_id.to_owned(), after_seq).await {
         Ok(att) => sse_stream_response_with_replay(
             att.replay,
@@ -644,6 +668,7 @@ async fn handle_tab_events_sse(
                 keepalive: Some(std::time::Duration::from_secs(15)),
                 shutdown_rx: Some(shutdown_rx.clone()),
                 profile: LOOPBACK_PROFILE,
+                resync_on_lag: false,
             },
             |env| env.seq,
         ),
@@ -729,14 +754,7 @@ async fn handle_tab_switch_transport(
     match read_json::<SwitchTransportRequest>(req, LOOPBACK_PROFILE).await {
         Ok(body) => match mux.switch_tab_transport(tab_id.to_owned(), body).await {
             Ok(tab) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &tab),
-            Err(err) => {
-                let msg = err.to_string();
-                if msg.starts_with("conflict:") || msg.contains("conflict:") {
-                    json_error(LOOPBACK_PROFILE, StatusCode::CONFLICT, &msg)
-                } else {
-                    err_to_response(LOOPBACK_PROFILE, &err)
-                }
-            }
+            Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
         },
         Err(resp) => *resp,
     }

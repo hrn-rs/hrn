@@ -105,7 +105,7 @@ impl MobileWebBackend for MockMobileBackend {
             .iter()
             .find(|s| s.id == session_id)
             .cloned()
-            .ok_or_else(|| HrnError::Store(format!("unknown session `{session_id}`")));
+            .ok_or_else(|| HrnError::NotFound(format!("unknown session `{session_id}`")));
         let sid = session_id.to_owned();
         Box::pin(async move {
             let meta = meta?;
@@ -208,7 +208,7 @@ impl MobileWebBackend for MockMobileBackend {
             .channels
             .get(&session_id)
             .map(broadcast::Sender::subscribe)
-            .ok_or_else(|| HrnError::Store(format!("unknown session `{session_id}`")));
+            .ok_or_else(|| HrnError::NotFound(format!("unknown session `{session_id}`")));
         Box::pin(async move { rx })
     }
 
@@ -743,7 +743,7 @@ impl MuxBackend for MockMuxBackend {
             .iter()
             .find(|t| t.id == tab_id)
             .cloned()
-            .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")));
+            .ok_or_else(|| HrnError::NotFound(format!("unknown tab `{tab_id}`")));
         Box::pin(async move { found })
     }
 

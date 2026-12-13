@@ -307,7 +307,7 @@ fn html(head: &Header, blocks: &[Block]) -> String {
 fn load_session_blocks(store: &dyn SessionStore, id: &str) -> Result<(Header, Vec<Block>)> {
     let meta = store
         .get_session(id)?
-        .ok_or_else(|| HrnError::Store(format!("unknown session `{id}`")))?;
+        .ok_or_else(|| HrnError::NotFound(format!("unknown session `{id}`")))?;
     let Some(head_id) = meta.head_node_id.clone() else {
         return Err(HrnError::Config(format!(
             "session `{id}` has no messages yet"

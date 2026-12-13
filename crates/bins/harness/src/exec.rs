@@ -286,7 +286,7 @@ fn resolve_exec_session(
         let id = crate::resume::find_session(store.as_ref(), wanted)?;
         let mut meta = store
             .get_session(&id)?
-            .ok_or_else(|| HrnError::Store(format!("session `{id}` not found")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("session `{id}` not found")))?;
         if args.model.is_some() || meta.model.is_none() {
             meta.model = Some(model);
         }

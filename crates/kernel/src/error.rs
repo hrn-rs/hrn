@@ -28,6 +28,12 @@ pub enum HrnError {
     Tool(String),
     /// Persistence / `SQLite` error.
     Store(String),
+    /// The addressed entity (session, workspace, tab, pane, ...) does not exist.
+    NotFound(String),
+    /// The request races another operation on the same entity (already restarting, busy).
+    Conflict(String),
+    /// The entity exists but its current state forbids the operation (exited tab, detached bridge).
+    InvalidState(String),
     /// Local filesystem or process I/O error.
     Io(String),
     /// Maximum agent loop steps reached.
@@ -46,6 +52,9 @@ impl HrnError {
             Self::Provider { .. } => "provider",
             Self::Tool(_) => "tool",
             Self::Store(_) => "store",
+            Self::NotFound(_) => "not_found",
+            Self::Conflict(_) => "conflict",
+            Self::InvalidState(_) => "invalid_state",
             Self::Io(_) => "io",
             Self::MaxSteps(_) => "max_steps",
             Self::Internal(_) => "internal",
@@ -83,6 +92,9 @@ impl fmt::Display for HrnError {
             Self::Provider { message, .. } => write!(f, "provider error: {message}"),
             Self::Tool(msg) => write!(f, "tool error: {msg}"),
             Self::Store(msg) => write!(f, "store error: {msg}"),
+            Self::NotFound(msg) => write!(f, "not found: {msg}"),
+            Self::Conflict(msg) => write!(f, "conflict: {msg}"),
+            Self::InvalidState(msg) => write!(f, "invalid state: {msg}"),
             Self::Io(msg) => write!(f, "io error: {msg}"),
             Self::MaxSteps(n) => write!(f, "max steps exceeded ({n})"),
             Self::Internal(msg) => write!(f, "internal error: {msg}"),

@@ -137,14 +137,16 @@ impl MuxManager {
                 .tabs
                 .get(tab_id)
                 .map(|t| t.artifacts_dir.clone())
-                .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?
+                .ok_or_else(|| HrnError::NotFound(format!("unknown tab `{tab_id}`")))?
         };
         let path = dir.join(artifact_id);
         let meta = tokio::fs::symlink_metadata(&path)
             .await
-            .map_err(|_| HrnError::Store(format!("unknown artifact `{artifact_id}`")))?;
+            .map_err(|_| HrnError::NotFound(format!("unknown artifact `{artifact_id}`")))?;
         if !meta.is_file() {
-            return Err(HrnError::Store(format!("unknown artifact `{artifact_id}`")));
+            return Err(HrnError::NotFound(format!(
+                "unknown artifact `{artifact_id}`"
+            )));
         }
         let bytes = tokio::fs::read(&path)
             .await
@@ -300,13 +302,13 @@ mod tests {
             handle
                 .read_tab_artifact("tab_5".to_owned(), "tool-missing.txt".to_owned())
                 .await,
-            Err(HrnError::Store(_))
+            Err(HrnError::NotFound(_))
         ));
         assert!(matches!(
             handle
                 .read_tab_artifact("tab_404".to_owned(), art.id.clone())
                 .await,
-            Err(HrnError::Store(_))
+            Err(HrnError::NotFound(_))
         ));
 
         let replay = handle

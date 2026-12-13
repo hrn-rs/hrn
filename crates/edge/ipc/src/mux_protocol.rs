@@ -1793,6 +1793,41 @@ pub struct MuxEventEnvelope {
     pub event: MuxEvent,
 }
 
+/// Why a `GET /v1/mux/events` subscriber must refetch the workspace/tab snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MuxResyncReason {
+    /// The subscriber fell behind the live channel and frames were dropped.
+    Lagged,
+    /// The resume cursor is older than the replay window or from another daemon run.
+    CursorUnknown,
+}
+
+/// Payload of an `event: resync` frame on `GET /v1/mux/events`: frames were lost, so the
+/// client refetches `GET /v1/mux/workspaces` + `GET /v1/mux/tabs` and keeps streaming.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MuxResync {
+    /// Why the stream has a gap.
+    pub reason: MuxResyncReason,
+    /// Number of dropped frames, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed: Option<u64>,
+    /// Newest seq the daemon had emitted when the gap was detected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_seq: Option<u64>,
+}
+
+/// Result of resuming `GET /v1/mux/events` from a cursor.
+#[derive(Debug)]
+pub struct MuxEventsAttachment {
+    /// Retained envelopes with `seq > after_seq`, oldest first.
+    pub replay: Vec<MuxEventEnvelope>,
+    /// Set when the cursor could not be honoured; sent before any frame.
+    pub resync: Option<MuxResync>,
+    /// Live envelopes emitted after `replay`.
+    pub live_rx: broadcast::Receiver<MuxEventEnvelope>,
+}
+
 /// Initial registration frame sent by `hrn acp` over `GET /v1/mux/acp/bridge`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AcpBridgeRegister {
@@ -2020,6 +2055,22 @@ pub trait MuxBackend: Send + Sync + 'static {
     fn attach_pane_pty(&self, pane_id: String) -> BoxFuture<Result<MuxPtyAttachment>>;
     /// Subscribe to live multiplexer SSE events across all tabs.
     fn subscribe_mux_events(&self) -> BoxFuture<Result<broadcast::Receiver<MuxEventEnvelope>>>;
+    /// Subscribe to multiplexer events, replaying retained envelopes after `after_seq`
+    /// (`0` = live only). A backend without a replay window asks for a resync on any cursor.
+    fn subscribe_mux_events_after(&self, after_seq: u64) -> BoxFuture<Result<MuxEventsAttachment>> {
+        let live = self.subscribe_mux_events();
+        Box::pin(async move {
+            Ok(MuxEventsAttachment {
+                replay: Vec::new(),
+                resync: (after_seq > 0).then_some(MuxResync {
+                    reason: MuxResyncReason::CursorUnknown,
+                    missed: None,
+                    latest_seq: None,
+                }),
+                live_rx: live.await?,
+            })
+        })
+    }
     /// Verify a per-tab `hrn hook-sink` bearer token in constant time.
     fn verify_hook_token(&self, tab_id: &str, token: &str) -> bool;
     /// Process an authenticated native CLI hook event for `tab_id` (and optional child `sub_id`).
@@ -2239,7 +2290,7 @@ pub trait MuxBackend: Send + Sync + 'static {
         _artifact_id: String,
     ) -> BoxFuture<Result<TabArtifact>> {
         Box::pin(async {
-            Err(hrn_kernel::HrnError::Store(
+            Err(hrn_kernel::HrnError::NotFound(
                 "tab artifacts are not supported by this backend".to_owned(),
             ))
         })

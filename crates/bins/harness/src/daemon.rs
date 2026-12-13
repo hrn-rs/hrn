@@ -79,7 +79,9 @@ impl DaemonBackend for RuntimeDaemonBackend {
         let chan = self.hub.channel(&session_id);
         Box::pin(async move {
             if store.get_session(&session_id)?.is_none() {
-                return Err(HrnError::Store(format!("unknown session `{session_id}`")));
+                return Err(HrnError::NotFound(format!(
+                    "unknown session `{session_id}`"
+                )));
             }
             let io = chan.build_turn_io(
                 &session_id,

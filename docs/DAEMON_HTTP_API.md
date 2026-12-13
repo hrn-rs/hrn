@@ -39,7 +39,7 @@ With a profile (`HRN_PROFILE=<name>` or `--profile <name>`) the directory is `<d
 ## Transport rules
 
 - Plain HTTP/1.1 on `127.0.0.1`. The `Host` header must be a loopback host, and any request carrying an `Origin` header is rejected with `403`. Browser pages cannot talk to the daemon directly.
-- JSON bodies in and out. Errors are `{"error": "<message>"}` with a 4xx/5xx status: `401` bad or missing token, `403` token for another tab/workspace, `400` invalid request or config error, `404` unknown tab/route, `409` transport switch conflict, `501` mux disabled on this daemon.
+- JSON bodies in and out. Errors are `{"error": "<message>", "code": "<kind>"}` with the status of that kind; see [Errors](#errors).
 - Unknown fields are ignored and every enum on the wire has an `unknown` fallback (`#[serde(other)]`), so a client built for protocol 1 keeps parsing payloads from a newer daemon. New fields are additive and optional.
 
 ## Authentication
@@ -67,7 +67,7 @@ Tab and hook tokens are rotated when a tab restarts or switches transport; reque
   "host_key": "SHA256:<hex>",
   "sessions": 0,
   "protocol_version": 1,
-  "capabilities": ["file_diff", "tool_duration", "tool_status", "pty_jsonl_transcript", "artifacts", "tab_events_sse", "context_window"]
+  "capabilities": ["file_diff", "tool_duration", "tool_status", "pty_jsonl_transcript", "artifacts", "tab_events_sse", "context_window", "mux_events_replay", "typed_errors"]
 }
 ```
 
@@ -83,7 +83,38 @@ Tab and hook tokens are rotated when a tab restarts or switches transport; reque
 | `artifacts` | Large payloads are spilled and served at `GET /v1/mux/tabs/{id}/artifacts/{artifact_id}`. |
 | `context_window` | `llm_call` and `turn_done` carry `context_window` (and `context_used`) when known. |
 
+| `mux_events_replay` | `GET /v1/mux/events` resumes from `after_seq` / `Last-Event-ID` and reports gaps as `event: resync`. |
+| `typed_errors` | Error bodies carry `code`, and statuses follow the table in [Errors](#errors). |
+
 `POST /v1/shutdown` (admin) stops the daemon. `hrn mux stop` uses it.
+
+## Errors
+
+Every error body is
+
+```json
+{"error": "not found: unknown tab `tab_9`", "code": "not_found"}
+```
+
+`error` is for people and may change; `code` is stable and is what a client should branch on. The status follows from the code, decided in one place (`ErrorKind` in `crates/edge/ipc/src/http_util.rs`), the same on every route:
+
+| `code` | Status | Meaning |
+| --- | --- | --- |
+| `bad_request` | `400` | Malformed JSON, invalid field, unsupported option for this tab or driver. |
+| `unauthorized` | `401` | Missing or wrong token. |
+| `forbidden` | `403` | Token of another tab or workspace, `Origin` header, view-only session. |
+| `not_found` | `404` | Unknown route, or the addressed workspace / tab / pane / subagent / artifact does not exist (or was closed while the request ran). |
+| `method_not_allowed` | `405` | Route exists, method does not. |
+| `conflict` | `409` | Another operation holds the entity: the tab is already restarting or switching transport, a `working` tab without `force`, a session already open in another tab. Retry later. |
+| `invalid_state` | `409` | The entity exists but its state forbids the call: the tab has exited, its ACP bridge is disconnected, it is owned by an external ACP host, it has no `cli_session_id` yet, it is not PTY-backed. Retrying will not help until the state changes. |
+| `payload_too_large` | `413` | Body over 2 MiB. |
+| `internal` | `500` | Daemon-side failure: storage (SQLite), I/O, provider. A storage failure is never reported as `404`. |
+| `not_implemented` | `501` | Mux route on a daemon started without mux. |
+
+The phone web API adds `unsupported_media_type` (`415`), `rate_limited` (`429`) and `unavailable` (`503`) from the same table.
+
+
+Daemons without `typed_errors` (0.1.0) send only `{"error": "..."}`, answer `500` for an exited tab, `404` for any storage failure, and `400` or `409` for the same restart conflict depending on the route. Treat a missing `code` as "unknown kind" and fall back to the status.
 
 ## Mux routes (admin token)
 
@@ -198,10 +229,25 @@ On the WebSocket the daemon first sends the current screen state as one binary f
 | --- | --- | --- |
 | `GET /config` | - | `MuxConfigDto` |
 | `PUT /config` or `POST /config` | `MuxConfigDto` | saved `MuxConfigDto` |
-| `GET /events` | - | SSE `event: mux`, `MuxEventEnvelope` |
+| `GET /events` | optional `?after_seq=N` or `Last-Event-ID` | SSE `event: mux` (`MuxEventEnvelope`) and `event: resync` |
 | `GET /acp/bridge` | WebSocket upgrade | `hrn acp` bridge (Zed) |
 
-`MuxEventEnvelope` is `{"seq", "timestamp_ms", "event"}` where `event.type` is one of `workspace_created`, `workspace_updated`, `workspace_closed`, `tab_created`, `tab_updated`, `tab_closed`, `subagent_updated`, `chat_message`, `hook_received`, `config_updated`. The global bus has no replay; after reconnecting, re-read `GET /v1/mux/tabs`.
+`MuxEventEnvelope` is `{"seq", "timestamp_ms", "event"}` where `event.type` is one of `workspace_created`, `workspace_updated`, `workspace_closed`, `tab_created`, `tab_updated`, `tab_closed`, `subagent_updated`, `chat_message`, `hook_received`, `config_updated`. Each frame's SSE `id:` is its `seq`.
+
+Resuming the global bus (capability `mux_events_replay`):
+
+- `seq` rises by one per event. A daemon run starts numbering at its boot time in Unix milliseconds, so seqs keep rising across restarts and a cursor from an earlier run is never mistaken for one of this run.
+- The daemon keeps the newest 1024 envelopes in memory. Reconnect with `?after_seq=N` or `Last-Event-ID: N` (the query wins); the daemon replays the retained envelopes with `seq > N`, then goes live without gaps or duplicates. `0` or no cursor means live only.
+- When it cannot honour the cursor (older than the window, newer than the last seq, or from another run), or when a slow reader overflowed the live channel, it sends
+
+  ```
+  event: resync
+  data: {"reason": "cursor_unknown" | "lagged", "missed": 36?, "latest_seq": 1765000000123?}
+  ```
+
+  and keeps streaming live events. The client re-reads `GET /v1/mux/workspaces` and `GET /v1/mux/tabs` and carries on with the stream. Clients that predate it ignore the unknown event name; its `data` does not parse as a `MuxEventEnvelope`.
+
+Without the capability (0.1.0) the bus has no replay and a dropped frame shows only as a `: lagged <n> events` comment; re-read `GET /v1/mux/tabs` after every reconnect.
 
 ## `TabDto`
 

@@ -175,7 +175,9 @@ impl SessionStore for MemStore {
                 meta.title_source = Some(source);
                 Ok(())
             }
-            None => Err(HrnError::Store(format!("unknown session `{session_id}`"))),
+            None => Err(HrnError::NotFound(format!(
+                "unknown session `{session_id}`"
+            ))),
         }
     }
 
@@ -261,7 +263,9 @@ impl SessionStore for MemStore {
                 meta.pinned = pinned;
                 Ok(())
             }
-            None => Err(HrnError::Store(format!("unknown session `{session_id}`"))),
+            None => Err(HrnError::NotFound(format!(
+                "unknown session `{session_id}`"
+            ))),
         }
     }
 

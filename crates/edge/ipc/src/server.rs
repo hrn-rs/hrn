@@ -302,6 +302,7 @@ async fn route_daemon_v1(
                         keepalive: None,
                         shutdown_rx: Some(state.shutdown_rx.clone()),
                         profile: PROFILE,
+                        resync_on_lag: false,
                     },
                 ),
                 Err(err) => err_to_response(PROFILE, &err),

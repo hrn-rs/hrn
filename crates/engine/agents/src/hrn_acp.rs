@@ -558,7 +558,7 @@ impl AgentSession for HrnAcpSession {
         Box::pin(async move {
             let pending = lock_unpoisoned(&inner.pending_permissions)
                 .remove(&id)
-                .ok_or_else(|| HrnError::Store(format!("no pending approval `{id}`")))?;
+                .ok_or_else(|| HrnError::NotFound(format!("no pending approval `{id}`")))?;
             inner.client.respond_ok(
                 pending.rpc_id,
                 acp_permission_response(&decision, &pending.options),
@@ -586,7 +586,7 @@ impl AgentSession for HrnAcpSession {
         Box::pin(async move {
             let rpc_id = lock_unpoisoned(&inner.pending_asks)
                 .remove(&id)
-                .ok_or_else(|| HrnError::Store(format!("no pending ask `{id}`")))?;
+                .ok_or_else(|| HrnError::NotFound(format!("no pending ask `{id}`")))?;
             let answered = answers.is_some();
             let payload = match answers {
                 Some(sub) => json!({ "submission": sub }),
