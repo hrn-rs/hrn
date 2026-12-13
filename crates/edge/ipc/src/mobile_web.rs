@@ -1,9 +1,10 @@
 //! Opt-in Mobile Pocket Supervision HTTP/1.1 + SSE (+ WebSocket upgrade) server.
 //!
-//! Unlike the loopback-only [`crate::DaemonServer`], [`MobileWebServer`] explicitly permits
-//! binding to `0.0.0.0`, Tailscale, or LAN interfaces when started by `hrn remote pair` /
-//! `hrn remote web` / `/remote`. Access is gated by single-use 256-bit pairing codes exchanged
-//! for constant-time-verified bearer session tokens with explicit `view` vs `control` RBAC.
+//! Unlike the loopback-only [`crate::DaemonServer`], [`MobileWebServer`] may bind `0.0.0.0`,
+//! Tailscale or LAN interfaces. It is started by the daemon's `[remote]` listener and
+//! `hrn remote pair` (mux tabs, `/api/mux/*`) and by `/remote` in the TUI (one live session,
+//! `/api/sessions/*`). Access is gated by single-use 256-bit pairing codes exchanged for
+//! constant-time-verified bearer session tokens with explicit `view` vs `control` RBAC.
 
 use crate::http_util::{
     HeaderProfile, RespBody, SseOptions, err_to_response, extract_bearer, json_error, json_ok,

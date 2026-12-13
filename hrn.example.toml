@@ -310,3 +310,13 @@ codex = ["opus", "flash"]
 # cwd = "/path/to/my-project"
 # # subdirector_driver = "claude"
 # # subdirector_model = "sonnet"
+
+# ── Phone remote ─────────────────────────────────────────────────────────────
+# Opt-in daemon listener for the mobile PWA (also set from hrn-desk > Remote).
+# [remote]
+# enabled = false
+# bind = "tailscale"                 # loopback | tailscale | lan | all | <ip>
+# port = 0                           # 0 = pick one on first start, then keep it
+# public_url = ""                    # https:// base for the QR (tunnel, Funnel)
+# pair_ttl_secs = 300
+# default_role = "control"           # control | view

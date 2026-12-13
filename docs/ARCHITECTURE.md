@@ -101,7 +101,7 @@ The full event list and payloads are in [DAEMON_HTTP_API.md](DAEMON_HTTP_API.md#
 
 - `hrn` (bare) and `hrn mux`: the terminal client. Structured tabs appear there as a read-only virtual pane with a text mirror of the events.
 - [hrn-desk](https://github.com/hrn-rs/hrn-desk): the desktop client built on [gpui-hrn](https://github.com/hrn-rs/gpui-hrn). It renders the typed event stream (tool cards, diffs, approvals, todos, context usage) and talks to the daemon only over the HTTP API, discovering it through `run.json`.
-- `hrn remote pair`: the mobile PWA, served by `hrn-edge-ipc`.
+- Phone PWA, served by `hrn-edge-ipc`: the daemon's opt-in `[remote]` listener (managed from hrn-desk through `/v1/remote/*`), `hrn remote pair` for the same tabs behind a reverse proxy on a Unix socket, and `/remote` in `hrn chat` to mirror one live session.
 
 ## Status against the spec
 

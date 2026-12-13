@@ -401,6 +401,15 @@ Hook ingestion (hook token), used by `hrn hook-sink`:
 
 - `POST /api/hooks/{tab_id}` and `POST /api/hooks/{tab_id}/{sub_id}` with `{"driver", "event", "payload"}`.
 
+## Phone remote (admin token)
+
+The daemon can bind a second, opt-in listener for the phone PWA (`[remote]` in `config.toml`). These loopback routes manage it; the phone listener itself never serves `/v1/*`.
+
+- `GET /v1/remote`: status (`config`, `bound`, `candidates`, `devices_active`, `warning`, `error`).
+- `PUT /v1/remote/config` with `{"enabled", "bind", "port", "public_url", "pair_ttl_secs", "default_role"}`: apply and persist; `bind` is `loopback`, `tailscale`, `lan`, `all` or an IP.
+- `POST /v1/remote/pairings` with optional `{"role", "ttl_secs"}`: mint a single-use code; `201` with `url`, `alt_urls`, `deep_link`, `expires_ms`, `role`, `qr`.
+- `GET /v1/remote/devices`, `POST /v1/remote/devices/revoke-all`, `POST /v1/remote/devices/{id}/revoke`.
+
 ## Native sessions
 
 `/v1/sessions/*` serves `hrn` NativeLoop sessions (used by `hrn attach` and `hrn remote`): `GET /v1/sessions`, `POST /v1/sessions`, `GET /v1/sessions/{id}/events` (SSE `event: agent`), and `POST /v1/sessions/{id}/{turns|steer|interrupt|approve|restore}`. It is separate from the mux tab model.

@@ -161,7 +161,7 @@ Environment overrides: `HRN_CLAUDE_BIN`, `HRN_CODEX_BIN`, `HRN_AGY_BIN`, `HRN_SH
 - **TUI:** inline (no alternate screen), with themes, keybindings, image paste, a session tree (`/tree`, `/fork`), `/plan`, `/btw` side questions, steering mid-turn, `/advisor` reviews, `ask` forms, hashline `edit`, `check`, and background jobs.
 - **Discovery:** agents, `skills/*/SKILL.md`, rules, slash commands, hooks, custom tools, `models.yml` and `mcp.json` from `~/.harness/`, `.harness/` and the `.claude/`, `.codex/`, `.agents/`, `.cursor/` directories.
 - **MCP:** client with cached discovery and deferred loading (`tool_search`); `hrn mcp serve` runs `hrn` as a stdio MCP server.
-- **Git and remote:** `hrn git` (fullscreen workbench), `hrn commit` (commit only this session's edits), `hrn worktree`, `hrn remote` (SSH-tunneled daemons, `hrn remote pair` for the mobile PWA).
+- **Git and remote:** `hrn git` (fullscreen workbench), `hrn commit` (commit only this session's edits), `hrn worktree`, `hrn remote` (SSH-tunneled daemons). Phones pair with the daemon's opt-in `[remote]` listener (QR from hrn-desk) or with `hrn remote pair` behind a reverse proxy; `/remote` mirrors a single `hrn chat` session.
 
 ## Architecture
 
