@@ -9,7 +9,8 @@ mod words;
 pub use subshell::extract_subshell_commands;
 pub use words::{
     is_excluded_compound_builtin, normalize_command_word, normalize_segment_words, pattern_matches,
-    shell_words, skip_command_wrappers, strip_bin_prefix, unwrap_segment_command,
+    shell_words, shell_words_quoted, skip_command_wrappers, strip_bin_prefix,
+    unwrap_segment_command,
 };
 
 /// Shell separator immediately preceding a [`CommandSegment`].

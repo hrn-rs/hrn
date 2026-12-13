@@ -5,10 +5,21 @@ use super::{QuoteState, collapse_whitespace, skip_ws};
 /// Quote-aware shell word splitter supporting `'...'`, `$'...'`, `"..."`, and `\` escapes.
 #[must_use]
 pub fn shell_words(segment: &str) -> Vec<String> {
+    shell_words_quoted(segment)
+        .into_iter()
+        .map(|(word, _)| word)
+        .collect()
+}
+
+/// [`shell_words`] that also reports, per word, whether any part of it was quoted or escaped,
+/// so a decoded `>` or `;` can be told apart from a real shell operator.
+#[must_use]
+pub fn shell_words_quoted(segment: &str) -> Vec<(String, bool)> {
     let chars: Vec<char> = segment.chars().collect();
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut has_token = false;
+    let mut quoted = false;
     let mut quote = QuoteState::None;
     let mut i = 0usize;
 
@@ -60,6 +71,7 @@ pub fn shell_words(segment: &str) -> Vec<String> {
                     } else if let Some(&esc) = chars.get(i + 1) {
                         cur.push(esc);
                         has_token = true;
+                        quoted = true;
                         i += 2;
                     } else {
                         cur.push('\\');
@@ -69,19 +81,23 @@ pub fn shell_words(segment: &str) -> Vec<String> {
                 } else if ch == '$' && chars.get(i + 1) == Some(&'\'') {
                     quote = QuoteState::AnsiSingle;
                     has_token = true;
+                    quoted = true;
                     i += 2;
                 } else if ch == '\'' {
                     quote = QuoteState::Single;
                     has_token = true;
+                    quoted = true;
                     i += 1;
                 } else if ch == '"' {
                     quote = QuoteState::Double;
                     has_token = true;
+                    quoted = true;
                     i += 1;
                 } else if ch.is_ascii_whitespace() {
                     if has_token {
-                        out.push(std::mem::take(&mut cur));
+                        out.push((std::mem::take(&mut cur), quoted));
                         has_token = false;
+                        quoted = false;
                     }
                     i += 1;
                 } else {
@@ -93,7 +109,7 @@ pub fn shell_words(segment: &str) -> Vec<String> {
         }
     }
     if has_token {
-        out.push(cur);
+        out.push((cur, quoted));
     }
     out
 }

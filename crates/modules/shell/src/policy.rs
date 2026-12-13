@@ -3,8 +3,7 @@
 
 use hrn_edge_tools::command_policy::{
     CommandPolicy, CommandVerdict, SegmentSep, evaluate, extract_subshell_commands,
-    normalize_command_word, normalize_segment_words, peel_env_prefixes, shell_words,
-    skip_command_wrappers, split_segments, unwrap_segment_command,
+    peel_env_prefixes, shell_words, shell_words_quoted, skip_command_wrappers, split_segments,
 };
 use hrn_edge_tools::notify::OutputRegex;
 use hrn_kernel::serde::Deserialize;
@@ -16,11 +15,41 @@ use std::sync::OnceLock;
 /// `Layer::Module`'s zero-external-dep invariant).
 const CRITICAL_TOML: &str = include_str!("../data/bash-critical.toml");
 
+/// What a critical rule's pattern is tested against; see the header of `data/bash-critical.toml`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RuleScope {
+    Command,
+    Pipe,
+    Raw,
+}
+
 /// One parsed rule from `data/bash-critical.toml`.
 pub(crate) struct CriticalRule {
     pub id: String,
     pub reason: String,
+    scope: RuleScope,
     regex: OutputRegex,
+    pipe_to: Option<OutputRegex>,
+}
+
+impl CriticalRule {
+    fn matches(&self, scan: &CriticalScan) -> bool {
+        let hit = |re: &OutputRegex, text: &str| re.is_match(text).unwrap_or(false);
+        match self.scope {
+            RuleScope::Raw => scan.raw.iter().any(|text| hit(&self.regex, text)),
+            RuleScope::Command => scan.commands.iter().any(|text| hit(&self.regex, text)),
+            RuleScope::Pipe => {
+                let Some(to) = &self.pipe_to else {
+                    return false;
+                };
+                scan.pipelines.iter().any(|cmds| {
+                    cmds.iter()
+                        .position(|text| hit(&self.regex, text))
+                        .is_some_and(|from| cmds.iter().skip(from + 1).any(|text| hit(to, text)))
+                })
+            }
+        }
+    }
 }
 
 static CRITICAL_RULES: OnceLock<Vec<CriticalRule>> = OnceLock::new();
@@ -31,31 +60,50 @@ fn critical_rules() -> &'static [CriticalRule] {
         .as_slice()
 }
 
-/// Zero-dependency parser for `[[rule]]` rows with `id`, `pattern`, and `reason`.
+#[derive(Default)]
+struct RawRule {
+    id: Option<String>,
+    pattern: Option<String>,
+    reason: Option<String>,
+    scope: Option<String>,
+    pipe_to: Option<String>,
+}
+
+impl RawRule {
+    fn build(self) -> Option<CriticalRule> {
+        let scope = match self.scope.as_deref() {
+            None | Some("command") => RuleScope::Command,
+            Some("pipe") => RuleScope::Pipe,
+            Some("raw") => RuleScope::Raw,
+            Some(_) => return None,
+        };
+        let pipe_to = match self.pipe_to {
+            Some(pat) => Some(OutputRegex::per_line(&pat, "bash-critical").ok()?),
+            None if scope == RuleScope::Pipe => return None,
+            None => None,
+        };
+        Some(CriticalRule {
+            id: self.id?,
+            reason: self.reason?,
+            scope,
+            regex: OutputRegex::per_line(&self.pattern?, "bash-critical").ok()?,
+            pipe_to,
+        })
+    }
+}
+
+/// Zero-dependency parser for `[[rule]]` rows with `id`, `pattern`, `reason`, and the optional
+/// `scope` / `pipe_to`.
 fn parse_critical_rules(raw: &str) -> Vec<CriticalRule> {
     let mut out = Vec::new();
-    let (mut id, mut pattern, mut reason) = (None, None, None);
-    let flush = |out: &mut Vec<CriticalRule>,
-                 id: &mut Option<String>,
-                 pat: &mut Option<String>,
-                 rsn: &mut Option<String>| {
-        if let (Some(id), Some(pat), Some(rsn)) = (id.take(), pat.take(), rsn.take())
-            && let Ok(regex) = OutputRegex::per_line(&pat, "bash-critical")
-        {
-            out.push(CriticalRule {
-                id,
-                reason: rsn,
-                regex,
-            });
-        }
-    };
+    let mut cur = RawRule::default();
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         if trimmed == "[[rule]]" {
-            flush(&mut out, &mut id, &mut pattern, &mut reason);
+            out.extend(std::mem::take(&mut cur).build());
             continue;
         }
         let Some((key, val)) = trimmed.split_once('=') else {
@@ -65,13 +113,15 @@ fn parse_critical_rules(raw: &str) -> Vec<CriticalRule> {
             continue;
         };
         match key.trim() {
-            "id" => id = Some(parsed),
-            "pattern" => pattern = Some(parsed),
-            "reason" => reason = Some(parsed),
+            "id" => cur.id = Some(parsed),
+            "pattern" => cur.pattern = Some(parsed),
+            "reason" => cur.reason = Some(parsed),
+            "scope" => cur.scope = Some(parsed),
+            "pipe_to" => cur.pipe_to = Some(parsed),
             _ => {}
         }
     }
-    flush(&mut out, &mut id, &mut pattern, &mut reason);
+    out.extend(cur.build());
     out
 }
 
@@ -104,99 +154,165 @@ fn parse_toml_string(raw: &str) -> Option<String> {
     None
 }
 
-/// First critical rule matching `command` (checking raw text, line-continuation-collapsed text,
-/// fully unquoted/wrapper-unwrapped segments, and recursively extracted `( ... )` / `{ ... ; }` /
-/// `$(...)` / backtick subshells).
+/// Everything one command line expands to for critical-rule matching.
+#[derive(Default)]
+struct CriticalScan {
+    raw: Vec<String>,
+    commands: Vec<String>,
+    pipelines: Vec<Vec<String>>,
+}
+
+/// First critical rule matching `command`. Command-scoped rules see each simple command from its
+/// real command word on (after wrappers), including commands nested in `( ... )`, `{ ... ; }`,
+/// `$(...)`, backticks, and `bash -c` / `cmd /c` / `powershell -Command` scripts; text inside
+/// quoted arguments never counts as a command.
 #[must_use]
 pub(crate) fn match_critical(command: &str) -> Option<&'static CriticalRule> {
-    let mut candidates = Vec::new();
-    collect_critical_candidates(command, 0, &mut candidates);
-    critical_rules().iter().find(|rule| {
-        candidates
-            .iter()
-            .any(|cand| rule.regex.is_match(cand).unwrap_or(false))
-    })
+    let mut scan = CriticalScan::default();
+    scan_command(command, 0, &mut scan);
+    critical_rules().iter().find(|rule| rule.matches(&scan))
 }
 
 const MAX_CRITICAL_DEPTH: usize = 8;
 
-fn collect_critical_candidates(command: &str, depth: usize, out: &mut Vec<String>) {
-    push_candidate(out, command);
-    let raw_single = command.replace("\\\r\n", "").replace("\\\n", "");
-    push_candidate(out, &raw_single);
-    if depth < MAX_CRITICAL_DEPTH {
-        for sub in extract_subshell_commands(&raw_single) {
-            if sub != raw_single.trim() {
-                collect_critical_candidates(&sub, depth + 1, out);
-            }
+fn scan_command(command: &str, depth: usize, scan: &mut CriticalScan) {
+    push_unique(&mut scan.raw, command);
+    let single = command.replace("\\\r\n", "").replace("\\\n", "");
+    push_unique(&mut scan.raw, &single);
+    if depth >= MAX_CRITICAL_DEPTH {
+        return;
+    }
+    for sub in extract_subshell_commands(&single) {
+        if sub != single.trim() {
+            scan_command(&sub, depth + 1, scan);
         }
     }
 
-    let segments = split_segments(command);
-    let mut joined_norm = String::new();
-    let mut joined_unwrapped = String::new();
-    for (idx, seg) in segments.iter().enumerate() {
-        let (_, bare) = peel_env_prefixes(&seg.text);
-        let word_norm = collapse_slashes(&normalize_command_word(&bare));
-        let full_norm = collapse_slashes(&normalize_segment_words(&bare));
-        let unwrapped = unwrap_segment_command(&bare).map(|u| collapse_slashes(&u));
-        if idx > 0 {
-            let sep = match seg.sep_before {
-                Some(SegmentSep::Pipe) => " | ",
-                Some(SegmentSep::And) => " && ",
-                Some(SegmentSep::Or) => " || ",
-                Some(SegmentSep::Bg) => " & ",
-                Some(SegmentSep::Semi | SegmentSep::Newline) | None => " ; ",
-            };
-            joined_norm.push_str(sep);
-            joined_unwrapped.push_str(sep);
+    let mut pipeline: Vec<String> = Vec::new();
+    for seg in split_segments(&single) {
+        if seg.sep_before != Some(SegmentSep::Pipe) && !pipeline.is_empty() {
+            scan.pipelines.push(std::mem::take(&mut pipeline));
         }
-        joined_norm.push_str(&full_norm);
-        joined_unwrapped.push_str(unwrapped.as_deref().unwrap_or(&full_norm));
-
-        push_candidate(out, &word_norm);
-        push_candidate(out, &full_norm);
-        if let Some(u) = &unwrapped {
-            push_candidate(out, u);
-        }
-        if depth < MAX_CRITICAL_DEPTH {
-            for sub in extract_subshell_commands(&seg.text) {
-                if sub != seg.text.trim() {
-                    collect_critical_candidates(&sub, depth + 1, out);
-                }
+        for sub in extract_subshell_commands(&seg.text) {
+            if sub != seg.text.trim() {
+                scan_command(&sub, depth + 1, scan);
             }
         }
+        let Some(argv) = command_argv(&seg.text) else {
+            continue;
+        };
+        let rendered = render_argv(&argv);
+        push_unique(&mut scan.commands, &rendered);
+        pipeline.push(rendered);
+        if let Some(script) = launcher_script(&argv) {
+            scan_command(&script, depth + 1, scan);
+        }
     }
-    push_candidate(out, &joined_norm);
-    push_candidate(out, &joined_unwrapped);
+    if !pipeline.is_empty() {
+        scan.pipelines.push(pipeline);
+    }
 }
 
-fn push_candidate(out: &mut Vec<String>, cand: &str) {
-    let trimmed = cand.trim();
+fn push_unique(out: &mut Vec<String>, text: &str) {
+    let trimmed = text.trim();
     if !trimmed.is_empty() && !out.iter().any(|s| s == trimmed) {
         out.push(trimmed.to_owned());
     }
 }
 
-fn collapse_slashes(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0usize;
-    while let Some(&ch) = chars.get(i) {
-        if ch == '/'
-            && chars.get(i + 1) == Some(&'/')
-            && i.checked_sub(1).and_then(|j| chars.get(j)) != Some(&':')
-        {
-            out.push('/');
-            while chars.get(i) == Some(&'/') {
-                i += 1;
-            }
-            continue;
+/// Words of one segment from the real command word on, with `KEY=VAL` prefixes, wrapper
+/// commands, and `exec` removed. Each word carries whether it was quoted or escaped.
+fn command_argv(segment: &str) -> Option<Vec<(String, bool)>> {
+    let (_, bare) = peel_env_prefixes(segment);
+    let words = shell_words_quoted(&bare);
+    let plain: Vec<String> = words.iter().map(|(w, _)| w.clone()).collect();
+    let mut idx = skip_command_wrappers(&plain);
+    while plain.get(idx).is_some_and(|w| command_name(w) == "exec") {
+        idx += 1;
+        while let Some(flag) = plain.get(idx).filter(|w| w.starts_with('-')) {
+            idx += if flag == "-a" { 2 } else { 1 };
         }
-        out.push(ch);
-        i += 1;
+        idx += skip_command_wrappers(plain.get(idx..).unwrap_or_default());
+    }
+    let argv = words.get(idx..)?;
+    (!argv.is_empty()).then(|| argv.to_vec())
+}
+
+/// File name of a command word without directory or `.exe` / `.com` suffix.
+fn command_name(word: &str) -> &str {
+    let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    match base.rsplit_once('.') {
+        Some((stem, ext))
+            if !stem.is_empty()
+                && (ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("com")) =>
+        {
+            stem
+        }
+        _ => base,
+    }
+}
+
+fn render_argv(argv: &[(String, bool)]) -> String {
+    let mut out = String::new();
+    for (i, (word, quoted)) in argv.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let word = if i == 0 {
+            command_name(word)
+        } else {
+            word.as_str()
+        };
+        let special = |c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '<' | '>');
+        if *quoted && word.contains(special) {
+            out.push('\'');
+            out.extend(word.chars().map(|c| if special(c) { '_' } else { c }));
+            out.push('\'');
+        } else {
+            out.push_str(word);
+        }
     }
     out
+}
+
+/// Script text handed to a nested interpreter: `sh -c SCRIPT`, `cmd /c ...`, or
+/// `powershell -Command ...`.
+fn launcher_script(argv: &[(String, bool)]) -> Option<String> {
+    let name = command_name(&argv.first()?.0).to_ascii_lowercase();
+    let rest = argv.get(1..).unwrap_or_default();
+    let rest_from = |i: usize| {
+        rest.get(i..)
+            .unwrap_or_default()
+            .iter()
+            .map(|(w, _)| w.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    match name.as_str() {
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "mksh" => {
+            let c_at = rest
+                .iter()
+                .position(|(w, _)| w.starts_with('-') && !w.starts_with("--") && w.contains('c'))?;
+            rest.iter()
+                .skip(c_at + 1)
+                .find(|(w, _)| !w.starts_with('-'))
+                .map(|(w, _)| w.clone())
+        }
+        "cmd" => {
+            let at = rest
+                .iter()
+                .position(|(w, _)| w.eq_ignore_ascii_case("/c") || w.eq_ignore_ascii_case("/k"))?;
+            Some(rest_from(at + 1))
+        }
+        "powershell" | "pwsh" => {
+            let at = rest.iter().position(|(w, _)| {
+                let lower = w.to_ascii_lowercase();
+                lower.len() >= 2 && "-command".starts_with(&lower)
+            })?;
+            Some(rest_from(at + 1))
+        }
+        _ => None,
+    }
 }
 
 /// Compute the [`ToolApproval`] descriptor for one `bash` invocation by combining `[shell] patterns`
