@@ -41,14 +41,14 @@ use hrn_edge_ipc::auth::{ct_eq, now_unix_ms};
 use hrn_edge_ipc::{
     AcpBridgeAttachment, AcpBridgeEvent, AcpBridgeRegister, AcpDaemonMessage, AgentDriverKind,
     ChatTurnEntry, CreateTabRequest, CreateWorkspaceRequest, DiagnosticSeverity, HookIngestBody,
-    MAX_WAIT_TIMEOUT_SECS, MuxBackend, MuxConfigDto, MuxEvent, MuxEventEnvelope, MuxPtyAttachment,
-    PaneSnapshotDto, PruneTabsResponse, PtyInputRequest, RestartTabFailure, RestartTabRequest,
-    RestartTabsRequest, RestartTabsResponse, SavedWorkspaceDto, SendPromptRequest,
-    StructuredProtocol, SubBatchRequest, SubResultDto, SubSpawnRequest, SubWaitRequest,
-    SubagentPaneDto, SubagentStatus, SubagentTier, SwitchTransportRequest, TabApproveRequest,
-    TabAskAnswerRequest, TabAttention, TabDto, TabEvent, TabEventEnvelope, TabEventsAttachment,
-    TabRole, TabSessionActionRequest, TabStatus, TabTransport, WaitTabsRequest, WaitTabsResponse,
-    WorkspaceDto, generate_token,
+    MAX_WAIT_TIMEOUT_SECS, MUX_EVENT_RETAINED, MuxBackend, MuxConfigDto, MuxEvent,
+    MuxEventEnvelope, MuxEventLog, MuxEventsAttachment, MuxPtyAttachment, PaneSnapshotDto,
+    PruneTabsResponse, PtyInputRequest, RestartTabFailure, RestartTabRequest, RestartTabsRequest,
+    RestartTabsResponse, SavedWorkspaceDto, SendPromptRequest, StructuredProtocol, SubBatchRequest,
+    SubResultDto, SubSpawnRequest, SubWaitRequest, SubagentPaneDto, SubagentStatus, SubagentTier,
+    SwitchTransportRequest, TabApproveRequest, TabAskAnswerRequest, TabAttention, TabDto, TabEvent,
+    TabEventEnvelope, TabEventsAttachment, TabRole, TabSessionActionRequest, TabStatus,
+    TabTransport, WaitTabsRequest, WaitTabsResponse, WorkspaceDto, generate_token,
 };
 use hrn_edge_proc::{ProcessJob, PtyPane, VirtualPane, remove_worktree};
 use hrn_edge_rt::lock_unpoisoned;
@@ -480,8 +480,7 @@ pub struct MuxManager {
     event_store: Option<Arc<TabEventStore>>,
     fallback_event_seq: AtomicU64,
     structured_worker_seq: AtomicU64,
-    events_tx: broadcast::Sender<MuxEventEnvelope>,
-    event_seq: AtomicU64,
+    mux_events: MuxEventLog,
     sub_notify: Arc<Notify>,
     tab_notify: Arc<Notify>,
     inbox_notify: Arc<Notify>,
@@ -518,7 +517,6 @@ impl MuxManager {
             let saved = load_persisted_sessions(&data_dir);
             seed_history_from_persisted(&mut initial_state, &saved);
         }
-        let (events_tx, _) = broadcast::channel(MUX_EVENT_CAPACITY);
         let boot_epoch = generate_token()
             .ok()
             .and_then(|t| t.get(..4).map(str::to_owned))
@@ -547,8 +545,8 @@ impl MuxManager {
             event_store,
             fallback_event_seq: AtomicU64::new(1),
             structured_worker_seq: AtomicU64::new(1),
-            events_tx,
-            event_seq: AtomicU64::new(1),
+            // Starting at the boot time keeps seqs rising across daemon restarts.
+            mux_events: MuxEventLog::new(now_unix_ms(), MUX_EVENT_RETAINED, MUX_EVENT_CAPACITY),
             sub_notify: Arc::new(Notify::new()),
             tab_notify: Arc::new(Notify::new()),
             inbox_notify: Arc::new(Notify::new()),
@@ -1220,16 +1218,11 @@ impl MuxManager {
 
     /// Subscribe to the live broadcast stream of [`MuxEventEnvelope`] updates.
     pub fn subscribe_events(&self) -> broadcast::Receiver<MuxEventEnvelope> {
-        self.events_tx.subscribe()
+        self.mux_events.subscribe()
     }
 
     fn emit(&self, event: MuxEvent) {
-        let seq = self.event_seq.fetch_add(1, Ordering::Relaxed);
-        let _ = self.events_tx.send(MuxEventEnvelope {
-            seq,
-            timestamp_ms: now_unix_ms(),
-            event,
-        });
+        self.mux_events.emit(event, now_unix_ms());
     }
 
     /// Gracefully close every active tab in parallel and terminate all `ProcessJob`s during daemon
@@ -1325,7 +1318,7 @@ impl MuxManager {
                 .workspaces
                 .get(workspace_id)
                 .map(|entry| PathBuf::from(&entry.dto.cwd))
-                .ok_or_else(|| HrnError::Store(format!("unknown workspace `{workspace_id}`")))?
+                .ok_or_else(|| HrnError::NotFound(format!("unknown workspace `{workspace_id}`")))?
         };
         let git_branch = detect_git_branch(&cwd);
         let updated = {
@@ -1333,7 +1326,7 @@ impl MuxManager {
             let entry = guard
                 .workspaces
                 .get_mut(workspace_id)
-                .ok_or_else(|| HrnError::Store(format!("unknown workspace `{workspace_id}`")))?;
+                .ok_or_else(|| HrnError::NotFound(format!("unknown workspace `{workspace_id}`")))?;
             entry.dto.name = trimmed;
             entry.dto.git_branch = git_branch;
             entry.dto.updated_at_ms = now_unix_ms();
@@ -1351,7 +1344,7 @@ impl MuxManager {
         let tab_ids: Vec<String> = {
             let guard = lock_unpoisoned(&self.state);
             if !guard.workspaces.contains_key(&workspace_id) {
-                return Err(HrnError::Store(format!(
+                return Err(HrnError::NotFound(format!(
                     "unknown workspace `{workspace_id}`"
                 )));
             }
@@ -1392,7 +1385,7 @@ impl MuxManager {
             let tab = guard
                 .tabs
                 .get_mut(tab_id)
-                .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
+                .ok_or_else(|| HrnError::NotFound(format!("unknown tab `{tab_id}`")))?;
             tab.dto.title = trimmed;
             tab.dto.updated_at_ms = now_unix_ms();
             tab.snapshot_dto()
@@ -1419,7 +1412,7 @@ impl MuxManager {
         let entry = guard
             .workspaces
             .get(ws_id)
-            .ok_or_else(|| HrnError::Store(format!("unknown workspace `{ws_id}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown workspace `{ws_id}`")))?;
         Ok(Some(WorkspaceBinding {
             id: entry.dto.id.clone(),
             name: entry.dto.name.clone(),
@@ -1592,7 +1585,7 @@ impl MuxManager {
         let tab = guard
             .tabs
             .get(observer)
-            .ok_or_else(|| HrnError::Store(format!("unknown notify tab `{observer}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown notify tab `{observer}`")))?;
         let role = tab.dto.effective_role();
         if let Some(ws_id) = scope_workspace {
             if role != TabRole::Subdirector || tab.dto.workspace_id.as_deref() != Some(ws_id) {
@@ -2250,10 +2243,12 @@ impl MuxManager {
             let tab = guard
                 .tabs
                 .get_mut(&tab_id)
-                .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
+                .ok_or_else(|| HrnError::NotFound(format!("unknown tab `{tab_id}`")))?;
             if !tab.backing.is_alive() {
                 tab.initial_prompt_pending = false;
-                return Err(HrnError::Io(format!("tab `{tab_id}` has already exited")));
+                return Err(HrnError::InvalidState(format!(
+                    "tab `{tab_id}` has already exited"
+                )));
             }
             if let Some(rt) = tab.backing.as_structured()
                 && let Some(cid) = req.client_msg_id.as_deref()
@@ -2345,7 +2340,7 @@ impl MuxManager {
                         self.emit(MuxEvent::TabUpdated { tab });
                         self.tab_notify.notify_waiters();
                     }
-                    return Err(HrnError::Io(format!(
+                    return Err(HrnError::InvalidState(format!(
                         "ACP bridge for tab `{tab_id}` is disconnected"
                     )));
                 }
@@ -2388,11 +2383,11 @@ impl MuxManager {
         let (removed, enqueued_notice) = {
             let mut guard = lock_unpoisoned(&self.state);
             if !guard.tabs.contains_key(&tab_id) {
-                return Err(HrnError::Store(format!("unknown tab `{tab_id}`")));
+                return Err(HrnError::NotFound(format!("unknown tab `{tab_id}`")));
             }
             record_tab_history_locked(&mut guard, &tab_id, true);
             let Some(mut tab) = guard.tabs.remove(&tab_id) else {
-                return Err(HrnError::Store(format!("unknown tab `{tab_id}`")));
+                return Err(HrnError::NotFound(format!("unknown tab `{tab_id}`")));
             };
             let enqueued =
                 notify_watchers_on_close_locked(&mut guard, &tab, &reason, notify_enabled);
@@ -2661,7 +2656,7 @@ impl MuxManager {
                 let _ = orphan_job.terminate();
                 let _ = orphan_pane.kill();
                 drop(orphan_guards);
-                Err(HrnError::Store(format!(
+                Err(HrnError::NotFound(format!(
                     "tab `{}` was closed while restarting",
                     spec.tab_id
                 )))
@@ -2676,7 +2671,7 @@ impl MuxManager {
     fn prepare_tab_restart(&self, tab_id: &str) -> Result<PreparedTabRestart> {
         let mut guard = lock_unpoisoned(&self.state);
         if guard.restarting_tabs.contains(tab_id) {
-            return Err(HrnError::Config(format!(
+            return Err(HrnError::Conflict(format!(
                 "tab `{tab_id}` is already restarting"
             )));
         }
@@ -2684,7 +2679,7 @@ impl MuxManager {
             let tab = guard
                 .tabs
                 .get(tab_id)
-                .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
+                .ok_or_else(|| HrnError::NotFound(format!("unknown tab `{tab_id}`")))?;
             if tab.backing.is_acp() {
                 let hint = tab.dto.cli_session_id.as_deref().map_or_else(
                     || format!("hrn mux new --driver {}", tab.dto.driver.as_str()),
@@ -2695,7 +2690,7 @@ impl MuxManager {
                         )
                     },
                 );
-                return Err(HrnError::Config(format!(
+                return Err(HrnError::InvalidState(format!(
                     "tab `{tab_id}` is managed by an external ACP host and cannot be restarted in place; \
                      close it in the IDE or resume in TUI via `{hint}`"
                 )));
@@ -2704,7 +2699,7 @@ impl MuxManager {
             // tab `exit_watcher` is the event loop, and the guard that clears the flag only
             // exists once this function returns `Ok`.
             if tab.backing.as_pty().is_none() {
-                return Err(HrnError::Config(format!(
+                return Err(HrnError::InvalidState(format!(
                     "tab `{tab_id}` is not backed by a local PTY and cannot be restarted in place; \
                      use switch-transport, or close it and resume with `resume_session_id`"
                 )));
@@ -2754,7 +2749,7 @@ impl MuxManager {
         let tab = guard
             .tabs
             .get_mut(tab_id)
-            .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown tab `{tab_id}`")))?;
         if let Some(watcher) = tab.exit_watcher.take() {
             watcher.abort();
         }
@@ -2841,11 +2836,11 @@ impl MuxManager {
         if let Some(ws_id) = scope_workspace
             && !guard.workspaces.contains_key(ws_id)
         {
-            return Err(HrnError::Store(format!("unknown workspace `{ws_id}`")));
+            return Err(HrnError::NotFound(format!("unknown workspace `{ws_id}`")));
         }
         if let Some(req_ws) = req.workspace_id.as_deref() {
             if !guard.workspaces.contains_key(req_ws) {
-                return Err(HrnError::Store(format!("unknown workspace `{req_ws}`")));
+                return Err(HrnError::NotFound(format!("unknown workspace `{req_ws}`")));
             }
             if let Some(scope_ws) = scope_workspace
                 && scope_ws != req_ws
@@ -2891,7 +2886,7 @@ impl MuxManager {
                 let tab = guard
                     .tabs
                     .get(id)
-                    .ok_or_else(|| HrnError::Store(format!("unknown tab `{id}`")))?;
+                    .ok_or_else(|| HrnError::NotFound(format!("unknown tab `{id}`")))?;
                 if let Some(scope_ws) = scope_workspace
                     && (tab.dto.effective_role() == TabRole::Director
                         || tab.dto.workspace_id.as_deref() != Some(scope_ws))
@@ -3071,7 +3066,7 @@ impl MuxManager {
             if let Some(ws_id) = workspace_id.as_deref()
                 && !guard.workspaces.contains_key(ws_id)
             {
-                return Err(HrnError::Store(format!("unknown workspace `{ws_id}`")));
+                return Err(HrnError::NotFound(format!("unknown workspace `{ws_id}`")));
             }
             guard
                 .tabs
@@ -3121,7 +3116,7 @@ impl MuxManager {
                     .tabs
                     .get(tab_id)
                     .map(|t| t.dto.driver)
-                    .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?
+                    .ok_or_else(|| HrnError::NotFound(format!("unknown tab `{tab_id}`")))?
             };
             if tab_driver != AgentDriverKind::Shell {
                 let Ok(hook_driver) = AgentDriverKind::from_str(&body.driver) else {
@@ -3192,7 +3187,7 @@ impl MuxManager {
     ) -> Result<()> {
         let mut guard = lock_unpoisoned(&self.state);
         let Some(tab) = guard.tabs.get_mut(tab_id) else {
-            return Err(HrnError::Store(format!("unknown tab `{tab_id}`")));
+            return Err(HrnError::NotFound(format!("unknown tab `{tab_id}`")));
         };
         if let Some(sub) = tab.subagents.get_mut(child_sub_id) {
             if action.status == Some(TabStatus::Idle)
@@ -3225,7 +3220,7 @@ impl MuxManager {
             .tabs
             .get(tab_id)
             .map(|t| t.dto.driver)
-            .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown tab `{tab_id}`")))?;
 
         let candidate_sid =
             resolve_hook_candidate_sid(&guard, tab_driver, tab_id, action.cli_session_id);
@@ -3237,7 +3232,7 @@ impl MuxManager {
         );
 
         let Some(tab) = guard.tabs.get_mut(tab_id) else {
-            return Err(HrnError::Store(format!("unknown tab `{tab_id}`")));
+            return Err(HrnError::NotFound(format!("unknown tab `{tab_id}`")));
         };
         tab.seen_hook = true;
         if tab.backing.is_structured() {
@@ -3385,7 +3380,7 @@ impl MuxManager {
         let tab = guard
             .tabs
             .get_mut(tab_id)
-            .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown tab `{tab_id}`")))?;
         tab.sub_seq = tab.sub_seq.saturating_add(1);
         let sub_id = if tab.backing.is_acp() {
             format!("sub_{}_{:02}", self.boot_epoch, tab.sub_seq)
@@ -3575,7 +3570,7 @@ impl MuxManager {
             let tab = guard
                 .tabs
                 .get_mut(tab_id)
-                .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
+                .ok_or_else(|| HrnError::NotFound(format!("unknown tab `{tab_id}`")))?;
             tab.sub_order.push(sub_id.to_owned());
             tab.subagents.insert(
                 sub_id.to_owned(),
@@ -3660,7 +3655,7 @@ impl MuxManager {
                 let tab = guard
                     .tabs
                     .get(&tab_id)
-                    .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
+                    .ok_or_else(|| HrnError::NotFound(format!("unknown tab `{tab_id}`")))?;
                 let selected: Vec<SubagentPaneDto> = if req.ids.is_empty() {
                     tab.sub_order
                         .iter()
@@ -3671,7 +3666,7 @@ impl MuxManager {
                         .iter()
                         .map(|id| {
                             tab.subagents.get(id).map(|e| e.dto.clone()).ok_or_else(|| {
-                                HrnError::Store(format!(
+                                HrnError::NotFound(format!(
                                     "unknown subagent `{id}` in tab `{tab_id}`"
                                 ))
                             })
@@ -3725,7 +3720,7 @@ impl MuxManager {
         if let Some(ws_id) = workspace_id
             && !guard.workspaces.contains_key(ws_id)
         {
-            return Err(HrnError::Store(format!("unknown workspace `{ws_id}`")));
+            return Err(HrnError::NotFound(format!("unknown workspace `{ws_id}`")));
         }
         let mut target_ids = Vec::new();
         let mut initial_status = HashMap::new();
@@ -3753,7 +3748,7 @@ impl MuxManager {
             let tab = guard
                 .tabs
                 .get(id)
-                .ok_or_else(|| HrnError::Store(format!("unknown tab `{id}`")))?;
+                .ok_or_else(|| HrnError::NotFound(format!("unknown tab `{id}`")))?;
             if let Some(ws_id) = workspace_id
                 && (tab.dto.effective_role() == TabRole::Director
                     || tab.dto.workspace_id.as_deref() != Some(ws_id))
@@ -4007,12 +4002,12 @@ impl MuxManager {
     fn ensure_tab_in_workspace(&self, workspace_id: &str, tab_id: &str) -> Result<()> {
         let guard = lock_unpoisoned(&self.state);
         if !guard.workspaces.contains_key(workspace_id) {
-            return Err(HrnError::Store(format!(
+            return Err(HrnError::NotFound(format!(
                 "unknown workspace `{workspace_id}`"
             )));
         }
         let Some(tab) = guard.tabs.get(tab_id) else {
-            return Err(HrnError::Store(format!("unknown tab `{tab_id}`")));
+            return Err(HrnError::NotFound(format!("unknown tab `{tab_id}`")));
         };
         if tab.dto.effective_role() == TabRole::Director
             || tab.dto.workspace_id.as_deref() != Some(workspace_id)
@@ -4032,7 +4027,7 @@ impl MuxManager {
         let pane = {
             let guard = lock_unpoisoned(&self.state);
             if !guard.workspaces.contains_key(workspace_id) {
-                return Err(HrnError::Store(format!(
+                return Err(HrnError::NotFound(format!(
                     "unknown workspace `{workspace_id}`"
                 )));
             }
@@ -4043,7 +4038,7 @@ impl MuxManager {
                         .any(|s| s.dto.pane_id.as_deref() == Some(pane_id))
             });
             let Some(tab) = owner else {
-                return Err(HrnError::Store(format!("unknown pane `{pane_id}`")));
+                return Err(HrnError::NotFound(format!("unknown pane `{pane_id}`")));
             };
             if tab.dto.effective_role() == TabRole::Director
                 || tab.dto.workspace_id.as_deref() != Some(workspace_id)
@@ -4068,7 +4063,7 @@ impl MuxManager {
                 state_ansi_base64: B64.encode(pane.screen_state_formatted()),
             }
         })
-        .ok_or_else(|| HrnError::Store(format!("unknown pane `{pane_id}`")))
+        .ok_or_else(|| HrnError::NotFound(format!("unknown pane `{pane_id}`")))
     }
 
     fn mark_tab_human_input(&self, tab_id: &str) {
@@ -4255,7 +4250,7 @@ impl MuxManager {
                 .tabs
                 .get(tab_id)
                 .map(|t| t.dto.driver)
-                .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
+                .ok_or_else(|| HrnError::NotFound(format!("unknown tab `{tab_id}`")))?;
 
             let clean_sid = cli_session_id
                 .map(str::trim)
@@ -4271,7 +4266,7 @@ impl MuxManager {
             let tab = guard
                 .tabs
                 .get_mut(tab_id)
-                .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
+                .ok_or_else(|| HrnError::NotFound(format!("unknown tab `{tab_id}`")))?;
             let mut changed = false;
             if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty())
                 && tab.dto.title != t
@@ -4500,7 +4495,7 @@ impl MuxManager {
             let tab = guard
                 .tabs
                 .get(tab_id)
-                .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
+                .ok_or_else(|| HrnError::NotFound(format!("unknown tab `{tab_id}`")))?;
             if let Some(rt) = tab.backing.as_structured() {
                 rt.live_tx.subscribe()
             } else {
@@ -4516,7 +4511,7 @@ impl MuxManager {
         let tab = guard
             .tabs
             .get(tab_id)
-            .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown tab `{tab_id}`")))?;
         tab.backing.as_structured().cloned().ok_or_else(|| {
             HrnError::Config(format!(
                 "tab `{tab_id}` is not using a structured transport"
@@ -4540,7 +4535,7 @@ impl MuxManager {
             let tab = guard
                 .tabs
                 .get(tab_id)
-                .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
+                .ok_or_else(|| HrnError::NotFound(format!("unknown tab `{tab_id}`")))?;
             match &tab.backing {
                 TabBacking::Structured { runtime, .. } => Ok(Arc::clone(runtime)),
                 TabBacking::Pty { pane, .. } => Err(Some((Arc::clone(pane), tab.dto.driver))),
@@ -4635,17 +4630,17 @@ impl MuxManager {
     ) -> Result<PreparedTransportSwitch> {
         let mut guard = lock_unpoisoned(&self.state);
         if guard.restarting_tabs.contains(tab_id) {
-            return Err(HrnError::Config(format!(
-                "conflict: tab `{tab_id}` is already restarting or switching transport"
+            return Err(HrnError::Conflict(format!(
+                "tab `{tab_id}` is already restarting or switching transport"
             )));
         }
         let (driver, from, cli_sid, was_working, cwd, role, ws_id, cols, rows, model, old_pane_id) = {
             let tab = guard
                 .tabs
                 .get(tab_id)
-                .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
+                .ok_or_else(|| HrnError::NotFound(format!("unknown tab `{tab_id}`")))?;
             if tab.backing.is_acp() {
-                return Err(HrnError::Config(format!(
+                return Err(HrnError::InvalidState(format!(
                     "tab `{tab_id}` is managed by an external ACP host and cannot switch transport"
                 )));
             }
@@ -4661,14 +4656,14 @@ impl MuxManager {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .ok_or_else(|| {
-                    HrnError::Config(format!(
+                    HrnError::InvalidState(format!(
                         "tab `{tab_id}` has no native `cli_session_id` yet; \
                          complete at least one turn before switching transport"
                     ))
                 })?;
             if tab.dto.status == TabStatus::Working && !req.force {
-                return Err(HrnError::Config(format!(
-                    "conflict: tab `{tab_id}` is currently working; \
+                return Err(HrnError::Conflict(format!(
+                    "tab `{tab_id}` is currently working; \
                      pass force=true to cancel and switch transport"
                 )));
             }
@@ -4703,7 +4698,7 @@ impl MuxManager {
         let tab = guard
             .tabs
             .get_mut(tab_id)
-            .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown tab `{tab_id}`")))?;
         let next_generation =
             rotate_tab_credentials_locked(tab, new_hook_token.clone(), new_tab_token.clone());
         if let Some(w) = tab.exit_watcher.take() {
@@ -4845,7 +4840,7 @@ impl MuxManager {
         );
         let mut guard = lock_unpoisoned(&self.state);
         let Some(tab) = guard.tabs.get_mut(tab_id) else {
-            return Err(HrnError::Store(format!(
+            return Err(HrnError::NotFound(format!(
                 "tab `{tab_id}` was closed while switching transport"
             )));
         };
@@ -5579,7 +5574,7 @@ impl MuxBackend for MuxBackendHandle {
                 .tabs
                 .get(&tab_id)
                 .map(TabEntry::snapshot_dto)
-                .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))
+                .ok_or_else(|| HrnError::NotFound(format!("unknown tab `{tab_id}`")))
         };
         Box::pin(async move { res })
     }
@@ -5647,7 +5642,7 @@ impl MuxBackend for MuxBackendHandle {
                     state_ansi_base64: B64.encode(pane.screen_state_formatted()),
                 }
             })
-            .ok_or_else(|| HrnError::Store(format!("unknown pane `{pane_id}`")));
+            .ok_or_else(|| HrnError::NotFound(format!("unknown pane `{pane_id}`")));
         Box::pin(async move { res })
     }
 
@@ -5657,7 +5652,7 @@ impl MuxBackend for MuxBackendHandle {
             guard.panes.get(&pane_id).cloned()
         };
         let res = match pane {
-            None => Err(HrnError::Store(format!("unknown pane `{pane_id}`"))),
+            None => Err(HrnError::NotFound(format!("unknown pane `{pane_id}`"))),
             Some(PaneHandle::Virtual(_)) => Err(virtual_pane_readonly_error(&pane_id)),
             Some(PaneHandle::Pty(pty)) => {
                 let submits_line = data.contains(&b'\r') || data.contains(&b'\n');
@@ -5674,9 +5669,9 @@ impl MuxBackend for MuxBackendHandle {
             guard.panes.get(&pane_id).cloned()
         };
         let Some(pane) = pane else {
-            return Box::pin(
-                async move { Err(HrnError::Store(format!("unknown pane `{pane_id}`"))) },
-            );
+            return Box::pin(async move {
+                Err(HrnError::NotFound(format!("unknown pane `{pane_id}`")))
+            });
         };
         let Some(pty) = pane.as_pty().cloned() else {
             return Box::pin(async move { Err(virtual_pane_readonly_error(&pane_id)) });
@@ -5719,7 +5714,7 @@ impl MuxBackend for MuxBackendHandle {
             guard.panes.get(&pane_id).cloned()
         };
         let res = match pane {
-            None => Err(HrnError::Store(format!("unknown pane `{pane_id}`"))),
+            None => Err(HrnError::NotFound(format!("unknown pane `{pane_id}`"))),
             Some(PaneHandle::Virtual(_)) => Err(virtual_pane_readonly_error(&pane_id)),
             Some(PaneHandle::Pty(pty)) => pty.resize(cols, rows),
         };
@@ -5741,13 +5736,18 @@ impl MuxBackend for MuxBackendHandle {
                     output_rx: pane.subscribe(),
                 }
             })
-            .ok_or_else(|| HrnError::Store(format!("unknown pane `{pane_id}`")));
+            .ok_or_else(|| HrnError::NotFound(format!("unknown pane `{pane_id}`")));
         Box::pin(async move { res })
     }
 
     fn subscribe_mux_events(&self) -> BoxFuture<Result<broadcast::Receiver<MuxEventEnvelope>>> {
-        let rx = self.0.events_tx.subscribe();
+        let rx = self.0.mux_events.subscribe();
         Box::pin(async move { Ok(rx) })
+    }
+
+    fn subscribe_mux_events_after(&self, after_seq: u64) -> BoxFuture<Result<MuxEventsAttachment>> {
+        let att = self.0.mux_events.subscribe_after(after_seq);
+        Box::pin(async move { Ok(att) })
     }
 
     fn verify_hook_token(&self, tab_id: &str, token: &str) -> bool {
@@ -5788,7 +5788,7 @@ impl MuxBackend for MuxBackendHandle {
                         .filter_map(|id| tab.subagents.get(id).map(|e| e.dto.clone()))
                         .collect()
                 })
-                .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))
+                .ok_or_else(|| HrnError::NotFound(format!("unknown tab `{tab_id}`")))
         };
         Box::pin(async move { res })
     }
@@ -5864,13 +5864,13 @@ impl MuxBackend for MuxBackendHandle {
             guard
                 .tabs
                 .get(&tab_id)
-                .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))
+                .ok_or_else(|| HrnError::NotFound(format!("unknown tab `{tab_id}`")))
                 .and_then(|t| {
                     t.subagents
                         .get(&sub_id)
                         .map(|e| e.dto.clone())
                         .ok_or_else(|| {
-                            HrnError::Store(format!(
+                            HrnError::NotFound(format!(
                                 "unknown subagent `{sub_id}` in tab `{tab_id}`"
                             ))
                         })
@@ -5920,7 +5920,7 @@ impl MuxBackend for MuxBackendHandle {
                 list.sort_by_key(|t| t.index);
                 Ok(list)
             } else {
-                Err(HrnError::Store(format!(
+                Err(HrnError::NotFound(format!(
                     "unknown workspace `{workspace_id}`"
                 )))
             }
@@ -5938,7 +5938,7 @@ impl MuxBackend for MuxBackendHandle {
                     .tabs
                     .get(&tab_id)
                     .map(TabEntry::snapshot_dto)
-                    .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))
+                    .ok_or_else(|| HrnError::NotFound(format!("unknown tab `{tab_id}`")))
             });
         Box::pin(async move { res })
     }
@@ -5971,7 +5971,9 @@ impl MuxBackend for MuxBackendHandle {
                     .workspaces
                     .get(&workspace_id)
                     .map(|w| w.dto.cwd.clone())
-                    .ok_or_else(|| HrnError::Store(format!("unknown workspace `{workspace_id}`")))?
+                    .ok_or_else(|| {
+                        HrnError::NotFound(format!("unknown workspace `{workspace_id}`"))
+                    })?
             };
             if req.cwd.trim().is_empty() {
                 req.cwd = ws_cwd;
@@ -6891,7 +6893,7 @@ fn find_live_session_id_owner(
 
 fn session_lease_conflict_error(session_id: &str, owner: &SessionLeaseOwner) -> HrnError {
     let transport = if owner.is_acp { "ACP" } else { "PTY" };
-    HrnError::Config(format!(
+    HrnError::Conflict(format!(
         "session `{session_id}` is already active in tab `{}` ({transport}); \
          close that tab before resuming here to avoid transcript corruption",
         owner.tab_id
@@ -10257,6 +10259,43 @@ Do you want to proceed?\n\
     }
 
     #[tokio::test]
+    async fn restart_reports_a_busy_tab_as_conflict_and_a_structured_one_as_invalid_state() {
+        let (mgr, base) = make_test_manager("restart-kinds", MuxConfigDto::default());
+        let work_dir = base.join("work");
+        let _tab = insert_mock_structured_tab(&mgr, "tab_1", 1, TabRole::Session, &work_dir);
+
+        let not_pty = mgr
+            .prepare_tab_restart("tab_1")
+            .err()
+            .expect("not a PTY tab");
+        assert!(matches!(not_pty, HrnError::InvalidState(_)), "{not_pty:?}");
+        let missing = mgr.prepare_tab_restart("tab_9").err().expect("no such tab");
+        assert!(matches!(missing, HrnError::NotFound(_)), "{missing:?}");
+
+        lock_unpoisoned(&mgr.state)
+            .restarting_tabs
+            .insert("tab_1".to_owned());
+        let busy = mgr
+            .prepare_tab_restart("tab_1")
+            .err()
+            .expect("already restarting");
+        assert!(matches!(busy, HrnError::Conflict(_)), "{busy:?}");
+        let switching = mgr
+            .prepare_transport_switch(
+                "tab_1",
+                &SwitchTransportRequest {
+                    transport: TabTransport::Pty,
+                    force: true,
+                },
+            )
+            .err()
+            .expect("restart in flight");
+        assert!(matches!(switching, HrnError::Conflict(_)), "{switching:?}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
     async fn switch_transport_enforces_409_conflict_and_switch_to_pty_capability() {
         let (mgr, base) = make_test_manager("switch-transport-guards", MuxConfigDto::default());
         let work_dir = base.join("work");
@@ -10280,7 +10319,7 @@ Do you want to proceed?\n\
         );
 
         // 2. Replace backing with switch_to_pty=true (like ClaudeStreamJson) and mark Working:
-        //    `force=false` must return `"conflict:"` (mapped to HTTP 409 Conflict).
+        //    `force=false` must return `HrnError::Conflict` (HTTP 409).
         let (tx2, rx2) = mpsc::unbounded_channel();
         let claude_mock = Arc::new(MockStructuredSession {
             protocol: StructuredProtocol::ClaudeStreamJson,
@@ -10317,8 +10356,8 @@ Do you want to proceed?\n\
             .err()
             .expect("Working without force must conflict");
         assert!(
-            conflict.to_string().contains("conflict:"),
-            "expected 409 conflict marker, got: {conflict}"
+            matches!(conflict, HrnError::Conflict(_)),
+            "expected a conflict, got: {conflict}"
         );
 
         // 3. Missing `cli_session_id` is rejected cleanly.

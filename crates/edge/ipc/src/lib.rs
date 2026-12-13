@@ -11,6 +11,7 @@ pub mod http_util;
 pub mod mobile_web;
 pub mod mobile_web_auth;
 pub mod mux_client;
+mod mux_event_log;
 pub mod mux_protocol;
 pub mod mux_server;
 pub mod native_msg;
@@ -41,20 +42,22 @@ pub use mux_client::{
     MuxAcpBridgeReader, MuxAcpBridgeStream, MuxAcpBridgeWriter, MuxEventStream, MuxPtyWsReader,
     MuxPtyWsStream, MuxPtyWsWriter, TabEventStream,
 };
+pub use mux_event_log::{MUX_EVENT_RETAINED, MuxEventLog};
 pub use mux_protocol::{
     AcpBridgeAttachment, AcpBridgeEvent, AcpBridgeRegister, AcpDaemonMessage, AgentDriverKind,
     ArtifactRef, BackendCaps, ChatTurnEntry, CreateTabRequest, CreateWorkspaceRequest,
     DEFAULT_MAX_TABS_PER_WORKSPACE, DEFAULT_MAX_TOTAL_TABS, DEFAULT_NOTIFY_MAX_PER_HOUR,
     DiagnosticSeverity, DiffState, DriverAvailabilityDto, HookIngestBody, MAX_WAIT_TIMEOUT_SECS,
-    MuxBackend, MuxConfigDto, MuxEvent, MuxEventEnvelope, MuxPtyAttachment, MuxStartupView,
-    NotifySound, PaneSnapshotDto, PruneTabsResponse, PtyInputRequest, PtyResizeRequest,
-    PtyWsControl, RenameTabRequest, RenameWorkspaceRequest, RestartTabFailure, RestartTabRequest,
-    RestartTabsRequest, RestartTabsResponse, RoleAgentConfigDto, SavedWorkspaceDto,
-    SendPromptRequest, StructuredProtocol, SubBatchItem, SubBatchRequest, SubResultDto,
-    SubSpawnRequest, SubWaitRequest, SubagentPaneDto, SubagentStatus, SubagentTier,
-    SwitchTransportRequest, TabApproveRequest, TabAskAnswerRequest, TabAttention, TabDto, TabEvent,
-    TabEventEnvelope, TabEventsAttachment, TabRole, TabSessionActionKind, TabSessionActionRequest,
-    TabStatus, TabTransport, WaitTabsMode, WaitTabsRequest, WaitTabsResponse, WorkspaceDto,
+    MuxBackend, MuxConfigDto, MuxEvent, MuxEventEnvelope, MuxEventsAttachment, MuxPtyAttachment,
+    MuxResync, MuxResyncReason, MuxStartupView, NotifySound, PaneSnapshotDto, PruneTabsResponse,
+    PtyInputRequest, PtyResizeRequest, PtyWsControl, RenameTabRequest, RenameWorkspaceRequest,
+    RestartTabFailure, RestartTabRequest, RestartTabsRequest, RestartTabsResponse,
+    RoleAgentConfigDto, SavedWorkspaceDto, SendPromptRequest, StructuredProtocol, SubBatchItem,
+    SubBatchRequest, SubResultDto, SubSpawnRequest, SubWaitRequest, SubagentPaneDto,
+    SubagentStatus, SubagentTier, SwitchTransportRequest, TabApproveRequest, TabAskAnswerRequest,
+    TabAttention, TabDto, TabEvent, TabEventEnvelope, TabEventsAttachment, TabRole,
+    TabSessionActionKind, TabSessionActionRequest, TabStatus, TabTransport, WaitTabsMode,
+    WaitTabsRequest, WaitTabsResponse, WorkspaceDto,
 };
 pub use mux_protocol::{MAX_ARTIFACT_ID_LEN, TabArtifact, is_valid_artifact_id};
 pub use mux_protocol::{ToolStatus, diff_line_counts};
@@ -68,8 +71,9 @@ pub use protocol::{
     SessionSummaryDto, StartTurnRequest, SteerRequest,
 };
 pub use protocol::{
-    CAP_ARTIFACTS, CAP_CONTEXT_WINDOW, CAP_FILE_DIFF, CAP_PTY_JSONL_TRANSCRIPT, CAP_TAB_EVENTS_SSE,
-    CAP_TOOL_DURATION, CAP_TOOL_STATUS, DAEMON_CAPABILITIES, daemon_capabilities,
+    CAP_ARTIFACTS, CAP_CONTEXT_WINDOW, CAP_FILE_DIFF, CAP_MUX_EVENTS_REPLAY,
+    CAP_PTY_JSONL_TRANSCRIPT, CAP_TAB_EVENTS_SSE, CAP_TOOL_DURATION, CAP_TOOL_STATUS,
+    CAP_TYPED_ERRORS, DAEMON_CAPABILITIES, daemon_capabilities,
 };
 pub use qr::{QrMatrix, render_half_blocks, render_half_blocks_inverted};
 pub use relay_ws::{

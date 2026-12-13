@@ -73,7 +73,7 @@ impl ChatBackend {
         let mut meta = self
             .store
             .get_session(id)?
-            .ok_or_else(|| HrnError::Store(format!("unknown session `{id}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown session `{id}`")))?;
         let model = Some(self.settings.model.clone());
         if meta.model != model
             || meta.thinking != self.settings.thinking
@@ -149,7 +149,7 @@ impl ChatBackend {
         let session_id = self
             .session
             .clone()
-            .ok_or_else(|| HrnError::Store("no active session".to_owned()))?;
+            .ok_or_else(|| HrnError::NotFound("no active session".to_owned()))?;
         let runtime = self.runtime.clone();
         let tx = self.tx.clone();
         let cancel = CancelFlag::new();
@@ -194,7 +194,7 @@ impl ChatBackend {
         let meta = self
             .store
             .get_session(session_id)?
-            .ok_or_else(|| HrnError::Store(format!("unknown session `{session_id}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown session `{session_id}`")))?;
         let nodes = match &meta.head_node_id {
             Some(head) => self.store.load_branch(&meta.id, head)?,
             None => Vec::new(),

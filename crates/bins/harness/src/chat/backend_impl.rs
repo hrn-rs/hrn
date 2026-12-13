@@ -179,7 +179,7 @@ impl Backend for ChatBackend {
         let meta = self
             .store
             .get_session(id)?
-            .ok_or_else(|| HrnError::Store(format!("unknown session `{id}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown session `{id}`")))?;
         let nodes = self.store.load_tree(id)?;
         Ok(Some((meta.head_node_id, nodes)))
     }
@@ -188,14 +188,14 @@ impl Backend for ChatBackend {
         let id = self
             .session
             .as_deref()
-            .ok_or_else(|| HrnError::Store("no active session".to_owned()))?;
+            .ok_or_else(|| HrnError::NotFound("no active session".to_owned()))?;
         self.runtime.switch_head(id, node_id)
     }
     fn fork_at(&mut self, node_id: Option<&str>) -> Result<(SessionMeta, Vec<DagNode>)> {
         let id = self
             .session
             .as_deref()
-            .ok_or_else(|| HrnError::Store("no active session".to_owned()))?;
+            .ok_or_else(|| HrnError::NotFound("no active session".to_owned()))?;
         let forked = self.runtime.fork_session(id, node_id)?;
         let nodes = match &forked.head_node_id {
             Some(head) => self.store.load_branch(&forked.id, head)?,
@@ -247,7 +247,7 @@ impl Backend for ChatBackend {
         let id = session_id
             .map(str::to_owned)
             .or_else(|| self.session.clone())
-            .ok_or_else(|| HrnError::Store("no active session".to_owned()))?;
+            .ok_or_else(|| HrnError::NotFound("no active session".to_owned()))?;
         self.store.set_pinned(&id, pinned)
     }
     fn delete_session(&mut self, session_id: &str) -> hrn_kernel::Result<bool> {
@@ -260,7 +260,7 @@ impl Backend for ChatBackend {
         let id = session_id
             .map(str::to_owned)
             .or_else(|| self.session.clone())
-            .ok_or_else(|| HrnError::Store("no active session".to_owned()))?;
+            .ok_or_else(|| HrnError::NotFound("no active session".to_owned()))?;
         self.runtime
             .rename_session(&id, title, hrn_kernel::TitleSource::User)
     }
@@ -308,7 +308,7 @@ impl Backend for ChatBackend {
         let id = self
             .session
             .clone()
-            .ok_or_else(|| HrnError::Store("no active session".to_owned()))?;
+            .ok_or_else(|| HrnError::NotFound("no active session".to_owned()))?;
         self.runtime.set_todo_board(&id, phases)
     }
     fn notify(&self) -> hrn_tui::Notify {

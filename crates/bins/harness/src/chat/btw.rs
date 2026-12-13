@@ -82,7 +82,7 @@ impl ChatBackend {
         let id = self
             .session
             .as_deref()
-            .ok_or_else(|| HrnError::Store("no active session".to_owned()))?
+            .ok_or_else(|| HrnError::NotFound("no active session".to_owned()))?
             .to_owned();
         if !summarize {
             return self.runtime.switch_head_optional(&id, node_id);
@@ -103,7 +103,7 @@ impl ChatBackend {
         let id = self
             .session
             .as_deref()
-            .ok_or_else(|| HrnError::Store("no active session".to_owned()))?;
+            .ok_or_else(|| HrnError::NotFound("no active session".to_owned()))?;
         self.runtime
             .set_label(id, node_id, label.map(str::to_owned))?;
         Ok(())

@@ -32,7 +32,7 @@ impl ChatBackend {
                 let mut meta = self
                     .store
                     .get_session(&id)?
-                    .ok_or_else(|| HrnError::Store(format!("unknown session `{id}`")))?;
+                    .ok_or_else(|| HrnError::NotFound(format!("unknown session `{id}`")))?;
                 let op = match prompt {
                     "pause" => hrn_kernel::GoalOp::Pause,
                     "resume" => hrn_kernel::GoalOp::Resume,

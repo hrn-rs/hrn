@@ -128,7 +128,7 @@ impl AgentRuntime {
         let mut meta = self
             .store
             .get_session(session_id)?
-            .ok_or_else(|| HrnError::Store(format!("unknown session `{session_id}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown session `{session_id}`")))?;
         let branch = match target_node_id {
             Some(id) => self.store.load_branch(session_id, id)?,
             None => Vec::new(),
@@ -153,7 +153,7 @@ impl AgentRuntime {
         let mut meta = self
             .store
             .get_session(session_id)?
-            .ok_or_else(|| HrnError::Store(format!("unknown session `{session_id}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown session `{session_id}`")))?;
         let cleaned = label.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
         let id = self.append_payload(
             &mut meta,
@@ -182,7 +182,7 @@ impl AgentRuntime {
         let before = self
             .store
             .get_session(session_id)?
-            .ok_or_else(|| HrnError::Store(format!("unknown session `{session_id}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown session `{session_id}`")))?;
         let old_head = before.head_node_id.clone();
         let all_nodes = self.store.load_tree(session_id)?;
         let abandoned = compute_abandoned_nodes(&all_nodes, old_head.as_deref(), new_head);

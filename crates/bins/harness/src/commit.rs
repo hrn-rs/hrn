@@ -108,7 +108,7 @@ fn resolve_session(
             .collect();
         return match matches.as_slice() {
             [only] => Ok(only.clone()),
-            [] => Err(HrnError::Store(format!("unknown session `{raw}`"))),
+            [] => Err(HrnError::NotFound(format!("unknown session `{raw}`"))),
             _ => Err(HrnError::Store(format!(
                 "ambiguous session prefix `{raw}` matches {} sessions",
                 matches.len()

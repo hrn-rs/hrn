@@ -24,7 +24,9 @@ impl SqliteStore {
             .optional()
             .map_err(|e| store_err("rename_session lookup", e))?;
         let Some(existing_source) = current else {
-            return Err(HrnError::Store(format!("unknown session `{session_id}`")));
+            return Err(HrnError::NotFound(format!(
+                "unknown session `{session_id}`"
+            )));
         };
         if source == TitleSource::Auto
             && existing_source.as_deref().and_then(TitleSource::parse) == Some(TitleSource::User)

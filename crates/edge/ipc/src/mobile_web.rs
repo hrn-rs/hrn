@@ -7,7 +7,7 @@
 
 use crate::http_util::{
     HeaderProfile, RespBody, SseOptions, err_to_response, extract_bearer, json_error, json_ok,
-    read_json, sse_response, sse_stream_response,
+    read_json, sse_response,
 };
 use crate::mobile_web_auth::{MobileRole, PairingStore};
 use crate::mux_protocol::{CreateTabRequest, MuxBackend, SendPromptRequest};
@@ -563,6 +563,7 @@ async fn route_authenticated(
                         keepalive: Some(SSE_KEEPALIVE_INTERVAL),
                         shutdown_rx: Some(state.shutdown_rx.clone()),
                         profile: PROFILE,
+                        resync_on_lag: false,
                     },
                 ),
                 Err(err) => err_to_response(PROFILE, &err),
@@ -607,19 +608,20 @@ async fn route_mux_mobile(
                 Err(err) => err_to_response(PROFILE, &err),
             }
         }
-        (&Method::GET, ["api", "mux", "events"]) => match mux.subscribe_mux_events().await {
-            Ok(rx) => sse_stream_response(
-                rx,
+        (&Method::GET, ["api", "mux", "events"]) => {
+            crate::mux_server::mux_events_sse(
+                &mux,
+                &req,
                 SseOptions {
                     event_name: "mux",
                     keepalive: Some(SSE_KEEPALIVE_INTERVAL),
                     shutdown_rx: Some(state.shutdown_rx.clone()),
                     profile: PROFILE,
+                    resync_on_lag: true,
                 },
-                |env| env.seq,
-            ),
-            Err(err) => err_to_response(PROFILE, &err),
-        },
+            )
+            .await
+        }
         (&Method::POST, ["api", "mux", ..]) => {
             if !role.can_control() {
                 return json_error(

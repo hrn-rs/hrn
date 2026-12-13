@@ -564,7 +564,7 @@ impl AgentSession for AgyAcpSession {
         Box::pin(async move {
             let pending = lock_unpoisoned(&inner.pending_permissions)
                 .remove(&id)
-                .ok_or_else(|| HrnError::Store(format!("unknown pending approval `{id}`")))?;
+                .ok_or_else(|| HrnError::NotFound(format!("unknown pending approval `{id}`")))?;
             lock_unpoisoned(&inner.idle_watchdog).on_activity(Instant::now());
             inner.client.respond_ok(
                 pending.rpc_id,

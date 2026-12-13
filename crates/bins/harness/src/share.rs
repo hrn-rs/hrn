@@ -77,7 +77,7 @@ pub(crate) fn build_snapshot(
 ) -> Result<ShareSnapshot> {
     let meta = store
         .get_session(session_id)?
-        .ok_or_else(|| HrnError::Store(format!("unknown session `{session_id}`")))?;
+        .ok_or_else(|| HrnError::NotFound(format!("unknown session `{session_id}`")))?;
     let Some(head_id) = meta.head_node_id.as_deref() else {
         return Err(HrnError::Config(format!(
             "session `{session_id}` has no messages yet"

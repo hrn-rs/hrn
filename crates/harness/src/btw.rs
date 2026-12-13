@@ -158,7 +158,7 @@ impl AgentRuntime {
         let meta = self
             .store
             .get_session(session_id)?
-            .ok_or_else(|| HrnError::Store(format!("unknown session `{session_id}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown session `{session_id}`")))?;
         let branch = self.load_head_branch(&meta)?;
         let policy = self.policy_for(meta.model.as_deref());
         let projected = project_branch(&branch, &policy);

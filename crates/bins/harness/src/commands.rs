@@ -74,7 +74,7 @@ pub(crate) fn ask(question: &str) -> bool {
 fn resolve(store: &dyn SessionStore, wanted: &str) -> Result<SessionMeta> {
     crate::resume::find_session(store, wanted)
         .and_then(|id| store.get_session(&id))?
-        .ok_or_else(|| HrnError::Store(format!("unknown session `{wanted}`")))
+        .ok_or_else(|| HrnError::NotFound(format!("unknown session `{wanted}`")))
 }
 
 /// Delete a session, its messages, its usage and its subagent sessions, asking `confirm` first

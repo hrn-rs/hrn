@@ -254,7 +254,9 @@ impl SessionStore for SqliteStore {
             )
             .map_err(|e| store_err("set_pinned", e))?;
         if !exists {
-            return Err(HrnError::Store(format!("unknown session `{session_id}`")));
+            return Err(HrnError::NotFound(format!(
+                "unknown session `{session_id}`"
+            )));
         }
         let outcome = if pinned {
             conn.execute(

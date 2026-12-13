@@ -1183,7 +1183,7 @@ impl AgentSession for ClaudeStreamJsonSession {
         Box::pin(async move {
             let entry = lock_unpoisoned(&inner.pending_approvals)
                 .remove(&id)
-                .ok_or_else(|| HrnError::Store(format!("unknown pending approval `{id}`")))?;
+                .ok_or_else(|| HrnError::NotFound(format!("unknown pending approval `{id}`")))?;
             let response_body = match &decision {
                 ApprovalDecision::Approve { .. } => json!({
                     "behavior": "allow",

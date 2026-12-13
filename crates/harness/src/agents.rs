@@ -2999,7 +2999,7 @@ fn seed_session_from_artifact(
         .store
         .get_session(&record.owner)?
         .or(child_rt.store.get_session(&record.root)?)
-        .ok_or_else(|| HrnError::Store(format!("unknown parent session `{}`", record.owner)))?;
+        .ok_or_else(|| HrnError::NotFound(format!("unknown parent session `{}`", record.owner)))?;
     let mode = if profile.read_only {
         PermissionMode::Plan
     } else {

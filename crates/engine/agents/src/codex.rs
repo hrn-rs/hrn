@@ -1219,7 +1219,7 @@ impl AgentSession for CodexAppServerSession {
         Box::pin(async move {
             let pend = lock_unpoisoned(&inner.pending_approvals)
                 .remove(&id)
-                .ok_or_else(|| HrnError::Store(format!("no pending codex approval `{id}`")))?;
+                .ok_or_else(|| HrnError::NotFound(format!("no pending codex approval `{id}`")))?;
             inner
                 .client
                 .respond_ok(pend.rpc_id, codex_approval_response(pend.kind, &decision))?;
@@ -1244,7 +1244,7 @@ impl AgentSession for CodexAppServerSession {
         Box::pin(async move {
             let pend = lock_unpoisoned(&inner.pending_inputs)
                 .remove(&id)
-                .ok_or_else(|| HrnError::Store(format!("no pending codex ask `{id}`")))?;
+                .ok_or_else(|| HrnError::NotFound(format!("no pending codex ask `{id}`")))?;
             let answered = answers.is_some();
             let mut answer_map = Map::new();
             if let Some(val) = answers {

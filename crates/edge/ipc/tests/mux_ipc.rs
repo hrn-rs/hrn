@@ -192,7 +192,7 @@ impl MuxBackend for MockMuxBackend {
                 w.name = name;
                 w.clone()
             })
-            .ok_or_else(|| HrnError::Store(format!("unknown workspace `{workspace_id}`")));
+            .ok_or_else(|| HrnError::NotFound(format!("unknown workspace `{workspace_id}`")));
         drop(guard);
         if let Ok(ws) = &res {
             let _ = self.events_tx.send(MuxEventEnvelope {
@@ -221,7 +221,7 @@ impl MuxBackend for MockMuxBackend {
             Box::pin(async { Ok(()) })
         } else {
             Box::pin(async move {
-                Err(HrnError::Store(format!(
+                Err(HrnError::NotFound(format!(
                     "unknown workspace `{workspace_id}`"
                 )))
             })
@@ -671,7 +671,9 @@ impl MuxBackend for MockMuxBackend {
                 bytes: b"full tool output".to_vec(),
             })
         } else {
-            Err(HrnError::Store(format!("unknown artifact `{artifact_id}`")))
+            Err(HrnError::NotFound(format!(
+                "unknown artifact `{artifact_id}`"
+            )))
         };
         Box::pin(async move { res })
     }
@@ -683,12 +685,10 @@ impl MuxBackend for MockMuxBackend {
     ) -> BoxFuture<Result<TabDto>> {
         let mut guard = self.tabs.lock().unwrap();
         let res = match guard.iter_mut().find(|t| t.id == tab_id) {
-            None => Err(HrnError::Store(format!("unknown tab `{tab_id}`"))),
+            None => Err(HrnError::NotFound(format!("unknown tab `{tab_id}`"))),
             Some(tab) => {
                 if tab.status == TabStatus::Working && !req.force {
-                    Err(HrnError::Config(format!(
-                        "conflict: tab `{tab_id}` is working"
-                    )))
+                    Err(HrnError::Conflict(format!("tab `{tab_id}` is working")))
                 } else {
                     tab.transport = req.transport;
                     Ok(tab.clone())
@@ -1296,7 +1296,7 @@ async fn tab_artifact_route_serves_body_and_enforces_auth_and_ids() {
         .tab_artifact("tab_1", "tool-9-9.txt")
         .await
         .expect_err("unknown artifact must 404");
-    assert!(matches!(missing, HrnError::Store(_)), "got {missing:?}");
+    assert!(matches!(missing, HrnError::NotFound(_)), "got {missing:?}");
 
     let bad_client = IpcClient::new(
         handle.addr(),

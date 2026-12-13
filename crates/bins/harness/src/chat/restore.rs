@@ -55,7 +55,7 @@ impl ChatBackend {
         let meta = self
             .store
             .get_session(session_id)?
-            .ok_or_else(|| HrnError::Store(format!("unknown session `{session_id}`")))?;
+            .ok_or_else(|| HrnError::NotFound(format!("unknown session `{session_id}`")))?;
         let nodes = match &meta.head_node_id {
             Some(head) => self.store.load_branch(&meta.id, head)?,
             None => Vec::new(),

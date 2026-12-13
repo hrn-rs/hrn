@@ -395,8 +395,9 @@ pub(crate) async fn parse_error_response(resp: http::Response<Incoming>) -> HrnE
     let raw = collect_body(resp.into_body(), 64 * 1024, ERROR_BODY_TIMEOUT)
         .await
         .unwrap_or_default();
-    let message = serde_json::from_slice::<ErrorResponse>(&raw).map_or_else(
-        |_| {
+    let parsed = serde_json::from_slice::<ErrorResponse>(&raw).ok();
+    let message = parsed.as_ref().map_or_else(
+        || {
             let text = String::from_utf8_lossy(&raw).trim().to_owned();
             if text.is_empty() {
                 format!("daemon HTTP {}", status.as_u16())
@@ -406,9 +407,14 @@ pub(crate) async fn parse_error_response(resp: http::Response<Incoming>) -> HrnE
         },
         |env| format!("daemon HTTP {}: {}", status.as_u16(), env.error),
     );
-    match status {
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => HrnError::Auth(message),
-        StatusCode::NOT_FOUND => HrnError::Store(message),
+    // Daemons without `typed_errors` send no code: their 409 was only ever a conflict.
+    let code = parsed.and_then(|env| env.code);
+    match (status, code.as_deref()) {
+        (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, _) => HrnError::Auth(message),
+        (StatusCode::NOT_FOUND, _) => HrnError::NotFound(message),
+        (StatusCode::CONFLICT, Some("invalid_state")) => HrnError::InvalidState(message),
+        (StatusCode::CONFLICT, _) => HrnError::Conflict(message),
+        (StatusCode::BAD_REQUEST, _) => HrnError::Config(message),
         _ => HrnError::Io(message),
     }
 }
