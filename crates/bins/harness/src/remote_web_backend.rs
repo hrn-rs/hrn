@@ -66,6 +66,7 @@ impl MobileWebBackend for RuntimeMobileBackend {
             active_session_id: None,
             models: self.models.clone(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
+            capabilities: Vec::new(),
         }
     }
 

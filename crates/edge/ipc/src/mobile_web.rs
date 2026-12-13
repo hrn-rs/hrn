@@ -99,6 +99,9 @@ pub struct MobileHostInfo {
     pub models: Vec<String>,
     /// `hrn` version string.
     pub version: String,
+    /// Daemon capabilities the phone client may rely on (empty outside the daemon).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 /// Full session snapshot returned by `GET /api/sessions/{id}/transcript`.
@@ -658,7 +661,7 @@ async fn route_authenticated(
             )
             .await
         }
-        (&Method::GET | &Method::POST, ["api", "mux", ..]) => {
+        (&Method::GET | &Method::POST | &Method::DELETE, ["api", "mux", ..]) => {
             route_mux_mobile(state, &authed, method, segs, req).await
         }
         (&Method::GET, ["api", "info"]) => json_ok(
@@ -708,6 +711,27 @@ async fn route_authenticated(
     }
 }
 
+/// `DELETE .../queue/{queued_id}` drops a queued prompt; `POST .../queue/{queued_id}/steer`
+/// moves it to the front and interrupts the turn.
+async fn route_prompt_queue(
+    mux: &Arc<dyn MuxBackend>,
+    method: &Method,
+    tab_id: &str,
+    queued_id: &str,
+    rest: &[&str],
+) -> Response<RespBody> {
+    let (tab_id, queued_id) = (tab_id.to_owned(), queued_id.to_owned());
+    let result = match (method, rest) {
+        (&Method::DELETE, []) => mux.cancel_queued_prompt(tab_id, queued_id).await,
+        (&Method::POST, ["steer"]) => mux.steer_queued_prompt(tab_id, queued_id).await,
+        _ => return json_error(PROFILE, StatusCode::NOT_FOUND, "unknown mobile mux route"),
+    };
+    match result {
+        Ok(tab) => json_ok(PROFILE, StatusCode::OK, &tab),
+        Err(err) => err_to_response(PROFILE, &err),
+    }
+}
+
 async fn route_mux_mobile(
     state: &ServerState,
     authed: &AuthedDevice,
@@ -750,6 +774,16 @@ async fn route_mux_mobile(
         (&Method::GET, ["api", "mux", "events"]) => {
             crate::mux_server::mux_events_sse(&mux, &req, stream_opts(state, authed, "mux", true))
                 .await
+        }
+        (_, ["api", "mux", "tabs", id, "queue", queued_id, rest @ ..]) => {
+            if !role.can_control() {
+                return json_error(
+                    PROFILE,
+                    StatusCode::FORBIDDEN,
+                    "view-only session cannot mutate",
+                );
+            }
+            route_prompt_queue(&mux, method, id, queued_id, rest).await
         }
         (&Method::POST, ["api", "mux", ..]) => {
             if !role.can_control() {

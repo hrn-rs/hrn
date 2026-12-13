@@ -199,6 +199,7 @@ impl MobileWebBackend for RemoteLiveHub {
             active_session_id: self.active_session_id(),
             models: lock(&self.models).clone(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
+            capabilities: Vec::new(),
         }
     }
 

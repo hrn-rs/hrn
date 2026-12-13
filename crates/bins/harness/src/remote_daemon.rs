@@ -48,6 +48,7 @@ impl MobileWebBackend for DaemonMobileBackend {
             active_session_id: None,
             models: Vec::new(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
+            capabilities: hrn_edge_ipc::protocol::daemon_capabilities(),
         }
     }
     fn list_sessions(&self) -> BoxFuture<Result<Vec<SessionSummaryDto>>> {

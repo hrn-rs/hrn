@@ -258,6 +258,38 @@ async fn structured_tab_actions_need_control_and_reach_backend() {
 }
 
 #[tokio::test]
+async fn queued_prompt_steer_and_cancel_need_control_and_reach_backend() {
+    let (mux, handle) = bind_with_mux().await;
+    let view = pair_named(&handle, MobileRole::View, "v").await;
+    let ctrl = pair_named(&handle, MobileRole::Control, "c").await;
+    for (method, path) in [
+        (Method::POST, "/api/mux/tabs/tab_1/queue/qp_1/steer"),
+        (Method::DELETE, "/api/mux/tabs/tab_1/queue/qp_2"),
+    ] {
+        let denied = send_http(handle.addr(), method.clone(), path, Some(&view.token), None).await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN, "view {path}");
+        let ok = send_http(handle.addr(), method, path, Some(&ctrl.token), None).await;
+        assert_eq!(ok.status(), StatusCode::OK, "ctrl {path}");
+    }
+    {
+        let g = mux.state.lock().expect("lock");
+        assert_eq!(g.steered, vec![("tab_1".to_owned(), "qp_1".to_owned())]);
+        assert_eq!(g.dropped, vec![("tab_1".to_owned(), "qp_2".to_owned())]);
+    }
+    let info = send_http(
+        handle.addr(),
+        Method::GET,
+        "/api/info",
+        Some(&view.token),
+        None,
+    )
+    .await;
+    let info: MobileHostInfo = serde_json::from_str(&body_text(info).await).expect("info");
+    assert!(info.capabilities.iter().any(|c| c == "prompt_queue"));
+    handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn pwa_shell_assets_and_hash_csp() {
     let (_mux, handle) = bind_with_mux().await;
     let root = send_http(handle.addr(), Method::GET, "/", None, None).await;
