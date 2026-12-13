@@ -69,7 +69,7 @@ impl MobileWebBackend for MockMobileBackend {
     fn host_info(&self) -> MobileHostInfo {
         MobileHostInfo {
             host_name: "workstation".to_owned(),
-            mode: "daemon".to_owned(),
+            mode: "live".to_owned(),
             active_session_id: Some("s1".to_owned()),
             models: vec!["sonnet".to_owned(), "opus".to_owned()],
             version: "0.1.0".to_owned(),
@@ -80,24 +80,6 @@ impl MobileWebBackend for MockMobileBackend {
     fn list_sessions(&self) -> BoxFuture<Result<Vec<SessionSummaryDto>>> {
         let sessions = self.state.lock().expect("lock").sessions.clone();
         Box::pin(async move { Ok(sessions) })
-    }
-
-    fn create_session(&self, req: CreateSessionRequest) -> BoxFuture<Result<SessionSummaryDto>> {
-        let mut guard = self.state.lock().expect("lock");
-        let id = format!("s{}", guard.sessions.len() + 1);
-        let dto = SessionSummaryDto {
-            id: id.clone(),
-            title: req.title,
-            cwd: req.cwd,
-            model: req.model,
-            status: AgentStatus::Idle,
-            active_turn: false,
-            updated_at_ms: 1_700_000_001_000,
-        };
-        let (tx, _) = broadcast::channel(32);
-        guard.channels.insert(id, tx);
-        guard.sessions.push(dto.clone());
-        Box::pin(async move { Ok(dto) })
     }
 
     fn session_transcript(&self, session_id: &str) -> BoxFuture<Result<SessionTranscriptDto>> {
@@ -466,11 +448,6 @@ async fn view_rbac_blocks_mutations_and_control_endpoints_succeed() {
     assert_eq!(tr.pending_asks.len(), 1);
 
     let mutations = [
-        (
-            "/api/sessions",
-            Some(r#"{"title":"x","cwd":"."}"#),
-            StatusCode::CREATED,
-        ),
         (
             "/api/sessions/s1/turns",
             Some(r#"{"prompt":"run tests"}"#),

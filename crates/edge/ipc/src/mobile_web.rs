@@ -14,10 +14,7 @@ use crate::mux_protocol::{
     CreateTabRequest, MuxBackend, SendPromptRequest, TabApproveRequest, TabAskAnswerRequest,
 };
 use crate::mux_server::{extract_bearer_or_query, upgrade_and_bridge_pty_ws};
-use crate::protocol::{
-    CreateSessionRequest, DaemonEvent, OkResponse, SessionSummaryDto, StartTurnRequest,
-    SteerRequest,
-};
+use crate::protocol::{DaemonEvent, OkResponse, SessionSummaryDto, StartTurnRequest, SteerRequest};
 use bytes::Bytes;
 use hrn_kernel::{
     ApprovalRequest, AskRequest, BoxFuture, DagNode, PermissionMode, Result, ThinkingLevel,
@@ -90,7 +87,7 @@ const MANIFEST_JSON: &str = MOBILE_MANIFEST_JSON;
 pub struct MobileHostInfo {
     /// Human-readable host name.
     pub host_name: String,
-    /// Operating mode (`"daemon"` for multi-session or `"live"` for single-session attach).
+    /// Operating mode: `"mux"` for daemon tabs or `"live"` for one attached TUI session.
     pub mode: String,
     /// Currently active session identifier, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -203,10 +200,6 @@ pub trait MobileWebBackend: Send + Sync + 'static {
     /// List known sessions (most recently updated first).
     fn list_sessions(&self) -> BoxFuture<Result<Vec<SessionSummaryDto>>> {
         Box::pin(async { Ok(Vec::new()) })
-    }
-    /// Create a new session on the host.
-    fn create_session(&self, _req: CreateSessionRequest) -> BoxFuture<Result<SessionSummaryDto>> {
-        no_sessions()
     }
     /// Fetch the full transcript and pending interactive prompts for `session_id`.
     fn session_transcript(&self, _session_id: &str) -> BoxFuture<Result<SessionTranscriptDto>> {
@@ -880,13 +873,6 @@ async fn route_control_post(
     req: Request<Incoming>,
 ) -> Response<RespBody> {
     match segs {
-        ["api", "sessions"] => match read_json::<CreateSessionRequest>(req, PROFILE).await {
-            Ok(body) => match state.backend.create_session(body).await {
-                Ok(created) => json_ok(PROFILE, StatusCode::CREATED, &created),
-                Err(err) => err_to_response(PROFILE, &err),
-            },
-            Err(resp) => *resp,
-        },
         ["api", "sessions", id, "turns"] => {
             match read_json::<StartTurnRequest>(req, PROFILE).await {
                 Ok(body) => match state.backend.start_turn((*id).to_owned(), body).await {
