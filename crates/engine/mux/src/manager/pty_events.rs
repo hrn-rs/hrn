@@ -100,17 +100,17 @@ impl MuxManager {
         }
     }
 
-    /// Live receiver for a non-structured tab whose transcript can be tailed.
+    /// Live receiver for a non-structured tab. It closes when the tab closes, also for tabs whose
+    /// driver has no transcript to tail and so never publish.
     pub(super) fn pty_live_subscribe(
         &self,
         tab: &TabEntry,
-    ) -> Option<broadcast::Receiver<TabEventEnvelope>> {
-        transcript_source(tab.dto.driver)?;
+    ) -> broadcast::Receiver<TabEventEnvelope> {
         let mut txs = lock_unpoisoned(&self.pty_event_txs);
         let tx = txs
             .entry(tab.dto.id.clone())
             .or_insert_with(|| broadcast::channel(PTY_EVENT_CAPACITY).0);
-        Some(tx.subscribe())
+        tx.subscribe()
     }
 
     /// Drop live subscribers and the persisted tail cursor of a closed tab.
@@ -330,6 +330,40 @@ mod tests {
         ));
         let store = mgr.event_store.as_ref().expect("store");
         assert!(store.load_transcript_cursor("tab_5").is_none());
+        drop(handle);
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn event_stream_without_a_source_stays_open_until_the_tab_closes() {
+        let (mgr, base) = make_test_manager("pty-no-source", MuxConfigDto::default());
+        let work_dir = base.join("work");
+        insert_virtual_tab(
+            &mgr,
+            "tab_6",
+            6,
+            None,
+            TabRole::Session,
+            AgentDriverKind::Shell,
+            &work_dir,
+        );
+        let handle = MuxBackendHandle(std::sync::Arc::clone(&mgr));
+        let mut att = handle
+            .subscribe_tab_events("tab_6".to_owned(), 0)
+            .await
+            .expect("subscribe");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), att.live_rx.recv())
+                .await
+                .is_err(),
+            "the live stream of an open tab must not end"
+        );
+        handle.close_tab("tab_6".to_owned()).await.expect("close");
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), att.live_rx.recv()).await,
+            Ok(Err(broadcast::error::RecvError::Closed))
+        ));
         drop(handle);
         drop(mgr);
         let _ = std::fs::remove_dir_all(&base);
