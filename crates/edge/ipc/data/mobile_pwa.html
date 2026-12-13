@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#0a0b11">
+<meta name="theme-color" content="#0b0c10">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <link rel="manifest" href="/manifest.json" crossorigin="use-credentials">
@@ -14,364 +14,502 @@
 <style>
 :root{
   color-scheme:dark;
-  --bg:#0a0b11;--surface:#101219;--glass:rgba(16,18,25,.82);--card:#14161e;--card-alt:#1a1d27;--line:#262a36;
-  --fg:#eceef6;--fg-dim:#a3a8ba;--fg-mute:#80869a;
-  --accent:#8e97e6;--accent-bg:rgba(142,151,230,.14);--on-accent:#0a0b11;
-  --user-bg:#171b2c;--user-line:#2c3354;
-  --ok:#7cc79a;--ok-bg:rgba(124,199,154,.13);
-  --err:#e07a84;--err-bg:rgba(224,122,132,.13);
-  --warn:#d9b36a;--warn-bg:rgba(217,179,106,.14);
-  --think:#b4aaf2;--think-bg:rgba(160,150,255,.07);
-  --diff-add:rgba(124,199,154,.15);--diff-del:rgba(224,122,132,.15);--diff-hunk:rgba(142,151,230,.13);
-  --shadow:0 10px 30px rgba(0,0,0,.5);
-  --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;
-  --sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  --surface:#0b0c10;
+  --panel:#0f1014;
+  --elevated:rgba(21,23,30,.98);
+  --border:rgba(255,255,255,.07);
+  --border-strong:rgba(255,255,255,.12);
+  --border-faint:rgba(255,255,255,.035);
+  --border-glass:rgba(255,255,255,.085);
+  --fill-subtle:rgba(255,255,255,.03);
+  --fill-hover:rgba(255,255,255,.05);
+  --fill-active:rgba(255,255,255,.08);
+  --ink:#f5f5f5;
+  --ink-2:#c7c7c7;
+  --ink-3:#949494;
+  --muted:#6b6b6b;
+  --faint:#4c4c4c;
+  --accent:#f5f5f5;
+  --on-accent:#0a0a0a;
+  --focus:rgba(255,255,255,.22);
+  --ok:#79c398;
+  --err:#d87981;
+  --warn:#d3b069;
+  --code-bg:rgba(0,0,0,.3);
+  --code-ink:#c7c7c7;
+  --diff-add-bg:rgba(121,195,152,.085);
+  --diff-add-ink:rgba(121,195,152,.95);
+  --diff-del-bg:rgba(216,121,129,.085);
+  --diff-del-ink:rgba(216,121,129,.95);
+  --reasoning-rule:rgba(255,255,255,.07);
+  --reasoning-ink:#949494;
+  --approval-bg:var(--elevated);
+  --scrim:rgba(0,0,0,.45);
+  --shadow:0 18px 44px -6px rgba(0,0,0,.42);
+  --ambient-a:linear-gradient(160deg,rgba(21,24,45,.55) 0,rgba(21,24,45,0) 62%);
+  --brand-accent:#8e97e6;
+  --brand-bus:rgba(229,232,245,.28);
+  --term-fg:#dbdbdb;
+  --term-bg:#0e0e0e;
+  --chrome:color-mix(in srgb,var(--surface) 86%,transparent);
+  --working:color-mix(in srgb,var(--ink) 90%,transparent);
+  --idle:color-mix(in srgb,var(--ink) 22%,transparent);
+  --done:color-mix(in srgb,var(--ink) 55%,transparent);
+  --err-line:color-mix(in srgb,var(--err) 40%,transparent);
+  --err-fill:color-mix(in srgb,var(--err) 10%,transparent);
+  --err-chip:color-mix(in srgb,var(--err) 16%,transparent);
+  --mono:"Cascadia Mono",ui-monospace,"SF Mono",Menlo,Consolas,"Roboto Mono",monospace;
+  --sans:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,Roboto,sans-serif;
 }
 :root[data-theme="light"]{
   color-scheme:light;
-  --bg:#f4f6f9;--surface:#ffffff;--card:#ffffff;--card-alt:#eef2f7;--line:#d5dde8;
-  --fg:#1b2230;--fg-dim:#576375;--fg-mute:#7b8798;
-  --accent:#4a54b8;--accent-bg:rgba(74,84,184,.1);--on-accent:#ffffff;--glass:rgba(255,255,255,.86);
-  --user-bg:#dff0ff;--user-line:#a6d1ff;
-  --ok:#1a7f37;--ok-bg:rgba(26,127,55,.12);
-  --err:#cf222e;--err-bg:rgba(207,34,46,.11);
-  --warn:#9a6700;--warn-bg:rgba(154,103,0,.12);
-  --think:#8250df;--think-bg:rgba(130,80,223,.1);
-  --diff-add:rgba(26,127,55,.14);--diff-del:rgba(207,34,46,.14);--diff-hunk:rgba(9,105,218,.12);
-  --shadow:0 8px 24px rgba(15,23,42,.12);
+  --surface:#f4f5f8;
+  --panel:#fafafc;
+  --elevated:#fafbfd;
+  --border:rgba(0,0,0,.075);
+  --border-strong:rgba(0,0,0,.13);
+  --border-faint:rgba(0,0,0,.04);
+  --border-glass:rgba(0,0,0,.08);
+  --fill-subtle:rgba(0,0,0,.028);
+  --fill-hover:rgba(0,0,0,.045);
+  --fill-active:rgba(0,0,0,.07);
+  --ink:#15171c;
+  --ink-2:#353841;
+  --ink-3:#5c616b;
+  --muted:#7e838d;
+  --faint:#a4a8b0;
+  --accent:#15171c;
+  --on-accent:#ffffff;
+  --focus:rgba(0,0,0,.28);
+  --ok:#297a4b;
+  --err:#be2d39;
+  --warn:#986416;
+  --code-bg:rgba(0,0,0,.035);
+  --code-ink:#2b2e35;
+  --diff-add-bg:rgba(41,122,75,.09);
+  --diff-add-ink:#297a4b;
+  --diff-del-bg:rgba(190,45,57,.08);
+  --diff-del-ink:#be2d39;
+  --reasoning-rule:rgba(0,0,0,.09);
+  --reasoning-ink:#5c616b;
+  --approval-bg:#ffffff;
+  --scrim:rgba(20,24,32,.22);
+  --shadow:0 14px 36px -8px rgba(20,24,32,.12);
+  --ambient-a:linear-gradient(160deg,rgba(219,225,240,.7) 0,rgba(219,225,240,0) 62%);
+  --brand-accent:#5560c8;
+  --brand-bus:rgba(40,46,80,.28);
+  --term-fg:#2b2b2b;
+  --term-bg:#f9f9f9;
 }
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-html,body{margin:0;padding:0;height:100%;height:100dvh;overflow:hidden;background:var(--bg);color:var(--fg);font:15px/1.5 var(--sans)}
-button,input,textarea{font:inherit;color:inherit}
+html,body{margin:0;padding:0;height:100%;height:100dvh;overflow:hidden;background:var(--surface);color:var(--ink);font:14px/1.5 var(--sans);-webkit-font-smoothing:antialiased}
+body{background-image:var(--ambient-a);background-repeat:no-repeat}
+button,input,textarea,select{font:inherit;color:inherit}
 button{cursor:pointer;border:none;background:none;padding:0}
-.app{display:flex;flex-direction:column;height:100%;height:100dvh;max-width:920px;margin:0 auto;position:relative;background:var(--bg)}
+button:disabled{opacity:.45;cursor:default}
+:focus-visible{outline:1px solid var(--focus);outline-offset:1px}
+.hidden{display:none!important}
+.mono{font-family:var(--mono)}
+.app{display:flex;flex-direction:column;height:100%;height:100dvh;max-width:920px;margin:0 auto;position:relative}
+
 .topbar{
-  display:flex;align-items:center;gap:10px;
-  padding:max(10px,env(safe-area-inset-top)) 12px 10px;
-  background:var(--glass);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px);
-  border-bottom:1px solid var(--line);flex-shrink:0;z-index:10;
+  display:flex;align-items:center;gap:6px;
+  padding:max(4px,env(safe-area-inset-top)) 6px 4px;min-height:52px;
+  background:var(--chrome);-webkit-backdrop-filter:blur(28px);backdrop-filter:blur(28px);
+  border-bottom:1px solid var(--border-faint);flex-shrink:0;z-index:10;
 }
 .icon-btn{
-  width:44px;height:44px;border-radius:12px;display:inline-flex;align-items:center;justify-content:center;
-  background:var(--card-alt);color:var(--fg);font-size:17px;flex-shrink:0;border:1px solid var(--line);
+  width:44px;height:44px;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;
+  color:var(--ink-3);flex-shrink:0;
 }
-.icon-btn:active{transform:scale(.95)}
-.title-col{min-width:0;flex:1}
-.title-row{display:flex;align-items:center;gap:6px}
-.title{font-weight:650;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.topbar:has(#modeToggle:not(.hidden)) #statusTxt{display:none}
-.topbar:has(#modeToggle:not(.hidden)) #statusPill{padding:0;width:44px;height:44px;justify-content:center}
-.subtitle{font-size:12px;color:var(--fg-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:flex;align-items:center;gap:6px}
-.pill{
-  display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;
-  font-size:11px;font-weight:600;border:1px solid var(--line);background:var(--card-alt);color:var(--fg-dim);flex-shrink:0;
+.icon-btn:active{background:var(--fill-active);color:var(--ink)}
+.icon-btn svg{width:16px;height:16px}
+.title-col{min-width:0;flex:1;padding-left:4px}
+.title-row{display:flex;align-items:center;gap:8px;min-width:0}
+.title{font-weight:500;font-size:15px;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.subtitle{font:10.5px/16px var(--mono);color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.chip{
+  display:inline-flex;align-items:center;gap:6px;flex-shrink:0;
+  font:10.5px/16px var(--mono);padding:1px 6px;border-radius:5px;border:1px solid var(--border);color:var(--ink-3);
 }
-.pill.live{color:var(--ok);border-color:rgba(63,185,80,.35);background:var(--ok-bg)}
-.pill.working{color:var(--accent);border-color:rgba(88,166,255,.4);background:var(--accent-bg)}
-.pill.blocked{color:var(--warn);border-color:rgba(210,153,34,.45);background:var(--warn-bg)}
-.pill.err{color:var(--err);border-color:rgba(248,81,73,.4);background:var(--err-bg)}
-.dot{width:7px;height:7px;border-radius:50%;background:currentColor;display:inline-block}
-.pulse .dot{animation:pulse 1.3s ease-in-out infinite}
-@keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.75)}}
-@keyframes spin{to{transform:rotate(360deg)}}
+.chip.strong{color:var(--ink)}
+.chip.err{color:var(--err);border-color:var(--err-line)}
+.chip .dot{width:6px;height:6px;border-radius:50%;background:currentColor;flex-shrink:0}
+.chip.pulse .dot{animation:breathe 1.6s ease-in-out infinite}
+keyframes breathe{0%,100%{opacity:1}50%{opacity:.3}}
+keyframes spin{to{transform:rotate(360deg)}}
 
 .banner{
-  padding:8px 14px;font-size:13px;background:var(--warn-bg);color:var(--warn);
-  border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-shrink:0;
+  padding:8px 16px;font-size:12.5px;color:var(--ink-2);background:var(--fill-hover);
+  border-bottom:1px solid var(--border-faint);flex-shrink:0;
 }
-.banner.err{background:var(--err-bg);color:var(--err)}
-.banner.info{background:var(--accent-bg);color:var(--accent)}
-.hidden{display:none!important}
+.banner.err{color:var(--err);background:var(--err-fill);border-bottom-color:var(--err-line)}
+.banner.info{color:var(--ink-3)}
 
 .feed-wrap{position:relative;flex:1;min-height:0;display:flex;flex-direction:column}
 .feed{
-  flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;
-  padding:14px 12px 72px;display:flex;flex-direction:column;gap:10px;
+  flex:1;overflow-y:auto;overflow-x:hidden;-webkit-overflow-scrolling:touch;
+  padding:16px 16px 40px;display:flex;flex-direction:column;gap:10px;
 }
-.feed>*{flex-shrink:0}
-.empty-state{
-  margin:auto;text-align:center;color:var(--fg-dim);max-width:340px;padding:28px 16px;
-}
-.empty-state h2{margin:0 0 8px;font-size:18px;color:var(--fg)}
-.empty-state p{margin:0;font-size:14px}
+.feed>*{flex-shrink:0;min-width:0}
+.empty-state{margin:auto;text-align:center;color:var(--muted);max-width:320px;padding:28px 16px}
+.empty-state h2{margin:0 0 6px;font-size:15px;font-weight:500;color:var(--ink-2)}
+.empty-state p{margin:0;font-size:13px;line-height:20px}
 
-.msg{
-  border-radius:14px;padding:11px 13px;border:1px solid var(--line);
-  background:var(--card);word-wrap:break-word;overflow-wrap:anywhere;
+.turn{display:flex;flex-direction:column;gap:8px;margin-top:22px}
+.feed>.turn:first-child{margin-top:0}
+.turn-head{display:flex;align-items:center;gap:8px;padding:0 2px;min-width:0}
+.turn-who{font-size:12px;font-weight:600;color:var(--ink-2)}
+.turn-when{font:10.5px/16px var(--mono);color:var(--faint)}
+.turn-meta{margin-left:auto;font:10.5px/16px var(--mono);color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.prompt{
+  padding:12px 16px;border-radius:14px;background:var(--fill-hover);border:1px solid var(--border);
+  font-size:14.5px;line-height:23px;color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere;
 }
-.msg.user{
-  background:var(--user-bg);border-color:var(--user-line);
-  margin-left:24px;align-self:flex-end;max-width:min(92%,680px);
-}
-.msg.user .raw-pre{font-family:var(--sans);font-size:15px;line-height:1.45;background:none;border:0;padding:0;margin:0;max-height:none}
-.msg.assistant{margin-right:8px}
-.msg-head{
-  display:flex;align-items:center;justify-content:space-between;gap:8px;
-  font-size:11px;font-weight:650;letter-spacing:.04em;text-transform:uppercase;color:var(--fg-dim);margin-bottom:5px;
-}
-.md p{margin:0 0 8px}
+.prompt .thumb{margin-top:8px}
+
+.msg{font-size:14.5px;line-height:23px;color:var(--ink);overflow-wrap:anywhere;padding:2px 2px}
+.md p{margin:0 0 10px}
 .md p:last-child{margin-bottom:0}
-.md h1,.md h2,.md h3,.md h4{margin:10px 0 6px;line-height:1.3}
-.md h1{font-size:1.2rem}.md h2{font-size:1.1rem}.md h3{font-size:1rem}
-.md ul,.md ol{margin:4px 0 8px;padding-left:20px}
-.md li{margin:2px 0}
-.md blockquote{margin:6px 0;padding:4px 10px;border-left:3px solid var(--accent);color:var(--fg-dim);background:var(--card-alt);border-radius:0 8px 8px 0}
-.md code{font-family:var(--mono);font-size:.87em;background:var(--card-alt);padding:1px 5px;border-radius:5px;border:1px solid var(--line)}
-.md a{color:var(--accent);text-decoration:underline;text-underline-offset:2px}
-.code-wrap{margin:8px 0;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--bg)}
+.md h1,.md h2,.md h3,.md h4{margin:14px 0 6px;line-height:1.3;font-weight:600;color:var(--ink)}
+.md h1{font-size:17px}.md h2{font-size:15.5px}.md h3,.md h4{font-size:14.5px}
+.md ul,.md ol{margin:4px 0 10px;padding-left:20px}
+.md li{margin:3px 0}
+.md li::marker{color:var(--muted)}
+.md blockquote{margin:8px 0;padding:2px 0 2px 14px;border-left:1px solid var(--reasoning-rule);color:var(--ink-3)}
+.md code{font-family:var(--mono);font-size:12.5px;background:var(--fill-active);padding:1px 5px;border-radius:5px}
+.md a{color:var(--ink);text-decoration:underline;text-decoration-color:var(--muted);text-underline-offset:2px}
+.code-wrap{margin:8px 0;border:1px solid var(--border);border-radius:10px;overflow:hidden;background:var(--fill-subtle)}
 .code-bar{
-  display:flex;align-items:center;justify-content:space-between;padding:5px 10px;
-  background:var(--card-alt);border-bottom:1px solid var(--line);font-size:11px;color:var(--fg-dim);font-family:var(--mono);
+  display:flex;align-items:center;justify-content:space-between;padding:0 0 0 12px;min-height:40px;
+  border-bottom:1px solid var(--border-faint);font:10.5px var(--mono);color:var(--faint);
 }
-.copy-btn{
-  min-height:32px;min-width:56px;padding:3px 10px;border-radius:8px;background:var(--card);border:1px solid var(--line);
-  color:var(--fg);font-size:11px;font-family:var(--sans);font-weight:600;
-}
-.copy-btn:active{opacity:.75}
-.code-wrap pre,.raw-pre{
-  margin:0;padding:10px;overflow-x:auto;font:12.5px/1.45 var(--mono);
-  white-space:pre-wrap;word-break:break-word;
-}
+.copy-btn{min-height:44px;margin:-2px 0;min-width:56px;padding:0 10px;border-radius:7px;color:var(--muted);font:11.5px var(--sans)}
+.copy-btn:active{background:var(--fill-active);color:var(--ink)}
+.code-wrap pre{margin:0;padding:10px 12px;overflow-x:auto;font:12px/19px var(--mono);color:var(--code-ink);white-space:pre}
+.raw-pre{margin:0;font:11.5px/18px var(--mono);color:var(--ink-3);white-space:pre-wrap;overflow-wrap:anywhere}
 
-details.card-det{
-  border:1px solid var(--line);border-radius:12px;background:var(--card);overflow:hidden;
+.think{display:flex;flex-direction:column;gap:4px}
+.think-row{
+  display:flex;align-items:center;gap:8px;min-height:44px;margin:-6px 0;padding:0 2px;border-radius:6px;
+  color:var(--ink-3);font-size:12px;text-align:left;width:100%;
 }
-details.card-det.think{border-color:rgba(163,113,247,.35);background:var(--think-bg)}
-details.card-det.tool-err{border-color:rgba(248,81,73,.45)}
-details.card-det>summary{
-  list-style:none;display:flex;align-items:center;gap:8px;padding:9px 12px;min-height:44px;cursor:pointer;
-  font-size:13px;user-select:none;
+.think-row:active{background:var(--fill-hover)}
+.think-row .lbl{flex-shrink:0}
+.think-row .preview{flex:1;min-width:0;color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.think-row svg{width:11px;height:11px;flex-shrink:0;color:var(--muted)}
+.think-row .chev{width:9px;height:9px;color:var(--faint)}
+.think.live .think-row svg.glyph{color:var(--ink-2);animation:breathe 1.6s ease-in-out infinite}
+.think-body{
+  margin-left:6px;padding:2px 0 2px 14px;border-left:1px solid var(--reasoning-rule);
+  font-size:13px;line-height:21px;color:var(--reasoning-ink);white-space:pre-wrap;overflow-wrap:anywhere;
 }
-details.card-det>summary::-webkit-details-marker{display:none}
-.tool-icon{width:18px;height:18px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;font-size:13px;font-weight:700}
-.tool-icon.run::after{content:"";width:12px;height:12px;border:2px solid var(--accent);border-top-color:transparent;border-radius:50%;animation:spin .75s linear infinite}
-.tool-icon.ok{color:var(--ok)}
-.tool-icon.err{color:var(--err)}
-.tool-name{font-family:var(--mono);font-size:12px;font-weight:650;padding:1px 7px;border-radius:6px;background:var(--card-alt);border:1px solid var(--line);flex-shrink:0}
-.tool-target{color:var(--fg-dim);font-family:var(--mono);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0}
-.det-body{border-top:1px solid var(--line);padding:10px 12px;display:flex;flex-direction:column;gap:8px;background:var(--bg)}
-.sec-lbl{font-size:11px;font-weight:650;text-transform:uppercase;letter-spacing:.05em;color:var(--fg-dim)}
-.diff-box{font:12px/1.45 var(--mono);border-radius:8px;overflow-x:auto;border:1px solid var(--line);background:var(--surface)}
-.diff-line{padding:0 8px;white-space:pre-wrap;word-break:break-word}
-.diff-line.add{background:var(--diff-add);color:var(--ok)}
-.diff-line.del{background:var(--diff-del);color:var(--err)}
-.diff-line.hunk{background:var(--diff-hunk);color:var(--accent);font-weight:600}
+.think.closed .think-body{display:none}
 
-.note-pill{
-  align-self:center;font-size:12px;color:var(--fg-dim);background:var(--card-alt);
-  border:1px solid var(--line);border-radius:999px;padding:4px 12px;max-width:95%;
+.tool{border:1px solid var(--border-faint);border-radius:9px;overflow:hidden}
+.tool.open{border-color:var(--border);background:var(--fill-subtle)}
+.tool-h{
+  display:flex;align-items:center;gap:10px;min-height:44px;padding:0 12px;width:100%;text-align:left;
 }
-.note-pill.steer{color:var(--accent);border-color:rgba(88,166,255,.35);background:var(--accent-bg)}
-.note-pill.err{color:var(--err);border-color:rgba(248,81,73,.4);background:var(--err-bg)}
-.thumb{max-width:220px;max-height:180px;border-radius:8px;border:1px solid var(--line);margin-top:6px;display:block}
-.todo-item{display:flex;align-items:flex-start;gap:7px;font-size:13px;padding:2px 0}
+.tool-h:active{background:var(--fill-hover)}
+.tool-h svg.glyph{width:13px;height:13px;color:var(--ink-3);flex-shrink:0}
+.tool-label{flex-shrink:0;font-size:12.5px;font-weight:500;color:var(--ink-2)}
+.tool-subject{flex:1;min-width:0;font:12px/18px var(--mono);color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tool-exit{flex-shrink:0;font:10.5px/16px var(--mono);padding:0 6px;border-radius:5px;background:var(--err-chip);color:var(--err)}
+.tool-dur{flex-shrink:0;font:10.5px/16px var(--mono);color:var(--faint)}
+.tool-h .chev{width:9px;height:9px;color:var(--faint);flex-shrink:0}
+.mark{width:12px;display:flex;justify-content:center;flex-shrink:0}
+.mark .run{width:7px;height:7px;border-radius:50%;background:var(--working);animation:breathe 1.4s ease-in-out infinite}
+.mark .pend{width:7px;height:7px;border-radius:50%;border:1px solid var(--focus)}
+.mark svg{width:10px;height:10px;color:var(--muted)}
+.mark.err svg{color:var(--err)}
+.tool-body{padding:2px 14px 12px;display:flex;flex-direction:column;gap:6px}
+.tool:not(.open) .tool-body{display:none}
+.blk-lbl{font:10.5px/16px var(--mono);color:var(--faint);padding:0 2px}
+.blk{
+  padding:8px 12px;border-radius:8px;background:var(--code-bg);overflow-x:auto;
+  font:11.5px/18px var(--mono);color:var(--code-ink);white-space:pre;max-height:320px;overflow-y:auto;
+}
+.blk.cmd{background:none;padding:0 2px;color:var(--ink-2);white-space:pre-wrap;overflow-wrap:anywhere}
+.tool.err .blk.out{color:var(--ink-2)}
+
+.card{border:1px solid var(--border);border-radius:10px;background:var(--fill-subtle);overflow:hidden}
+.diff-h{display:flex;align-items:center;gap:10px;min-height:40px;padding:0 12px;border-bottom:1px solid var(--border-faint)}
+.diff-h svg{width:13px;height:13px;color:var(--ink-3);flex-shrink:0}
+.diff-file{display:flex;align-items:baseline;gap:6px;flex:1;min-width:0}
+.diff-file b{font:500 12px/18px var(--mono);color:var(--ink);flex-shrink:0;max-width:60%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.diff-file span{font:11px/18px var(--mono);color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.n-add{font:11px var(--mono);color:var(--diff-add-ink);flex-shrink:0}
+.n-del{font:11px var(--mono);color:var(--diff-del-ink);flex-shrink:0}
+.diff-lines{padding:6px 0;overflow-x:auto}
+.dl{display:flex;padding:0 10px;min-width:max-content;font:12px/19px var(--mono);color:var(--ink-2)}
+.dl .g{width:46px;flex-shrink:0;color:var(--faint);font-size:11px;white-space:pre}
+.dl .t{white-space:pre}
+.dl.add{background:var(--diff-add-bg)}
+.dl.del{background:var(--diff-del-bg)}
+.dl.add .t{color:var(--diff-add-ink)}
+.dl.del .t{color:var(--diff-del-ink)}
+.dl.hunk .t{color:var(--faint)}
+.card-more{
+  display:flex;align-items:center;min-height:44px;padding:0 14px;width:100%;text-align:left;
+  border-top:1px solid var(--border-faint);font-size:11.5px;color:var(--muted);
+}
+.card-more:active{background:var(--fill-hover)}
+
+.status-line{display:flex;align-items:center;gap:8px;min-height:24px;padding:0 2px;font-size:12px;color:var(--muted);min-width:0}
+.status-line svg{width:10px;height:10px;color:var(--faint);flex-shrink:0}
+.status-line .who{font:11px/16px var(--mono);color:var(--ink-3);flex-shrink:0}
+.status-line .txt{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.status-line.err,.status-line.err svg{color:var(--err)}
+.diag{
+  display:flex;align-items:flex-start;gap:10px;padding:8px 12px;border-radius:9px;
+  background:var(--fill-hover);border:1px solid var(--border-faint);font-size:12.5px;line-height:19px;color:var(--ink-2);
+}
+.diag.err{background:var(--err-fill);border-color:var(--err-line)}
+.diag svg{width:11px;height:11px;margin-top:4px;flex-shrink:0;color:var(--ink-3)}
+.diag.err svg{color:var(--err)}
+.working{display:flex;align-items:center;gap:10px;min-height:26px;padding-left:2px;font-size:12.5px;color:var(--ink-2)}
+.working .run{width:7px;height:7px;border-radius:50%;background:var(--working);animation:breathe 1.4s ease-in-out infinite}
+.thumb{max-width:220px;max-height:180px;border-radius:8px;border:1px solid var(--border);display:block}
+.plan{padding:10px 14px;display:flex;flex-direction:column;gap:5px}
+.plan-h{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:500;color:var(--ink-2)}
+.plan-h .n{font:10.5px var(--mono);color:var(--faint);font-weight:400}
+.plan-ph{font:10.5px var(--mono);color:var(--faint);padding-top:4px;text-transform:uppercase}
+.todo{display:flex;align-items:flex-start;gap:10px;font-size:13px;line-height:20px;color:var(--ink-3)}
+.todo .g{width:12px;flex-shrink:0;color:var(--muted);font-size:11px}
+.todo.in_progress{color:var(--ink)}
+.todo.completed{text-decoration:line-through;color:var(--muted)}
 
 .jump-btn{
-  position:absolute;right:14px;bottom:14px;min-height:44px;padding:8px 16px;border-radius:999px;
-  background:var(--surface);border:1px solid var(--accent);color:var(--accent);
-  font-size:12px;font-weight:650;box-shadow:var(--shadow);z-index:5;
+  position:absolute;right:16px;bottom:12px;min-height:44px;padding:0 14px;border-radius:10px;
+  background:var(--elevated);border:1px solid var(--border-glass);color:var(--ink-3);font-size:12px;
+  box-shadow:var(--shadow);z-index:5;display:inline-flex;align-items:center;gap:6px;
 }
+.jump-btn svg{width:10px;height:10px}
 
-.sheet{
-  background:var(--surface);border-top:2px solid var(--warn);border-radius:16px 16px 0 0;
-  padding:12px 14px;display:flex;flex-direction:column;gap:10px;
-  max-height:56dvh;overflow-y:auto;flex-shrink:0;box-shadow:0 -10px 28px rgba(0,0,0,.45);
+.dock{flex-shrink:0;padding:0 12px max(10px,env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:8px}
+.glass{
+  background:var(--elevated);border:1px solid var(--border-glass);border-radius:16px;box-shadow:var(--shadow);
+  -webkit-backdrop-filter:blur(28px) saturate(.15);backdrop-filter:blur(28px) saturate(.15);
 }
-.sheet.ask{border-top-color:var(--accent)}
-.sheet-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-weight:650;font-size:14px}
-.sheet-cmd{
-  font:12.5px/1.4 var(--mono);background:var(--bg);border:1px solid var(--line);
-  border-radius:10px;padding:9px 10px;max-height:40dvh;overflow:auto;white-space:pre-wrap;word-break:break-word;
-}
-.sheet-actions{display:flex;gap:8px;flex-wrap:wrap}
+.tray{overflow:hidden;display:flex;flex-direction:column;max-height:56dvh;background:var(--approval-bg);border-color:var(--border-strong)}
+.tray-rim{height:2px;background:color-mix(in srgb,var(--ink) 55%,transparent);flex-shrink:0;animation:rim 2.8s ease-in-out infinite}
+keyframes rim{0%,100%{opacity:.35}50%{opacity:.8}}
+.tray-body{padding:14px 16px 12px;display:flex;flex-direction:column;gap:6px;overflow-y:auto}
+.tray-head{display:flex;align-items:center;gap:10px;min-width:0}
+.tray-head .diamond{font:12px var(--mono);color:var(--ink)}
+.tray-head .tool-n{font:12.5px/18px var(--mono);color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.tray-head .more{margin-left:auto;font:10.5px var(--mono);color:var(--muted);flex-shrink:0}
+.tray-sum{font-size:13px;line-height:20px;color:var(--ink-2);overflow-wrap:anywhere}
+.tray-reason{font-size:12px;line-height:18px;color:var(--muted)}
+.tray-targets{font:11px/17px var(--mono);color:var(--muted);overflow-wrap:anywhere}
+.tray .diff-lines{border:1px solid var(--border-faint);border-radius:8px;margin-top:4px;max-height:30dvh;overflow:auto}
+.tray-actions{display:flex;gap:8px;padding:4px 16px 14px}
 .btn{
-  min-height:44px;padding:0 15px;border-radius:11px;font-weight:650;font-size:14px;
-  display:inline-flex;align-items:center;justify-content:center;gap:6px;flex:1;min-width:92px;
-  border:1px solid var(--line);background:var(--card-alt);color:var(--fg);
+  min-height:44px;padding:0 14px;border-radius:8px;font-size:13px;font-weight:500;
+  display:inline-flex;align-items:center;justify-content:center;gap:8px;flex:1;min-width:0;
+  border:1px solid var(--border-strong);color:var(--ink-2);background:none;
 }
-.btn:active{transform:scale(.97)}
-.btn.ok{background:var(--ok);color:#08140d;border-color:transparent}
-.btn.accent{background:var(--accent);color:var(--on-accent);border-color:transparent}
-.btn.danger{background:transparent;color:var(--err);border-color:rgba(224,122,132,.55)}
-.btn.ghost{background:var(--card-alt);color:var(--fg)}
+.btn:active{background:var(--fill-hover)}
+.btn .k{font:10.5px var(--mono);opacity:.6}
+.btn.primary{background:var(--accent);color:var(--on-accent);border-color:transparent}
+.btn.primary:active{opacity:.88}
+.btn.deny{color:var(--err);border-color:var(--err-line)}
+.btn.quiet{border-color:transparent;color:var(--ink-3)}
+.btn.quiet:active{color:var(--ink)}
+.btn.small{flex:0 0 auto;min-height:44px}
+.readonly-bar{font-size:12px;color:var(--muted);padding:10px 2px;text-align:center}
+.tray .readonly-bar{padding:0 16px 14px;text-align:left}
 
-.ask-field{display:flex;flex-direction:column;gap:6px}
-.ask-q{font-size:13.5px;font-weight:600}
-.chips{display:flex;flex-wrap:wrap;gap:7px}
-.chip{
-  min-height:44px;padding:6px 14px;border-radius:999px;font-size:13px;font-weight:550;
-  border:1px solid var(--line);background:var(--card);color:var(--fg);
+.ask-field{display:flex;flex-direction:column;gap:8px}
+.ask-q{font-size:13px;color:var(--ink-2)}
+.opts{display:flex;flex-wrap:wrap;gap:6px}
+.opt{
+  min-height:44px;padding:0 12px;border-radius:8px;font-size:13px;color:var(--ink-3);
+  border:1px solid var(--border-strong);
 }
-.chip.sel{background:var(--accent-bg);border-color:var(--accent);color:var(--accent);font-weight:650}
+.opt.sel{background:var(--fill-active);color:var(--ink);border-color:var(--focus)}
 .field-in{
-  width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--line);
-  background:var(--bg);color:var(--fg);min-height:42px;
+  width:100%;padding:0 12px;border-radius:8px;border:1px solid var(--border);
+  background:var(--fill-subtle);color:var(--ink);min-height:44px;font-size:16px;outline:none;
+}
+.field-in::placeholder{color:var(--faint)}
+.field-in:focus{border-color:var(--focus)}
+textarea.field-in{padding:10px 12px;min-height:72px;resize:vertical}
+
+.queued{display:flex;flex-direction:column;gap:6px;padding:10px 12px 10px 14px}
+.queued-h{display:flex;align-items:center;gap:8px;min-width:0}
+.queued-h svg{width:11px;height:11px;color:var(--ink-3);flex-shrink:0}
+.queued-h .w{font-size:12px;font-weight:600;color:var(--ink-3);flex-shrink:0}
+.queued-h .note{flex:1;min-width:0;font:10.5px/16px var(--mono);color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.queued.steering .queued-h .w{color:var(--ink-2)}
+.queued.steering .queued-h svg{animation:breathe 1.4s ease-in-out infinite;color:var(--ink)}
+.q-act{min-height:44px;padding:0 10px;border-radius:6px;font-size:12px;color:var(--ink-3);flex-shrink:0}
+.q-act.strong{color:var(--ink)}
+.q-act.strong span{background:var(--fill-active);padding:4px 8px;border-radius:6px}
+.q-act:active{color:var(--ink)}
+.queued-text{
+  padding:9px 14px;border-radius:12px;border:1px solid var(--border-strong);background:var(--fill-subtle);
+  font-size:14px;line-height:22px;color:var(--ink-2);white-space:pre-wrap;overflow-wrap:anywhere;max-height:88px;overflow:hidden;
 }
 
-.composer{
-  background:var(--glass);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px);border-top:1px solid var(--line);
-  padding:10px 12px max(10px,env(safe-area-inset-bottom));
-  display:flex;align-items:flex-end;gap:8px;flex-shrink:0;
-}
+.composer{padding:10px 0 6px;display:flex;flex-direction:column;gap:6px}
 .composer textarea{
-  flex:1;min-height:44px;max-height:140px;resize:none;padding:10px 12px;
-  border-radius:12px;border:1px solid var(--line);background:var(--bg);color:var(--fg);
-  line-height:1.4;outline:none;
+  display:block;width:100%;min-height:26px;max-height:140px;resize:none;padding:2px 16px;
+  border:0;background:none;color:var(--ink);font-size:16px;line-height:24px;outline:none;
 }
-.composer textarea:focus{border-color:var(--accent)}
-.send-btn,.stop-btn{
-  height:44px;padding:0 15px;border-radius:12px;font-weight:650;font-size:14px;flex-shrink:0;
-  display:inline-flex;align-items:center;justify-content:center;
+.composer textarea::placeholder{color:var(--muted)}
+.comp-row{display:flex;align-items:center;gap:6px;padding:0 6px 0 12px;min-width:0}
+.cpill{
+  display:inline-flex;align-items:center;height:22px;padding:0 8px;border-radius:11px;border:1px solid var(--border);
+  font:10.5px var(--mono);color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:46%;flex-shrink:1;min-width:0;
 }
-.send-btn{background:var(--accent);color:var(--on-accent)}
-.send-btn:disabled{opacity:.45}
-.stop-btn{background:var(--err-bg);color:var(--err);border:1px solid rgba(224,122,132,.45)}
-.readonly-bar{
-  width:100%;text-align:center;font-size:13px;color:var(--fg-dim);padding:6px 8px;
-  background:var(--card-alt);border-radius:10px;border:1px solid var(--line);
-}
+.cpill:first-child{color:var(--ink-3);flex-shrink:0}
+.comp-hint{margin-left:auto;font:10.5px var(--mono);color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;padding-right:2px}
+.circle{width:44px;height:44px;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0}
+.circle i{width:30px;height:30px;border-radius:50%;display:flex;align-items:center;justify-content:center}
+.circle svg{width:13px;height:13px}
+.send-btn i{background:var(--fill-active);color:var(--muted)}
+.send-btn.ready i{background:var(--accent);color:var(--on-accent)}
+.stop-btn i{border:1px solid var(--focus)}
+.stop-btn i b{width:9px;height:9px;border-radius:2px;background:var(--ink)}
+.stop-btn:active i,.send-btn:active i{opacity:.8}
+.composer .readonly-bar{padding:4px 16px 8px;text-align:left}
 
-.drawer-backdrop{
-  position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:40;display:flex;
-}
+.drawer-backdrop{position:fixed;inset:0;background:var(--scrim);z-index:40;display:flex}
 .drawer{
-  width:min(86vw,340px);height:100%;background:var(--surface);border-right:1px solid var(--line);
-  display:flex;flex-direction:column;padding-top:env(safe-area-inset-top);
-  padding-bottom:env(safe-area-inset-bottom);box-shadow:var(--shadow);
+  width:min(86vw,320px);height:100%;background:var(--panel);border-right:1px solid var(--border-faint);
+  display:flex;flex-direction:column;padding:env(safe-area-inset-top) 8px env(safe-area-inset-bottom);
+  box-shadow:var(--shadow);
 }
-.drawer-head{display:flex;align-items:center;justify-content:space-between;padding:12px 14px;border-bottom:1px solid var(--line)}
-.drawer-search{padding:10px 12px;border-bottom:1px solid var(--line);display:flex;flex-direction:column;gap:8px}
-.drawer-list{flex:1;overflow-y:auto;padding:8px;display:flex;flex-direction:column;gap:6px}
-.sess-item{
-  text-align:left;width:100%;padding:10px 11px;border-radius:11px;border:1px solid var(--line);
-  background:var(--card);display:flex;flex-direction:column;gap:3px;
+.brand .acc{fill:var(--brand-accent)}
+.brand .bus,.pair-card h1 .bus{stroke:var(--brand-bus)}
+.pair-card h1 .acc{fill:var(--brand-accent)}
+.drawer-head{display:flex;align-items:center;gap:8px;padding:4px 0 4px 10px;min-height:52px}
+.brand{display:flex;align-items:center;gap:8px;flex:1;min-width:0;font-size:13px;color:var(--ink)}
+.brand svg{width:16px;height:16px}
+.brand .sub{font-size:13px;color:var(--muted)}
+.drawer-search{padding:4px 2px 4px;display:flex;flex-direction:column;gap:2px}
+.new-tab{justify-content:flex-start;border-color:transparent;color:var(--ink-3);padding:0 10px;font-weight:400}
+.new-tab svg{width:12px;height:12px}
+.drawer-list{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:1px;padding-bottom:8px}
+.sec-label{
+  display:flex;align-items:center;gap:8px;padding:12px 10px 4px;
+  font-size:10px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--faint);
 }
-.sess-item.active{border-color:var(--accent);background:var(--accent-bg)}
-.sess-top{display:flex;align-items:center;gap:8px;font-weight:600;font-size:14px;min-width:0}
-.sess-top>span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.sess-meta{font-size:11.5px;color:var(--fg-dim);font-family:var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.new-form{padding:10px 12px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:8px;background:var(--card-alt)}
-
-.pair-screen{
-  flex:1;display:flex;align-items:center;justify-content:center;padding:20px;overflow-y:auto;
+.sec-label .n{font:10px var(--mono);color:var(--ink-3);letter-spacing:0}
+.ws-row{display:flex;align-items:center;gap:8px;min-height:40px;padding:0 10px;margin-top:6px;border-radius:8px;min-width:0}
+.ws-row .chev{width:8px;height:8px;color:var(--faint);flex-shrink:0}
+.ws-row .name{flex-shrink:0;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px;font-weight:500;color:var(--ink-2)}
+.ws-row .path{flex:1;min-width:0;font:10px var(--mono);color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ws-row .n{font:10px var(--mono);color:var(--muted);flex-shrink:0}
+.tab-row{
+  display:flex;align-items:center;gap:9px;min-height:44px;padding:0 8px 0 10px;width:100%;text-align:left;
+  border-radius:8px;border:1px solid transparent;min-width:0;
 }
-.pair-card{
-  width:100%;max-width:420px;background:var(--surface);border:1px solid var(--line);
-  border-radius:18px;padding:22px 18px;display:flex;flex-direction:column;gap:14px;box-shadow:var(--shadow);
-}
-.pair-card h1{margin:0;font-size:20px;display:flex;align-items:center;gap:8px}
-.pair-card p{margin:0;font-size:14px;color:var(--fg-dim)}
-.pair-err{color:var(--err)}
-.toast{
-  position:fixed;top:max(56px,calc(env(safe-area-inset-top) + 52px));left:50%;transform:translateX(-50%);
-  background:var(--card-alt);border:1px solid var(--line);color:var(--fg);padding:8px 14px;
-  border-radius:999px;font-size:13px;font-weight:600;box-shadow:var(--shadow);z-index:60;max-width:90vw;
-}
-.toast.err{border-color:var(--err);color:var(--err);background:var(--surface)}
-
-.mode-toggle{
-  display:inline-flex;align-items:center;border:1px solid var(--line);border-radius:12px;
-  background:var(--card-alt);padding:0;flex-shrink:0;overflow:hidden;
-}
-.mode-btn{
-  min-height:44px;min-width:44px;padding:0 10px;font-size:12px;font-weight:650;color:var(--fg-dim);
-}
-.mode-btn.active{background:var(--accent);color:var(--on-accent)}
-.term-wrap{
-  flex:1;min-height:0;display:flex;flex-direction:column;background:#090c12;color:#e6edf3;
-}
-.term-screen{
-  flex:1;overflow:auto;-webkit-overflow-scrolling:touch;padding:10px 12px;margin:0;
-  font:12.5px/1.38 var(--mono);white-space:pre-wrap;word-break:break-all;
-}
-.term-line{min-height:1.38em}
-.term-bar{
-  display:flex;align-items:center;gap:6px;flex-wrap:wrap;
-  padding:8px 10px max(8px,env(safe-area-inset-bottom));
-  background:var(--surface);border-top:1px solid var(--line);flex-shrink:0;
-}
-.term-key{
-  min-height:44px;min-width:44px;padding:0 10px;border-radius:10px;border:1px solid var(--line);
-  background:var(--card-alt);color:var(--fg);font:12px var(--mono);font-weight:650;flex-shrink:0;
-}
-.term-key:active{transform:scale(.95)}
-.term-in{flex:1;min-width:120px;min-height:44px;padding:6px 10px}
-.term-send{height:44px;padding:0 14px;font-size:13px}
-.drawer-sec{
-  padding:8px 10px 4px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;
-  color:var(--fg-dim);display:flex;align-items:center;justify-content:space-between;gap:8px;
-}
-.tab-badge{
-  font-family:var(--mono);font-size:10.5px;font-weight:700;padding:1px 6px;border-radius:6px;
-  background:var(--card-alt);border:1px solid var(--line);color:var(--accent);flex-shrink:0;
-}
-.tab-badge.cond{color:var(--warn);border-color:rgba(210,153,34,.45);background:var(--warn-bg)}
-.sub-item{
-  margin-left:14px;width:calc(100% - 14px);padding:7px 10px;border-radius:9px;
-  border:1px solid var(--line);background:var(--bg);text-align:left;display:flex;flex-direction:column;gap:2px;
-}
-.sub-item.active{border-color:var(--accent);background:var(--accent-bg)}
+.tab-row.sub{padding-left:24px}
+.tab-row:active{background:var(--fill-hover)}
+.tab-row.active{background:var(--fill-active);border-color:var(--border)}
+.tab-row .t{flex:1;min-width:0;font-size:13px;color:var(--ink-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tab-row.busy .t{color:var(--ink-2)}
+.tab-row.active .t{color:var(--ink)}
+.tab-row .state{flex-shrink:0;font-size:11px;color:var(--ink-3)}
+.tab-row .state.you{color:var(--ink)}
+.tab-row .state.err{color:var(--err)}
+.tab-row .badge{flex-shrink:0;min-width:22px;text-align:right;font:9.5px var(--mono);color:var(--faint)}
+.tab-row.active .badge{color:var(--muted)}
+.sdot{width:8px;display:flex;justify-content:center;flex-shrink:0}
+.sdot i{width:6px;height:6px;border-radius:50%;background:var(--idle)}
+.sdot.working i{background:var(--working);animation:breathe 1.4s ease-in-out infinite}
+.sdot.attention i{width:7px;height:7px;background:var(--warn)}
+.sdot.error i{background:var(--err)}
+.sdot.done i{background:var(--done)}
+.drawer-empty{padding:4px 10px;font-size:12px;color:var(--faint)}
+.new-form{padding:8px 2px;display:flex;flex-direction:column;gap:6px;border-top:1px solid var(--border-faint)}
 select.field-in{appearance:auto}
-.sdot{width:9px;height:9px;border-radius:50%;flex-shrink:0;background:var(--fg-mute)}
-.sdot.working{background:var(--accent);animation:pulse 1.3s ease-in-out infinite}
-.sdot.attention{background:var(--warn);box-shadow:0 0 0 3px var(--warn-bg)}
-.sdot.error{background:var(--err)}
-.sdot.idle{background:var(--ok)}
-.sess-item{min-height:52px}
-.queue-card{
-  display:flex;flex-direction:column;gap:8px;padding:10px 12px;margin:0 12px 8px;border-radius:14px;
-  border:1px solid rgba(142,151,230,.35);background:var(--accent-bg);
+.drawer-foot{border-top:1px solid var(--border-faint);padding:6px 2px 8px 10px;display:flex;align-items:center;gap:10px}
+.drawer-foot .meta{flex:1;min-width:0;font:10.5px var(--mono);color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+.pair-screen{flex:1;display:flex;align-items:center;justify-content:center;padding:20px 16px;overflow-y:auto}
+.pair-card{width:100%;max-width:400px;padding:22px 18px 18px;display:flex;flex-direction:column;gap:14px}
+.pair-card h1{margin:0;font-size:15px;font-weight:500;display:flex;align-items:center;gap:8px;color:var(--ink)}
+.pair-card h1 svg{width:16px;height:16px}
+.pair-card h1 .sub{color:var(--muted);font-weight:400}
+.pair-card p{margin:0;font-size:13px;line-height:20px;color:var(--ink-3)}
+.pair-steps{margin:0;padding:0 0 0 18px;font-size:13px;line-height:22px;color:var(--ink-3)}
+.pair-steps li::marker{font:11px var(--mono);color:var(--faint)}
+.pair-steps b{font-weight:500;color:var(--ink-2)}
+.pair-or{display:flex;align-items:center;gap:10px;font:10.5px var(--mono);color:var(--faint)}
+.pair-or::before,.pair-or::after{content:"";flex:1;height:1px;background:var(--border)}
+.pair-err{color:var(--err)}
+
+.toast{
+  position:fixed;top:max(60px,calc(env(safe-area-inset-top) + 56px));left:50%;transform:translateX(-50%);
+  background:var(--elevated);border:1px solid var(--border-glass);color:var(--ink-2);padding:9px 14px;
+  border-radius:10px;font-size:12.5px;box-shadow:var(--shadow);z-index:60;max-width:90vw;
 }
-.queue-head{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:700;color:var(--accent);text-transform:uppercase;letter-spacing:.05em}
-.queue-text{font-size:14px;color:var(--fg);white-space:pre-wrap;word-break:break-word;max-height:4.4em;overflow:hidden}
-.queue-actions{display:flex;gap:8px}
-.queue-actions .btn{flex:1}
-.queue-wrap{flex-shrink:0;background:var(--glass)}
-.drawer-foot{border-top:1px solid var(--line);padding:10px 12px;display:flex;align-items:center;gap:10px}
-.drawer-foot .sess-meta{flex:1}
-.drawer-foot .btn{flex:0 0 auto}
-.ws-title{color:var(--fg);text-transform:none;letter-spacing:0;font-size:13px;font-weight:650}
-@media (max-width:440px){
-  .topbar #rolePill{display:none}
-  .topbar #statusPill{padding:4px 8px}
-  .topbar .mode-btn{padding-left:10px;padding-right:10px}
+.toast.err{color:var(--err);border-color:var(--err-line)}
+
+.seg{display:inline-flex;padding:2px;gap:2px;border-radius:8px;border:1px solid var(--border);flex-shrink:0}
+.mode-btn{min-height:40px;padding:0 10px;border-radius:6px;font-size:11.5px;color:var(--muted)}
+.mode-btn.active{background:var(--fill-active);color:var(--ink)}
+.term-wrap{flex:1;min-height:0;display:flex;flex-direction:column;background:var(--term-bg);color:var(--term-fg)}
+.term-screen{
+  flex:1;overflow:auto;-webkit-overflow-scrolling:touch;padding:10px 14px;margin:0;color:var(--ink-2);
+  font:12px/1.4 var(--mono);white-space:pre-wrap;word-break:break-all;
+}
+.term-line{min-height:1.4em}
+.term-bar{
+  display:flex;align-items:center;gap:4px;flex-wrap:wrap;padding:6px 8px max(8px,env(safe-area-inset-bottom));
+  border-top:1px solid var(--border-faint);flex-shrink:0;
+}
+.term-key{min-height:44px;min-width:44px;padding:0 8px;border-radius:8px;border:1px solid var(--border);color:var(--ink-3);font:11.5px var(--mono);flex-shrink:0}
+.term-key:active{background:var(--fill-active);color:var(--ink)}
+.term-in{flex:1;min-width:120px}
+.term-send{flex:0 0 auto}
+media (max-width:440px){
+  .topbar .seg .mode-btn{padding:0 8px}
 }
 </style>
 </head>
 <body>
 <div class="app" id="app">
   <header class="topbar">
-    <button class="icon-btn hidden" id="menuBtn" type="button" aria-label="Sessions">☰</button>
+    <button class="icon-btn hidden" id="menuBtn" type="button" aria-label="Tabs" data-icon="menu"></button>
     <div class="title-col">
       <div class="title-row">
         <span class="title" id="titleEl">hrn remote</span>
-        <span class="pill" id="rolePill"></span>
+        <span class="chip hidden" id="rolePill"></span>
       </div>
       <div class="subtitle hidden" id="subEl"></div>
     </div>
-    <div class="mode-toggle hidden" id="modeToggle">
-      <button class="mode-btn active" id="modeChatBtn" type="button">Chat</button>
+    <div class="seg hidden" id="modeToggle">
+      <button class="mode-btn active" id="modeChatBtn" type="button">Transcript</button>
       <button class="mode-btn" id="modeTermBtn" type="button">Terminal</button>
     </div>
-    <span class="pill" id="statusPill"><span class="dot"></span><span id="statusTxt">Idle</span></span>
-    <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle theme">◐</button>
+    <span class="chip" id="statusPill"><span class="dot"></span><span id="statusTxt">idle</span></span>
+    <button class="icon-btn" id="themeBtn" type="button" aria-label="Theme" data-icon="theme"></button>
   </header>
 
   <div class="banner hidden" id="bannerEl"></div>
 
   <section class="pair-screen hidden" id="pairScreen">
-    <div class="pair-card">
-      <h1><img src="/icons/icon-192.png" alt="" width="36" height="36">hrn remote</h1>
-      <p>On your computer open hrn-desk, Settings, Remote, and scan the code with this phone's camera. You can also paste a pairing link below.</p>
-      <input class="field-in" id="pairInput" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Pairing code or /r/<room>#<key> link">
-      <button class="btn accent" id="pairSubmitBtn" type="button">Connect</button>
+    <div class="pair-card glass">
+      <h1><span data-icon="mark"></span>hrn <span class="sub">remote</span></h1>
+      <ol class="pair-steps">
+        <li>On your computer open <b>hrn-desk</b>, then <b>Settings</b>, <b>Remote</b>.</li>
+        <li>Scan the pairing code with this phone's camera.</li>
+      </ol>
+      <div class="pair-or">or paste the link</div>
+      <input class="field-in" id="pairInput" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Pairing code or link">
+      <button class="btn primary" id="pairSubmitBtn" type="button">Connect</button>
       <p id="pairErr" class="hidden pair-err"></p>
     </div>
   </section>
 
   <div class="feed-wrap hidden" id="mainWrap">
     <main class="feed" id="feed"></main>
-    <button class="jump-btn hidden" id="jumpBtn" type="button">↓ Latest</button>
+    <button class="jump-btn hidden" id="jumpBtn" type="button"><span data-icon="down"></span>Latest</button>
   </div>
 
   <div class="term-wrap hidden" id="termWrap">
@@ -383,31 +521,37 @@ select.field-in{appearance:auto}
       <button class="term-key" data-seq="up" type="button">↑</button>
       <button class="term-key" data-seq="down" type="button">↓</button>
       <button class="term-key" data-seq="enter" type="button">↵</button>
-      <input class="field-in term-in" id="termInput" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Raw terminal input…">
-      <button class="send-btn term-send" id="termSendBtn" type="button">Send</button>
+      <input class="field-in term-in" id="termInput" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Raw terminal input">
+      <button class="btn small term-send" id="termSendBtn" type="button">Send</button>
     </div>
   </div>
 
-  <section class="sheet hidden" id="approvalSheet"></section>
-  <section class="sheet ask hidden" id="askSheet"></section>
-
-  <div class="queue-wrap hidden" id="queueWrap"></div>
-  <footer class="composer hidden" id="composer">
-    <textarea id="promptInput" rows="1" placeholder="Message agent…"></textarea>
-    <button class="stop-btn hidden" id="stopBtn" type="button">Stop</button>
-    <button class="send-btn" id="sendBtn" type="button">Send</button>
-  </footer>
+  <div class="dock" id="dock">
+    <section class="glass tray hidden" id="approvalSheet"></section>
+    <section class="glass tray hidden" id="askSheet"></section>
+    <div class="glass hidden" id="queueWrap"></div>
+    <footer class="glass composer hidden" id="composer">
+      <textarea id="promptInput" rows="1" placeholder="Message this tab"></textarea>
+      <div class="comp-row" id="compRow">
+        <span class="cpill hidden" id="compDriver"></span>
+        <span class="cpill hidden" id="compModel"></span>
+        <span class="comp-hint" id="compHint"></span>
+        <button class="circle stop-btn hidden" id="stopBtn" type="button" aria-label="Stop"><i><b></b></i></button>
+        <button class="circle send-btn" id="sendBtn" type="button" aria-label="Send"><i data-icon="up"></i></button>
+      </div>
+    </footer>
+  </div>
 </div>
 
 <div class="drawer-backdrop hidden" id="drawerBackdrop">
   <aside class="drawer" id="drawer">
     <div class="drawer-head">
-      <strong id="drawerTitle">Workspaces</strong>
-      <button class="icon-btn" id="drawerCloseBtn" type="button" aria-label="Close">✕</button>
+      <div class="brand"><span data-icon="mark"></span><span id="drawerTitle">hrn</span><span class="sub" id="drawerHost"></span></div>
+      <button class="icon-btn" id="drawerCloseBtn" type="button" aria-label="Close" data-icon="close"></button>
     </div>
     <div class="drawer-search">
       <input class="field-in" id="sessSearch" type="search" placeholder="Search tabs">
-      <button class="btn accent hidden" id="newTabToggleBtn" type="button">+ New Mux Tab</button>
+      <button class="btn new-tab hidden" id="newTabToggleBtn" type="button"><span data-icon="plus"></span>New tab</button>
     </div>
     <div class="new-form hidden" id="newTabForm">
       <select class="field-in" id="newTabDriverIn">
@@ -418,12 +562,12 @@ select.field-in{appearance:auto}
       </select>
       <input class="field-in" id="newTabTitleIn" type="text" placeholder="Tab title (optional)">
       <input class="field-in" id="newTabCwdIn" type="text" placeholder="Working directory (e.g. .)">
-      <button class="btn ok" id="newTabCreateBtn" type="button">Launch Tab</button>
+      <button class="btn primary" id="newTabCreateBtn" type="button">Launch tab</button>
     </div>
     <div class="drawer-list" id="sessList"></div>
     <div class="drawer-foot hidden" id="drawerFoot">
-      <div class="sess-meta" id="deviceMeta"></div>
-      <button class="btn ghost" id="logoutBtn" type="button">Disconnect</button>
+      <div class="meta" id="deviceMeta"></div>
+      <button class="btn quiet small" id="logoutBtn" type="button">Disconnect</button>
     </div>
   </aside>
 </div>
@@ -453,6 +597,79 @@ const newTabToggleBtn = $("newTabToggleBtn"), newTabForm = $("newTabForm");
 const newTabDriverIn = $("newTabDriverIn"), newTabTitleIn = $("newTabTitleIn"), newTabCwdIn = $("newTabCwdIn"), newTabCreateBtn = $("newTabCreateBtn");
 const toastEl = $("toastEl");
 const queueWrap = $("queueWrap"), drawerFoot = $("drawerFoot"), deviceMeta = $("deviceMeta"), logoutBtn = $("logoutBtn");
+const compDriver = $("compDriver"), compModel = $("compModel"), compHint = $("compHint"), drawerHost = $("drawerHost");
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+// 16px grid, stroked with currentColor; "f:" marks a filled shape.
+const ICONS = {
+  menu: ["M2.5 4.5h11M2.5 8h11M2.5 11.5h11"],
+  close: ["M4 4l8 8M12 4l-8 8"],
+  theme: ["M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2z", "f:M8 2a6 6 0 0 1 0 12z"],
+  down: ["M8 3v10M4 9l4 4 4-4"],
+  up: ["M8 13V3M4 7l4-4 4 4"],
+  chevR: ["M6 3.5L10.5 8 6 12.5"],
+  chevD: ["M3.5 6L8 10.5 12.5 6"],
+  check: ["M3 8.5l3.2 3L13 4.5"],
+  cross: ["M4 4l8 8M12 4l-8 8"],
+  think: ["M8 2.2a4.3 4.3 0 0 0-2.6 7.7c.5.4.8 1 .8 1.6v.5h3.6v-.5c0-.6.3-1.2.8-1.6A4.3 4.3 0 0 0 8 2.2z", "M6.4 14h3.2"],
+  shell: ["M2.5 3.5h11v9h-11z", "M5 6.5l2 1.5-2 1.5M8.5 10h2.5"],
+  read: ["M4 2h5.5L12 4.5V14H4z", "M9.5 2v2.5H12M6 8h4M6 10.5h4"],
+  edit: ["M10.5 2.8l2.7 2.7-7.4 7.4H3.1v-2.7z", "M9 4.3l2.7 2.7"],
+  search: ["M7 3a4 4 0 1 0 0 8 4 4 0 0 0 0-8z", "M10 10l3.5 3.5"],
+  web: ["M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2z", "M2 8h12M8 2c1.8 1.7 2.6 3.7 2.6 6S9.8 12.3 8 14M8 2C6.2 3.7 5.4 5.7 5.4 8s.8 4.3 2.6 6"],
+  agent: ["M8 2.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z", "M3.5 13.5c.6-2.3 2.3-3.5 4.5-3.5s3.9 1.2 4.5 3.5"],
+  tool: ["M10.2 2.6a3 3 0 0 0-3.6 4L2.8 10.4a1.3 1.3 0 0 0 1.8 1.8l3.8-3.8a3 3 0 0 0 4-3.6L10.6 6.6 9.4 5.4z"],
+  plan: ["M3 4h1.5M3 8h1.5M3 12h1.5M6.5 4h6.5M6.5 8h6.5M6.5 12h6.5"],
+  clock: ["M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11z", "M8 5v3.2l2 1.3"],
+  shield: ["M8 2l5 2v3.8c0 3-2.1 5.2-5 6.2-2.9-1-5-3.2-5-6.2V4z"],
+  info: ["M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2z", "M8 7.2V11", "f:M7.3 4.6h1.4V6H7.3z"],
+  note: ["M3 3.5h10v7H7l-3 2.5v-2.5H3z"],
+  plus: ["M8 3v10M3 8h10"],
+};
+
+function icon(name, cls) {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("aria-hidden", "true");
+  if (cls) svg.setAttribute("class", cls);
+  for (const d of ICONS[name] || []) {
+    const p = document.createElementNS(SVG_NS, "path");
+    const filled = d.startsWith("f:");
+    p.setAttribute("d", filled ? d.slice(2) : d);
+    p.setAttribute("fill", filled ? "currentColor" : "none");
+    if (!filled) {
+      p.setAttribute("stroke", "currentColor");
+      p.setAttribute("stroke-width", "1.4");
+      p.setAttribute("stroke-linecap", "round");
+      p.setAttribute("stroke-linejoin", "round");
+    }
+    svg.appendChild(p);
+  }
+  return svg;
+}
+
+// The desk's brand mark: three bus lines joining into one output.
+function brandMark() {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("aria-hidden", "true");
+  const add = (tag, attrs) => {
+    const n = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+    svg.appendChild(n);
+  };
+  add("path", { d: "M7 3H11M4.5 8H9M7 13H11", fill: "none", stroke: "currentColor", "stroke-opacity": ".28", "stroke-width": "2", class: "bus" });
+  add("path", { d: "M2 3H7L9 8M2 13H7L9 8M9 8H14", fill: "none", stroke: "currentColor", "stroke-width": "2", "stroke-linejoin": "round" });
+  add("circle", { cx: "2", cy: "3", r: "2", fill: "currentColor" });
+  add("circle", { cx: "2.25", cy: "8", r: "1.6", fill: "none", stroke: "currentColor", "stroke-width": "1.3" });
+  add("circle", { cx: "13.75", cy: "8", r: "2.25", fill: "currentColor" });
+  add("circle", { cx: "2", cy: "13", r: "2", fill: "#8e97e6", class: "acc" });
+  return svg;
+}
+
+for (const slot of document.querySelectorAll("[data-icon]")) {
+  slot.appendChild(slot.dataset.icon === "mark" ? brandMark() : icon(slot.dataset.icon));
+}
 
 // An installed home-screen app starts a fresh session each launch, so the bearer lives in
 // localStorage; tokens left in sessionStorage by older builds are migrated once.
@@ -491,7 +708,9 @@ const state = {
   pendingAsks: [],
   toolCards: new Map(),
   seenNodeIds: new Set(),
-  stream: { thinkingEl: null, thinkingPre: null, thinkingDet: null, textBox: null, textMd: null, textRaw: "", rafPending: false },
+  stream: { thinking: null, thinkStart: 0, thinkingPre: null, thinkingDet: null, textBox: null, textMd: null, textRaw: "", rafPending: false },
+  evTs: 0,
+  approvalLines: new Map(),
   lastOptimisticUser: null,
   muxAvailable: false,
   muxTabs: [],
@@ -545,17 +764,32 @@ function setBanner(msg, kind) {
   bannerEl.className = "banner" + (kind ? " " + kind : "");
 }
 
-function initTheme() {
+const THEME_ORDER = ["system", "dark", "light"];
+const themeQuery = window.matchMedia ? window.matchMedia("(prefers-color-scheme: light)") : null;
+
+function themePref() {
   const saved = localStorage.getItem(THEME_KEY);
-  if (saved === "light" || saved === "dark") {
-    document.documentElement.dataset.theme = saved;
-  } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
-    document.documentElement.dataset.theme = "light";
-  }
+  return THEME_ORDER.includes(saved) ? saved : "system";
+}
+
+function applyTheme() {
+  const pref = themePref();
+  const light = pref === "light" || (pref === "system" && Boolean(themeQuery && themeQuery.matches));
+  document.documentElement.dataset.theme = light ? "light" : "dark";
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.content = light ? "#f9fafc" : "#0b0c10";
+  themeBtn.setAttribute("aria-label", "Theme: " + pref);
+  themeBtn.title = "Theme: " + pref;
+}
+
+function initTheme() {
+  applyTheme();
+  if (themeQuery) themeQuery.addEventListener("change", applyTheme);
   themeBtn.addEventListener("click", () => {
-    const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
-    document.documentElement.dataset.theme = next;
+    const next = THEME_ORDER[(THEME_ORDER.indexOf(themePref()) + 1) % THEME_ORDER.length];
     localStorage.setItem(THEME_KEY, next);
+    applyTheme();
+    showToast("Theme: " + next, false);
   });
 }
 
@@ -588,8 +822,8 @@ function isTerminalView() {
 
 function updateHeader() {
   const isCtrl = state.role === "control";
-  rolePill.textContent = isCtrl ? "Control" : "View";
-  rolePill.className = "pill" + (isCtrl ? " live" : "");
+  rolePill.textContent = "view only";
+  rolePill.classList.toggle("hidden", isCtrl || !state.transport);
   menuBtn.classList.toggle("hidden", !(state.transport === "direct" && isMuxHost()));
   newTabToggleBtn.classList.toggle("hidden", !isCtrl || !state.muxAvailable);
 
@@ -603,27 +837,31 @@ function updateHeader() {
     mainWrap.classList.toggle("hidden", showTerm);
   }
 
-  let cls = "pill";
-  let txt = "Idle";
-  if (!state.connected) { cls += " blocked pulse"; txt = "Reconnecting"; }
+  let cls = "chip";
+  let txt = "idle";
+  if (!state.connected) { cls += " pulse"; txt = "reconnecting"; }
   else if (state.pendingApprovals.length > 0 || state.pendingAsks.length > 0 || state.agentStatus === "blocked" || state.agentStatus === "waiting_input") {
-    cls += " blocked pulse"; txt = "Needs input";
+    cls += " strong pulse"; txt = "needs you";
   } else if (state.busy || state.agentStatus === "working" || state.agentStatus === "starting" || state.agentStatus === "running") {
-    cls += " working pulse"; txt = "Working";
+    cls += " pulse"; txt = "working";
   } else if (state.agentStatus === "error" || state.agentStatus === "failed") {
-    cls += " err"; txt = "Error";
-  } else {
-    cls += " live"; txt = "Live";
+    cls += " err"; txt = "error";
   }
   statusPill.className = cls + (state.transport ? "" : " hidden");
   statusTxt.textContent = txt;
 
   const parts = [];
-  if (state.model) parts.push(state.model);
+  const tab = state.activeView === "mux_tab" ? currentMuxTab() : null;
+  if (tab) {
+    if (tab.driver) parts.push(String(tab.driver));
+    if (tab.model) parts.push(String(tab.model));
+    else if (state.model && state.model !== String(tab.driver || "")) parts.push(state.model.replace(/^.* \u00b7 /, ""));
+  } else if (state.model) parts.push(state.model);
   if (state.host && state.host.host_name) parts.push(state.host.host_name);
-  if (state.transport === "relay" && state.relay.room) parts.push("E2E room");
+  if (state.transport === "relay" && state.relay.room) parts.push("e2e room");
   subEl.textContent = parts.join(" · ");
   subEl.classList.toggle("hidden", parts.length === 0);
+  drawerHost.textContent = state.host && state.host.host_name ? state.host.host_name : "";
 
   updateComposer();
   updateTermBar();
@@ -635,7 +873,7 @@ function updateTermBar() {
   const controls = termBar.querySelectorAll(".term-key, .term-in, .term-send");
   if (!isCtrl) {
     controls.forEach((n) => n.classList.add("hidden"));
-    if (!ro) termBar.appendChild(el("div", "readonly-bar", "View-only terminal stream"));
+    if (!ro) termBar.appendChild(el("div", "readonly-bar", "View only terminal"));
   } else {
     if (ro) ro.remove();
     controls.forEach((n) => n.classList.remove("hidden"));
@@ -656,22 +894,37 @@ function updateComposer() {
     promptInput.classList.add("hidden");
     sendBtn.classList.add("hidden");
     stopBtn.classList.add("hidden");
-    if (!ro) composer.appendChild(el("div", "readonly-bar", "View-only session — live updates enabled"));
+    if (!ro) composer.appendChild(el("div", "readonly-bar", "View only, live updates"));
     return;
   }
   if (ro) ro.remove();
   promptInput.classList.remove("hidden");
-  sendBtn.classList.remove("hidden");
+  compRowState();
+  const tab = state.activeView === "mux_tab" ? currentMuxTab() : null;
+  const driver = tab ? String(tab.driver || "") : "";
+  const model = tab ? String(tab.model || "") : (state.model || "");
+  compDriver.textContent = driver;
+  compDriver.classList.toggle("hidden", !driver);
+  compModel.textContent = model;
+  compModel.classList.toggle("hidden", !model);
   if (state.activeView === "mux_tab") {
-    stopBtn.classList.toggle("hidden", !state.busy);
-    promptInput.placeholder = state.busy ? "Queue the next prompt…" : "Message this tab…";
-    sendBtn.textContent = state.busy ? "Queue" : "Send";
+    promptInput.placeholder = state.busy ? "Queue the next prompt" : "Message " + ((tab && tab.title) || "this tab");
+    compHint.textContent = state.busy ? "queues" : "";
     renderQueueCard();
     return;
   }
-  stopBtn.classList.toggle("hidden", !state.busy);
-  promptInput.placeholder = state.busy ? "Steer running agent…" : "Message agent…";
-  sendBtn.textContent = state.busy ? "Steer" : "Send";
+  promptInput.placeholder = state.busy ? "Steer the running agent" : "Message the agent";
+  compHint.textContent = state.busy ? "steers this turn" : "";
+}
+
+// As on the desk: a running turn with an empty composer offers Stop, anything typed offers Send.
+function compRowState() {
+  const hasText = promptInput.value.trim().length > 0;
+  const stop = state.busy && !hasText;
+  stopBtn.classList.toggle("hidden", !stop);
+  sendBtn.classList.toggle("hidden", stop);
+  sendBtn.classList.toggle("ready", hasText);
+  sendBtn.setAttribute("aria-label", state.busy ? (state.activeView === "mux_tab" ? "Queue" : "Steer") : "Send");
 }
 
 function scrollToBottom(force) {
@@ -797,18 +1050,6 @@ function renderMarkdown(container, src) {
   }
 }
 
-function renderDiffBox(diffText) {
-  const box = el("div", "diff-box");
-  for (const line of String(diffText || "").split("\n")) {
-    let cls = "diff-line";
-    if (line.startsWith("@@")) cls += " hunk";
-    else if (line.startsWith("+") && !line.startsWith("+++")) cls += " add";
-    else if (line.startsWith("-") && !line.startsWith("---")) cls += " del";
-    box.appendChild(el("div", cls, line));
-  }
-  return box;
-}
-
 function summarizeToolArgs(rawArgs) {
   if (!rawArgs) return "";
   try {
@@ -858,47 +1099,89 @@ function ensureEmptyState() {
   }
 }
 
+function clockLabel(ms) {
+  if (!ms) return "";
+  const d = new Date(ms);
+  return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+}
+
+function durationLabel(ms) {
+  if (ms === undefined || ms === null || !isFinite(ms) || ms < 0) return "";
+  if (ms < 1000) return Math.round(ms) + "ms";
+  const s = ms / 1000;
+  if (s < 10) return s.toFixed(1) + "s";
+  if (s < 60) return Math.round(s) + "s";
+  const m = Math.floor(s / 60);
+  return m + "m " + String(Math.round(s % 60)).padStart(2, "0") + "s";
+}
+
+function firstLine(text, max) {
+  const line = String(text || "").trim().split("\n").find((l) => l.trim()) || "";
+  return line.length > max ? line.slice(0, max) + "..." : line;
+}
+
+function eventTs() { return state.evTs || Date.now(); }
+
 function appendUserBubble(text, images) {
   removeEmptyState();
-  const box = el("div", "msg user");
-  const head = el("div", "msg-head");
-  head.appendChild(el("span", "", "You"));
-  box.appendChild(head);
-  box.appendChild(el("pre", "raw-pre", text || ""));
+  const turn = el("div", "turn");
+  const head = el("div", "turn-head");
+  head.appendChild(el("span", "turn-who", "You"));
+  const when = clockLabel(state.evTs);
+  if (when) head.appendChild(el("span", "turn-when", when));
+  turn.appendChild(head);
+  const body = el("div", "prompt", text || "");
   if (Array.isArray(images)) {
     for (const att of images) {
       const img = safeImageNode(att);
-      if (img) box.appendChild(img);
+      if (img) body.appendChild(img);
     }
   }
-  feed.appendChild(box);
+  turn.appendChild(body);
+  feed.appendChild(turn);
   scrollToBottom(false);
+}
+
+function setThinkLabel(t, live, ms) {
+  t.lbl.textContent = live ? "Thinking"
+    : (ms >= 1000 ? "Thought for " + durationLabel(ms) : (ms > 0 ? "Thought briefly" : "Thought"));
+  t.det.classList.toggle("live", Boolean(live));
+}
+
+function syncThinkPreview(t) {
+  const closed = t.det.classList.contains("closed");
+  t.preview.textContent = closed ? firstLine(t.pre.textContent, 140) : "";
+  clearEl(t.chev);
+  t.chev.appendChild(icon(closed ? "chevR" : "chevD", "chev"));
 }
 
 function appendThinkingCard(reasoning, live) {
   removeEmptyState();
-  const det = el("details", "card-det think");
-  const sum = el("summary");
-  const icon = el("span", "tool-icon" + (live ? " run" : ""));
-  if (!live) icon.textContent = "✦";
-  sum.appendChild(icon);
-  sum.appendChild(el("span", "", live ? "Thinking…" : "Reasoning"));
-  det.appendChild(sum);
-  const body = el("div", "det-body");
-  const pre = el("pre", "raw-pre", reasoning || "");
-  body.appendChild(pre);
-  det.appendChild(body);
+  const det = el("div", "think");
+  const row = el("button", "think-row");
+  row.type = "button";
+  row.appendChild(icon("think", "glyph"));
+  const lbl = el("span", "lbl");
+  row.appendChild(lbl);
+  const chev = el("span");
+  row.appendChild(chev);
+  const preview = el("span", "preview");
+  row.appendChild(preview);
+  const pre = el("div", "think-body", reasoning || "");
+  det.appendChild(row);
+  det.appendChild(pre);
+  const t = { det, sum: row, pre, lbl, chev, preview };
+  row.addEventListener("click", () => { det.classList.toggle("closed"); syncThinkPreview(t); });
+  setThinkLabel(t, live, 0);
+  syncThinkPreview(t);
   feed.appendChild(det);
   scrollToBottom(false);
-  return { det, icon, sum, pre };
+  return t;
 }
 
 function appendAssistantBubble(markdownText) {
   removeEmptyState();
-  const box = el("div", "msg assistant");
-  const head = el("div", "msg-head");
-  head.appendChild(el("span", "", "Assistant"));
-  box.appendChild(head);
+  const box = el("div", "msg");
   const md = el("div", "md");
   renderMarkdown(md, markdownText);
   box.appendChild(md);
@@ -912,62 +1195,164 @@ function toolLabel(name) {
   return String(name || "tool").split(/[\s:`(]/)[0] || "tool";
 }
 
+function toolKind(name) {
+  const n = toolLabel(name).toLowerCase().replace(/^mcp__.*__/, "");
+  if (/^(bash|shell|run|exec|execute|command|powershell|terminal)/.test(n)) return { label: "Run", glyph: "shell", shell: true };
+  if (/^(read|view|cat|open|read_file)/.test(n)) return { label: "Read", glyph: "read" };
+  if (/^(write|create|write_file)/.test(n)) return { label: "Write", glyph: "edit" };
+  if (/(edit|patch|replace|multiedit)/.test(n)) return { label: "Edit", glyph: "edit" };
+  if (/^(grep|glob|search|find|ls|list)/.test(n)) return { label: "Search", glyph: "search" };
+  if (/(fetch|web|http|browse)/.test(n)) return { label: "Fetch", glyph: "web" };
+  if (/(task|agent|subagent|delegate)/.test(n)) return { label: "Agent", glyph: "agent" };
+  const raw = String(name || "tool").split("__").pop();
+  return { label: toolLabel(raw), glyph: "tool" };
+}
+
+function parseArgs(rawArgs) {
+  if (!rawArgs) return null;
+  if (typeof rawArgs === "object") return rawArgs;
+  try { const v = JSON.parse(rawArgs); return v && typeof v === "object" ? v : null; } catch (_) { return null; }
+}
+
+// What the card body shows for the arguments: the full command for shells, the payload for
+// writes and edits, the rest as JSON. Null when the header subject already says it all.
+function argsBlock(kind, rawArgs) {
+  const obj = parseArgs(rawArgs);
+  if (!obj) {
+    const s = String(rawArgs || "").trim();
+    return s.length > 72 ? { label: "args", text: s } : null;
+  }
+  const cmd = obj.command || obj.cmd;
+  if (kind.shell && typeof cmd === "string") {
+    return cmd.length > 60 || cmd.includes("\n") ? { label: "", text: "$ " + cmd, cmd: true } : null;
+  }
+  for (const k of ["content", "new_string", "patch", "diff", "input", "prompt"]) {
+    if (typeof obj[k] === "string" && obj[k].trim()) return { label: k, text: obj[k].replace(/\n$/, "") };
+  }
+  const keys = Object.keys(obj);
+  if (keys.length <= 1) return null;
+  return { label: "args", text: JSON.stringify(obj, null, 2) };
+}
+
+const TOOL_PREVIEW_LINES = 10;
+
+function renderToolOutput(card) {
+  const lines = card.output.replace(/\s+$/, "").split("\n");
+  const total = card.output.trim() ? lines.length : 0;
+  card.outSec.classList.toggle("hidden", total === 0);
+  if (total === 0) return;
+  const tail = card.running || card.failed;
+  const limit = card.showAll ? 400 : TOOL_PREVIEW_LINES;
+  let shown = lines, hidden = 0;
+  if (lines.length > limit) {
+    hidden = lines.length - limit;
+    shown = tail ? lines.slice(-limit) : lines.slice(0, limit);
+  }
+  card.outPre.textContent = (hidden > 0 && tail ? hidden + " earlier lines\n" : "") + shown.join("\n")
+    + (hidden > 0 && !tail ? "\n" + hidden + " more lines" : "");
+  card.more.classList.toggle("hidden", !(hidden > 0 || card.showAll && total > TOOL_PREVIEW_LINES));
+  card.more.textContent = card.showAll ? "Show less" : "Show all " + total + " lines";
+}
+
+function syncToolHeader(card) {
+  card.det.classList.toggle("err", card.failed);
+  card.durEl.textContent = card.running && !card.durationMs ? "" : durationLabel(card.durationMs);
+  clearEl(card.mark);
+  card.mark.className = "mark" + (card.failed ? " err" : "");
+  if (card.running) card.mark.appendChild(el("span", "run"));
+  else card.mark.appendChild(icon(card.failed ? "cross" : "check"));
+  const hasBody = !card.argsSec.classList.contains("hidden") || card.output.trim() || card.imgSec.childNodes.length > 0;
+  card.chev.classList.toggle("hidden", !hasBody);
+  clearEl(card.chev);
+  card.chev.appendChild(icon(card.det.classList.contains("open") ? "chevD" : "chevR", "chev"));
+}
+
 function upsertToolCard(callId, name, argsRaw, running) {
   removeEmptyState();
   let card = callId ? state.toolCards.get(callId) : null;
   if (!card) {
-    const det = el("details", "card-det");
-    const sum = el("summary");
-    const icon = el("span", "tool-icon " + (running ? "run" : "ok"));
-    if (!running) icon.textContent = "✓";
-    const nameEl = el("span", "tool-name", toolLabel(name));
-    const targetEl = el("span", "tool-target", summarizeToolArgs(argsRaw));
-    sum.appendChild(icon); sum.appendChild(nameEl); sum.appendChild(targetEl);
-    det.appendChild(sum);
+    const kind = toolKind(name);
+    const det = el("div", "tool");
+    const head = el("button", "tool-h");
+    head.type = "button";
+    head.appendChild(icon(kind.glyph, "glyph"));
+    const nameEl = el("span", "tool-label", kind.label);
+    const targetEl = el("span", "tool-subject", summarizeToolArgs(argsRaw));
+    const exitEl = el("span", "tool-exit hidden");
+    const durEl = el("span", "tool-dur");
+    const chev = el("span");
+    const mark = el("span", "mark");
+    for (const n of [nameEl, targetEl, exitEl, durEl, chev, mark]) head.appendChild(n);
+    det.appendChild(head);
 
-    const body = el("div", "det-body");
-    const argsSec = el("div");
-    argsSec.appendChild(el("div", "sec-lbl", "Arguments"));
-    const argsPre = el("pre", "raw-pre", prettyJson(argsRaw));
+    const body = el("div", "tool-body");
+    const argsSec = el("div", "hidden");
+    const argsLbl = el("div", "blk-lbl");
+    const argsPre = el("div", "blk");
+    argsSec.appendChild(argsLbl);
     argsSec.appendChild(argsPre);
     body.appendChild(argsSec);
-
     const outSec = el("div", "hidden");
-    outSec.appendChild(el("div", "sec-lbl", "Output"));
-    const outPre = el("pre", "raw-pre", "");
+    outSec.appendChild(el("div", "blk-lbl", "output"));
+    const outPre = el("div", "blk out");
     outSec.appendChild(outPre);
+    const more = el("button", "card-more hidden");
+    more.type = "button";
+    outSec.appendChild(more);
     body.appendChild(outSec);
-
-    const diffSec = el("div", "hidden");
-    body.appendChild(diffSec);
-
     const imgSec = el("div");
     body.appendChild(imgSec);
-
     det.appendChild(body);
     feed.appendChild(det);
-    card = { det, icon, nameEl, targetEl, argsSec, argsPre, outSec, outPre, diffSec, imgSec };
+
+    card = {
+      det, head, nameEl, targetEl, exitEl, durEl, chev, mark, kind, argsSec, argsLbl, argsPre,
+      outSec, outPre, more, imgSec, diffSec: null, output: "", running: Boolean(running), failed: false,
+      startedMs: eventTs(), durationMs: null, showAll: false, touched: false,
+    };
+    const c = card;
+    head.addEventListener("click", () => {
+      c.touched = true;
+      det.classList.toggle("open");
+      syncToolHeader(c);
+    });
+    more.addEventListener("click", () => { c.showAll = !c.showAll; renderToolOutput(c); });
     if (callId) state.toolCards.set(callId, card);
-    if (!argsRaw) argsSec.classList.add("hidden");
-    scrollToBottom(false);
+    if (!running) card.running = false;
   }
+  if (argsRaw) {
+    if (!card.targetEl.textContent) card.targetEl.textContent = summarizeToolArgs(argsRaw);
+    const blk = argsBlock(card.kind, argsRaw);
+    card.argsSec.classList.toggle("hidden", !blk);
+    if (blk) {
+      card.argsLbl.textContent = blk.label;
+      card.argsLbl.classList.toggle("hidden", !blk.label);
+      card.argsPre.className = "blk" + (blk.cmd ? " cmd" : "");
+      card.argsPre.textContent = blk.text;
+    }
+  }
+  if (running && !card.touched) card.det.classList.add("open");
+  syncToolHeader(card);
+  scrollToBottom(false);
   return card;
 }
 
-function finishToolCard(callId, name, output, isError, diff, images) {
+function appendToolOutput(card, delta) {
+  card.output += delta;
+  renderToolOutput(card);
+  syncToolHeader(card);
+}
+
+function finishToolCard(callId, name, output, isError, diff, images, durationMs, exitCode) {
   const card = upsertToolCard(callId, name, "", false);
-  card.icon.className = "tool-icon " + (isError ? "err" : "ok");
-  card.icon.textContent = isError ? "✗" : "✓";
-  card.det.classList.toggle("tool-err", Boolean(isError));
-  if (output !== undefined && output !== null && String(output).length > 0) {
-    card.outSec.classList.remove("hidden");
-    card.outPre.textContent = String(output);
-  }
-  if (diff) {
-    clearEl(card.diffSec);
-    card.diffSec.classList.remove("hidden");
-    card.diffSec.appendChild(el("div", "sec-lbl", "Diff"));
-    card.diffSec.appendChild(renderDiffBox(diff));
+  card.running = false;
+  card.failed = Boolean(isError);
+  card.durationMs = typeof durationMs === "number" ? durationMs
+    : (state.evTs && card.startedMs && state.evTs > card.startedMs ? state.evTs - card.startedMs : null);
+  if (output !== undefined && output !== null && String(output).length > 0) card.output = String(output);
+  if (typeof exitCode === "number" && exitCode !== 0) {
+    card.exitEl.textContent = "exit " + exitCode;
+    card.exitEl.classList.remove("hidden");
   }
   if (Array.isArray(images)) {
     for (const att of images) {
@@ -975,46 +1360,179 @@ function finishToolCard(callId, name, output, isError, diff, images) {
       if (img) card.imgSec.appendChild(img);
     }
   }
+  renderToolOutput(card);
+  if (!card.touched) {
+    const multi = card.output.trim().split("\n").length > 1;
+    card.det.classList.toggle("open", card.failed || multi);
+  }
+  syncToolHeader(card);
+  if (diff) attachDiffCard(card, "", diff);
   scrollToBottom(false);
+}
+
+function parseUnifiedDiff(text) {
+  const out = [];
+  let oldNo = 0, newNo = 0, added = 0, removed = 0;
+  for (const line of String(text || "").replace(/\r\n/g, "\n").split("\n")) {
+    if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff ") || line.startsWith("index ")) continue;
+    const h = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+    if (h) {
+      oldNo = Number(h[1]); newNo = Number(h[2]);
+      out.push({ kind: "hunk", g: "", t: line });
+    } else if (line.startsWith("+")) {
+      out.push({ kind: "add", g: String(newNo++).padStart(4) + " +", t: line.slice(1) }); added++;
+    } else if (line.startsWith("-")) {
+      out.push({ kind: "del", g: String(oldNo++).padStart(4) + " -", t: line.slice(1) }); removed++;
+    } else if (line.startsWith(" ") || (line === "" && out.length > 0)) {
+      out.push({ kind: "ctx", g: String(newNo).padStart(4) + "  ", t: line.slice(1) }); oldNo++; newNo++;
+    }
+  }
+  while (out.length && out[out.length - 1].kind === "ctx" && !out[out.length - 1].t) out.pop();
+  return { lines: out, added, removed };
+}
+
+function renderDiffLines(lines, limit) {
+  const box = el("div", "diff-lines");
+  for (const l of lines.slice(0, limit)) {
+    const row = el("div", "dl " + l.kind);
+    row.appendChild(el("span", "g", l.g));
+    row.appendChild(el("span", "t", l.t));
+    box.appendChild(row);
+  }
+  return box;
+}
+
+function renderDiffBox(diffText) {
+  return renderDiffLines(parseUnifiedDiff(diffText).lines, 400);
+}
+
+const DIFF_PREVIEW_LINES = 12;
+
+function diffCard(path, diff) {
+  const parsed = parseUnifiedDiff(diff);
+  const card = el("div", "card");
+  const head = el("div", "diff-h");
+  head.appendChild(icon("edit"));
+  head.appendChild(el("span", "tool-label", "Edit"));
+  const p = String(path || "");
+  const cut = p.replace(/\\/g, "/").lastIndexOf("/");
+  const file = el("span", "diff-file");
+  file.appendChild(el("b", "", cut >= 0 ? p.slice(cut + 1) : (p || "diff")));
+  if (cut > 0) file.appendChild(el("span", "", p.slice(0, cut)));
+  head.appendChild(file);
+  head.appendChild(el("span", "n-add", "+" + parsed.added));
+  head.appendChild(el("span", "n-del", "−" + parsed.removed));
+  card.appendChild(head);
+  let open = false;
+  let lines = renderDiffLines(parsed.lines, DIFF_PREVIEW_LINES);
+  card.appendChild(lines);
+  const hidden = parsed.lines.length - DIFF_PREVIEW_LINES;
+  if (hidden > 0) {
+    const more = el("button", "card-more", "Show " + hidden + " more lines");
+    more.type = "button";
+    more.addEventListener("click", () => {
+      open = !open;
+      const next = renderDiffLines(parsed.lines, open ? 2000 : DIFF_PREVIEW_LINES);
+      card.replaceChild(next, lines);
+      lines = next;
+      more.textContent = open ? "Collapse" : "Show " + hidden + " more lines";
+    });
+    card.appendChild(more);
+  }
+  return card;
+}
+
+function attachDiffCard(toolCard, path, diff) {
+  const subject = path || (toolCard ? toolCard.targetEl.textContent : "");
+  const card = diffCard(subject, diff);
+  if (toolCard) {
+    if (toolCard.diffSec) toolCard.diffSec.replaceWith(card);
+    else toolCard.det.after(card);
+    toolCard.diffSec = card;
+  } else {
+    removeEmptyState();
+    feed.appendChild(card);
+  }
+}
+
+function appendStatusLine(glyph, who, text, err) {
+  removeEmptyState();
+  const row = el("div", "status-line" + (err ? " err" : ""));
+  row.appendChild(icon(glyph));
+  if (who) row.appendChild(el("span", "who", who));
+  const t = el("span", "txt", text || "");
+  row.appendChild(t);
+  feed.appendChild(row);
+  scrollToBottom(false);
+  return { row, t };
+}
+
+function appendDiagnostic(message, isErr) {
+  removeEmptyState();
+  const box = el("div", "diag" + (isErr ? " err" : ""));
+  box.appendChild(icon("info"));
+  box.appendChild(el("div", "", firstLine(message, 400)));
+  feed.appendChild(box);
+  scrollToBottom(false);
+}
+
+// A quiet inline record of each approval, updated in place once it is decided.
+function noteApproval(req) {
+  if (!req || !req.id || state.approvalLines.has(req.id)) return;
+  const line = appendStatusLine("shield", toolLabel(req.tool_name), "awaiting approval", false);
+  state.approvalLines.set(req.id, line);
+}
+
+function resolveApprovalLine(id, approved) {
+  const word = approved ? "approved" : "denied";
+  const line = state.approvalLines.get(id);
+  if (line) line.t.textContent = word;
+  else appendStatusLine("shield", "", word + " tool call", false);
 }
 
 function appendTodoCard(phases) {
   if (!Array.isArray(phases) || phases.length === 0) return;
   removeEmptyState();
-  const det = el("details", "card-det");
-  const sum = el("summary");
-  sum.appendChild(el("span", "tool-icon ok", "☑"));
-  sum.appendChild(el("span", "", "Tasks"));
-  det.appendChild(sum);
-  const body = el("div", "det-body");
-  const glyph = { pending: "☐", in_progress: "◐", completed: "☑", abandoned: "⊘" };
+  const card = el("div", "card plan");
+  const tasks = phases.flatMap((p) => p.tasks || []);
+  const head = el("div", "plan-h");
+  head.appendChild(icon("plan"));
+  head.appendChild(el("span", "", "Plan"));
+  head.appendChild(el("span", "n", tasks.filter((t) => t.status === "completed").length + "/" + tasks.length));
+  card.appendChild(head);
+  const glyph = { pending: "○", in_progress: "◐", completed: "✓", abandoned: "×" };
   for (const ph of phases) {
-    if (ph.name) body.appendChild(el("div", "sec-lbl", ph.name));
+    if (ph.name) card.appendChild(el("div", "plan-ph", ph.name));
     for (const t of (ph.tasks || [])) {
-      const row = el("div", "todo-item");
-      row.appendChild(el("span", "", glyph[t.status] || "☐"));
+      const row = el("div", "todo " + (t.status || "pending"));
+      row.appendChild(el("span", "g", glyph[t.status] || glyph.pending));
       row.appendChild(el("span", "", t.content || ""));
-      body.appendChild(row);
+      card.appendChild(row);
     }
   }
-  det.appendChild(body);
-  feed.appendChild(det);
+  feed.appendChild(card);
   scrollToBottom(false);
 }
 
+function appendFold(title, text) {
+  removeEmptyState();
+  const t = appendThinkingCard(text, false);
+  t.lbl.textContent = title;
+  t.sum.replaceChild(icon("note", "glyph"), t.sum.firstChild);
+  t.det.classList.add("closed");
+  syncThinkPreview(t);
+}
+
 function finalizeStreamSlot() {
-  if (state.stream.thinkingDet) {
-    const sum = state.stream.thinkingDet.querySelector("summary");
-    if (sum) {
-      clearEl(sum);
-      sum.appendChild(el("span", "tool-icon", "✦"));
-      sum.appendChild(el("span", "", "Reasoning"));
-    }
+  const t = state.stream.thinking;
+  if (t) {
+    const start = state.stream.thinkStart;
+    setThinkLabel(t, false, start ? eventTs() - start : 0);
   }
   if (state.stream.textMd && state.stream.textRaw) {
     renderMarkdown(state.stream.textMd, state.stream.textRaw);
   }
-  state.stream = { thinkingEl: null, thinkingPre: null, thinkingDet: null, textBox: null, textMd: null, textRaw: "", rafPending: false };
+  state.stream = { thinking: null, thinkStart: 0, thinkingPre: null, thinkingDet: null, textBox: null, textMd: null, textRaw: "", rafPending: false };
 }
 
 function renderDagNode(node) {
@@ -1045,27 +1563,19 @@ function renderDagNode(node) {
       finishToolCard(msg.tool_call_id, msg.tool_name || "tool", msg.content || "", Boolean(msg.is_error), null, msg.images);
     }
   } else if (p.kind === "summary" || p.kind === "branch_summary") {
-    const det = el("details", "card-det");
-    const sum = el("summary");
-    sum.appendChild(el("span", "tool-icon", "◈"));
-    sum.appendChild(el("span", "", p.kind === "summary" ? "Compacted summary" : "Branch summary"));
-    det.appendChild(sum);
-    const body = el("div", "det-body");
-    body.appendChild(el("pre", "raw-pre", p.text || ""));
-    det.appendChild(body);
-    feed.appendChild(det);
+    appendFold(p.kind === "summary" ? "Compacted summary" : "Branch summary", p.text || "");
   } else if (p.kind === "fork_marker") {
-    feed.appendChild(el("div", "note-pill", "Fork: " + (p.label || "")));
+    appendStatusLine("note", "fork", p.label || "");
   } else if (p.kind === "model_change") {
     if (p.selector) state.model = p.selector;
-    feed.appendChild(el("div", "note-pill", "Model → " + (p.selector || "")));
+    appendStatusLine("note", "model", p.selector || "");
     updateHeader();
   } else if (p.kind === "label" && p.label) {
-    feed.appendChild(el("div", "note-pill", "Label: " + p.label));
+    appendStatusLine("note", "label", p.label);
   } else if (p.kind === "todo_board") {
     appendTodoCard(p.phases);
   } else if (p.kind === "session_exit" && p.reason && p.reason !== "normal") {
-    feed.appendChild(el("div", "note-pill err", "Turn ended: " + p.reason));
+    appendStatusLine("info", "", "Turn ended: " + p.reason, true);
   }
 }
 
@@ -1088,16 +1598,18 @@ function handleAgentEvent(ev) {
       updateHeader();
       break;
     case "steer_injected":
-      feed.appendChild(el("div", "note-pill steer", "Steered: " + (ev.text || "")));
-      scrollToBottom(false);
+      appendStatusLine("note", "steered", ev.text || "");
       break;
     case "thinking_delta":
-      if (!state.stream.thinkingDet) {
+      if (!state.stream.thinking) {
         const t = appendThinkingCard("", true);
+        state.stream.thinking = t;
         state.stream.thinkingDet = t.det;
         state.stream.thinkingPre = t.pre;
+        state.stream.thinkStart = eventTs();
       }
       state.stream.thinkingPre.textContent += String(ev.delta || "");
+      if (state.stream.thinking.det.classList.contains("closed")) syncThinkPreview(state.stream.thinking);
       scrollToBottom(false);
       break;
     case "text_delta":
@@ -1123,13 +1635,12 @@ function handleAgentEvent(ev) {
       break;
     case "tool_delta": {
       const card = upsertToolCard(ev.call_id, "tool", "", true);
-      card.outSec.classList.remove("hidden");
-      card.outPre.textContent += String(ev.delta || "");
+      appendToolOutput(card, String(ev.delta || ""));
       scrollToBottom(false);
       break;
     }
     case "tool_done":
-      finishToolCard(ev.call_id, ev.name, ev.output, Boolean(ev.is_error), ev.diff, ev.images);
+      finishToolCard(ev.call_id, ev.name, ev.output, Boolean(ev.is_error), ev.diff, ev.images, ev.duration_ms, ev.exit_code);
       if (state.pendingAsks.length > 0) {
         if (state.pendingAsks.some((a) => a.id === ev.call_id)) {
           state.pendingAsks = state.pendingAsks.filter((a) => a.id !== ev.call_id);
@@ -1145,6 +1656,7 @@ function handleAgentEvent(ev) {
     case "approval_requested":
       if (ev.request && !state.pendingApprovals.some((a) => a.id === ev.request.id)) {
         state.pendingApprovals.push(ev.request);
+        noteApproval(ev.request);
         renderApprovalSheet();
         updateHeader();
       }
@@ -1152,9 +1664,8 @@ function handleAgentEvent(ev) {
     case "approval_resolved":
       state.pendingApprovals = state.pendingApprovals.filter((a) => a.id !== ev.id);
       renderApprovalSheet();
-      feed.appendChild(el("div", "note-pill", ev.approved ? "Approved tool call" : "Denied tool call"));
+      resolveApprovalLine(ev.id, ev.approved);
       updateHeader();
-      scrollToBottom(false);
       break;
     case "ask_requested":
       if (ev.request && !state.pendingAsks.some((a) => a.id === ev.request.id)) {
@@ -1170,29 +1681,18 @@ function handleAgentEvent(ev) {
       if (ev.model) { state.model = ev.model; updateHeader(); }
       break;
     case "compacted":
-      feed.appendChild(el("div", "note-pill", "Compacted context (" + (ev.method || "summary") + ")"));
-      scrollToBottom(false);
+      appendStatusLine("note", "compacted", ev.method || "summary");
       break;
     case "assistant_note":
       if (ev.text) appendAssistantBubble(ev.text);
       break;
     case "advisor_note": {
-      const det = el("details", "card-det");
-      const sum = el("summary");
-      sum.appendChild(el("span", "tool-icon", "★"));
-      sum.appendChild(el("span", "", "Advisor (" + (ev.model || "review") + ")"));
-      det.appendChild(sum);
-      const body = el("div", "det-body");
-      body.appendChild(el("pre", "raw-pre", ev.note || ""));
-      det.appendChild(body);
-      feed.appendChild(det);
-      scrollToBottom(false);
+      appendFold("Advisor " + (ev.model || "review"), ev.note || "");
       break;
     }
     case "goal_updated":
       if (ev.goal && ev.goal.objective) {
-        feed.appendChild(el("div", "note-pill", "Goal: " + ev.goal.objective));
-        scrollToBottom(false);
+        appendStatusLine("note", "goal", ev.goal.objective);
       }
       break;
     case "turn_done":
@@ -1215,7 +1715,7 @@ function handleAgentEvent(ev) {
       state.agentStatus = "error";
       if (state.pendingApprovals.length > 0) { state.pendingApprovals = []; renderApprovalSheet(); }
       if (state.pendingAsks.length > 0) { state.pendingAsks = []; renderAskSheet(); }
-      feed.appendChild(el("div", "note-pill err", "Error: " + (ev.message || ev.code || "turn failed")));
+      appendDiagnostic(ev.message || ev.code || "turn failed", true);
       updateHeader();
       scrollToBottom(false);
       break;
@@ -1225,46 +1725,47 @@ function handleAgentEvent(ev) {
 }
 
 // ---- Approval Sheet ----
+function trayButton(label, key, cls, onClick) {
+  const b = el("button", "btn" + (cls ? " " + cls : ""));
+  b.type = "button";
+  b.appendChild(el("span", "", label));
+  if (key) b.appendChild(el("span", "k", key));
+  b.addEventListener("click", onClick);
+  return b;
+}
+
 function renderApprovalSheet() {
   clearEl(approvalSheet);
   if (state.pendingApprovals.length === 0) { approvalSheet.classList.add("hidden"); return; }
   approvalSheet.classList.remove("hidden");
   const req = state.pendingApprovals[0];
-  const head = el("div", "sheet-head");
-  const left = el("div", "title-row");
-  left.appendChild(el("span", "pill blocked", "Approval"));
-  left.appendChild(el("span", "tool-name", toolLabel(req.tool_name)));
-  if (req.tier) left.appendChild(el("span", "pill", req.tier));
-  head.appendChild(left);
+  approvalSheet.appendChild(el("div", "tray-rim"));
+  const body = el("div", "tray-body");
+  const head = el("div", "tray-head");
+  head.appendChild(el("span", "diamond", "◆"));
+  head.appendChild(el("span", "tool-n", toolLabel(req.tool_name)));
+  if (req.tier) head.appendChild(el("span", "chip", String(req.tier).toLowerCase()));
   if (state.pendingApprovals.length > 1) {
-    head.appendChild(el("span", "pill", "+" + (state.pendingApprovals.length - 1) + " more"));
+    head.appendChild(el("span", "more", "+" + (state.pendingApprovals.length - 1) + " more"));
   }
-  approvalSheet.appendChild(head);
-  if (req.reason) approvalSheet.appendChild(el("div", "subtitle", req.reason));
-  approvalSheet.appendChild(el("div", "sheet-cmd", req.summary || "(no summary)"));
-  if (req.diff) approvalSheet.appendChild(renderDiffBox(req.diff));
+  body.appendChild(head);
+  body.appendChild(el("div", "tray-sum", req.summary || "(no summary)"));
+  if (req.reason) body.appendChild(el("div", "tray-reason", req.reason));
+  if (Array.isArray(req.targets) && req.targets.length > 0) {
+    body.appendChild(el("div", "tray-targets", req.targets.join("  ·  ")));
+  }
+  if (req.diff) body.appendChild(renderDiffBox(req.diff));
+  approvalSheet.appendChild(body);
 
   if (state.role !== "control") {
-    approvalSheet.appendChild(el("div", "readonly-bar", "Awaiting approval from host (view-only)"));
+    approvalSheet.appendChild(el("div", "readonly-bar", "Waiting for approval on the computer (view only)"));
     return;
   }
-  const actions = el("div", "sheet-actions");
+  const actions = el("div", "tray-actions");
   const onlyOnce = Array.isArray(req.choices) && req.choices.length === 1 && req.choices[0] === "once";
-  const allowBtn = el("button", "btn ok", "Allow once");
-  allowBtn.type = "button";
-  allowBtn.addEventListener("click", () => sendApproval(req.id, true, false));
-  actions.appendChild(allowBtn);
-
-  if (!onlyOnce) {
-    const alwaysBtn = el("button", "btn accent", "Always");
-    alwaysBtn.type = "button";
-    alwaysBtn.addEventListener("click", () => sendApproval(req.id, true, true));
-    actions.appendChild(alwaysBtn);
-  }
-  const denyBtn = el("button", "btn danger", "Deny");
-  denyBtn.type = "button";
-  denyBtn.addEventListener("click", () => sendApproval(req.id, false, false));
-  actions.appendChild(denyBtn);
+  actions.appendChild(trayButton("Allow once", "", "primary approve", () => sendApproval(req.id, true, false)));
+  if (!onlyOnce) actions.appendChild(trayButton("Always", "", "always", () => sendApproval(req.id, true, true)));
+  actions.appendChild(trayButton("Deny", "", "deny", () => sendApproval(req.id, false, false)));
   approvalSheet.appendChild(actions);
 }
 
@@ -1274,9 +1775,13 @@ function renderAskSheet() {
   if (state.pendingAsks.length === 0) { askSheet.classList.add("hidden"); return; }
   askSheet.classList.remove("hidden");
   const req = state.pendingAsks[0];
-  const head = el("div", "sheet-head");
-  head.appendChild(el("span", "pill working", "Agent question"));
-  askSheet.appendChild(head);
+  askSheet.appendChild(el("div", "tray-rim"));
+  const tray = el("div", "tray-body");
+  const head = el("div", "tray-head");
+  head.appendChild(el("span", "diamond", "\u25c6"));
+  head.appendChild(el("span", "tool-n", "question"));
+  tray.appendChild(head);
+  askSheet.appendChild(tray);
 
   const items = (req.form && Array.isArray(req.form.items)) ? req.form.items : [];
   const collectors = [];
@@ -1284,7 +1789,7 @@ function renderAskSheet() {
 
   for (const item of items) {
     if (item && item.Text) {
-      askSheet.appendChild(el("div", "subtitle", item.Text.text || ""));
+      tray.appendChild(el("div", "tray-sum", item.Text.text || ""));
     } else if (item && item.Field) {
       const f = item.Field;
       if (f.kind && typeof f.kind === "object" && "Hidden" in f.kind) {
@@ -1299,10 +1804,10 @@ function renderAskSheet() {
       if (f.kind === "One" || f.kind === "Many" || f.kind === "Flag") {
         const multi = f.kind === "Many";
         const selected = new Set(opts.filter((o) => o.checked).map((o) => o.value));
-        const chips = el("div", "chips");
+        const chips = el("div", "opts");
         const chipNodes = [];
         for (const opt of opts) {
-          const btn = el("button", "chip" + (selected.has(opt.value) ? " sel" : ""), opt.label || opt.value);
+          const btn = el("button", "opt" + (selected.has(opt.value) ? " sel" : ""), opt.label || opt.value);
           btn.type = "button";
           btn.addEventListener("click", () => {
             if (multi) {
@@ -1321,7 +1826,7 @@ function renderAskSheet() {
         if (f.other || opts.length === 0) {
           customIn = el("input", "field-in");
           customIn.type = "text";
-          customIn.placeholder = "Custom answer…";
+          customIn.placeholder = "Your own answer";
           wrap.appendChild(customIn);
         }
         collectors.push(() => {
@@ -1342,28 +1847,30 @@ function renderAskSheet() {
         const inp = el(spec.multiline ? "textarea" : "input", "field-in");
         if (!spec.multiline) inp.type = "text";
         inp.value = spec.value || "";
-        inp.placeholder = spec.placeholder || "Type your answer…";
+        inp.placeholder = spec.placeholder || "Your answer";
         wrap.appendChild(inp);
         collectors.push(() => inp.value.trim());
         namers.push(() => [f.name, inp.value.trim() || undefined]);
       }
-      askSheet.appendChild(wrap);
+      tray.appendChild(wrap);
     }
   }
 
   if (collectors.length === 0) {
     const inp = el("input", "field-in");
-    inp.type = "text"; inp.placeholder = "Type your answer…";
-    askSheet.appendChild(inp);
+    inp.type = "text"; inp.placeholder = "Your answer";
+    tray.appendChild(inp);
     collectors.push(() => inp.value.trim());
   }
 
   if (state.role !== "control") {
-    askSheet.appendChild(el("div", "readonly-bar", "Awaiting answer from host (view-only)"));
+    askSheet.appendChild(el("div", "readonly-bar", "Waiting for an answer on the computer (view only)"));
     return;
   }
-  const submit = el("button", "btn accent", "Answer");
+  const actions = el("div", "tray-actions");
+  const submit = el("button", "btn primary", "Answer");
   submit.type = "button";
+  actions.appendChild(submit);
   submit.addEventListener("click", () => {
     const answers = collectors.map((fn) => fn());
     const named = {};
@@ -1373,7 +1880,7 @@ function renderAskSheet() {
     }
     sendAskAnswer(req.id, answers, named);
   });
-  askSheet.appendChild(submit);
+  askSheet.appendChild(actions);
 }
 
 // ---- Actions (Direct & Relay) ----
@@ -1382,6 +1889,7 @@ async function sendPromptOrSteer() {
   if (!text || state.role !== "control") return;
   promptInput.value = "";
   autoGrowInput();
+  compRowState();
   if (state.activeView === "mux_tab" && state.activeTabId) {
     if (state.busy && !daemonQueue()) {
       tabQueue(state.activeTabId).push({ id: newMsgId(), text, steering: false });
@@ -1580,7 +2088,7 @@ async function refreshWorkspaces() {
 async function refreshMe() {
   try { state.me = await apiJson("GET", "/api/me"); } catch (_) { state.me = null; }
   drawerFoot.classList.toggle("hidden", !state.me);
-  if (state.me) deviceMeta.textContent = state.me.name + " · " + (state.me.role === "control" ? "control" : "view only");
+  if (state.me) deviceMeta.textContent = state.me.name + " \u00b7 " + (state.me.role === "control" ? "control" : "view only");
 }
 
 async function refreshMuxTabs() {
@@ -1596,68 +2104,105 @@ async function refreshMuxTabs() {
   }
 }
 
+function tabNeedsYou(t) {
+  return (t.pending_approvals || 0) > 0 || (t.attention && t.attention !== "none") || t.status === "waiting_input";
+}
+
+function tabErrored(t) {
+  return t.status === "error" || t.status === "failed";
+}
+
+function sectionLabel(text, count) {
+  const sec = el("div", "sec-label");
+  sec.appendChild(el("span", "", text));
+  if (count) sec.appendChild(el("span", "n", String(count)));
+  return sec;
+}
+
 function renderSessionDrawer() {
   clearEl(sessList);
+  if (!state.muxAvailable && state.muxTabs.length === 0) return;
   const q = sessSearch.value.trim().toLowerCase();
+  const tabs = state.muxTabs.filter((t) =>
+    !q || (t.title || "").toLowerCase().includes(q) || (t.cwd || "").toLowerCase().includes(q) || String(t.driver || "").toLowerCase().includes(q)
+  );
 
-  if (state.muxAvailable || state.muxTabs.length > 0) {
-    const tabs = state.muxTabs.filter((t) =>
-      !q || (t.title || "").toLowerCase().includes(q) || (t.cwd || "").toLowerCase().includes(q) || String(t.driver || "").toLowerCase().includes(q)
-    );
-    const groups = new Map();
-    for (const t of tabs) {
-      const key = t.workspace_id || "";
-      if (!groups.has(key)) groups.set(key, []);
-      groups.get(key).push(t);
-    }
-    if (tabs.length === 0) {
-      const sec = el("div", "drawer-sec");
-      sec.appendChild(el("span", "", "Tabs"));
-      sessList.appendChild(sec);
-      sessList.appendChild(el("div", "sess-meta", "  No open tabs"));
-    }
-    for (const [wsId, list] of groups) {
+  const waiting = tabs.filter(tabNeedsYou);
+  const errors = tabs.filter((t) => !tabNeedsYou(t) && tabErrored(t));
+  sessList.appendChild(sectionLabel("Inbox", waiting.length + errors.length));
+  if (waiting.length + errors.length === 0) sessList.appendChild(el("div", "drawer-empty", "All clear"));
+  for (const t of waiting) renderTabRow(t, "inbox", false);
+  for (const t of errors) renderTabRow(t, "inbox", false);
+
+  sessList.appendChild(sectionLabel("Fleet", 0));
+  if (tabs.length === 0) sessList.appendChild(el("div", "drawer-empty", q ? "No matching tabs" : "No open tabs"));
+  const groups = new Map();
+  for (const t of tabs) {
+    const key = t.workspace_id || "";
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(t);
+  }
+  for (const [wsId, list] of groups) {
+    if (wsId) {
       const ws = state.workspaces.find((w) => w.id === wsId);
-      const sec = el("div", "drawer-sec");
-      sec.appendChild(el("span", "ws-title", ws ? (ws.name || ws.id) : (wsId || "Tabs")));
-      sec.appendChild(el("span", "", String(list.length)));
-      sessList.appendChild(sec);
-      for (const t of list) renderTabRow(t);
+      const row = el("div", "ws-row");
+      row.appendChild(icon("chevD", "chev"));
+      row.appendChild(el("span", "name", ws ? (ws.name || ws.id) : wsId));
+      const where = ws ? (ws.git_branch || String(ws.cwd || "").replace(/\\/g, "/").split("/").filter(Boolean).pop() || "") : "";
+      row.appendChild(el("span", "path", ws && where !== ws.name ? where : ""));
+      const busy = list.filter((t) => t.status === "working" || t.status === "starting").length;
+      if (busy) row.appendChild(el("span", "n", busy + " working"));
+      sessList.appendChild(row);
     }
+    for (const t of list) renderTabRow(t, "fleet", true);
   }
 }
 
 function tabDotClass(t) {
-  if ((t.pending_approvals || 0) > 0 || (t.attention && t.attention !== "none") || t.status === "waiting_input") return "sdot attention";
+  if (tabNeedsYou(t)) return "sdot attention";
   if (t.status === "working" || t.status === "starting") return "sdot working";
-  if (t.status === "error" || t.status === "exited" || t.status === "failed") return "sdot error";
+  if (tabErrored(t)) return "sdot error";
+  if (t.status === "exited") return "sdot";
   return "sdot idle";
 }
 
-function renderTabRow(t) {
+function tabStateWord(t) {
+  if (tabNeedsYou(t)) return ["needs you", "you"];
+  if (tabErrored(t)) return ["error", "err"];
+  if (t.status === "working" || t.status === "starting") return ["working", ""];
+  return null;
+}
+
+function renderTabRow(t, where, withSubs) {
   const isAct = state.activeView === "mux_tab" && state.activeTabId === t.id;
-  const btn = el("button", "sess-item" + (isAct ? " active" : ""));
+  const busy = t.status === "working" || t.status === "starting";
+  const btn = el("button", "tab-row" + (isAct ? " active" : "") + (busy ? " busy" : ""));
   btn.type = "button";
-  const top = el("div", "sess-top");
-  top.appendChild(el("span", tabDotClass(t)));
-  top.appendChild(el("span", "tab-badge" + (t.is_conductor ? " cond" : ""), String(t.driver || "hrn")));
-  top.appendChild(el("span", "", t.title || t.id));
-  btn.appendChild(top);
-  const waiting = (t.pending_approvals || 0) > 0 ? "needs approval" : (t.status || "idle");
-  btn.appendChild(el("div", "sess-meta", waiting + (t.last_message ? " · " + t.last_message : "")));
+  btn.dataset.tab = t.id;
+  btn.dataset.where = where;
+  const dot = el("span", tabDotClass(t));
+  dot.appendChild(el("i"));
+  btn.appendChild(dot);
+  btn.appendChild(el("span", "t", t.title || t.id));
+  const word = tabStateWord(t);
+  if (word) btn.appendChild(el("span", "state" + (word[1] ? " " + word[1] : ""), word[0]));
+  btn.appendChild(el("span", "badge", String(t.driver || "hrn")));
   btn.addEventListener("click", () => {
     drawerBackdrop.classList.add("hidden");
     selectMuxTab(t.id);
   });
   sessList.appendChild(btn);
+  if (!withSubs) return;
   for (const sub of (Array.isArray(t.subagents) ? t.subagents : [])) {
     const isSubAct = state.activeView === "mux_sub" && state.activeTabId === t.id && state.activeSubId === sub.id;
-    const sbtn = el("button", "sub-item" + (isSubAct ? " active" : ""));
+    const sbtn = el("button", "tab-row sub" + (isSubAct ? " active" : ""));
     sbtn.type = "button";
-    const stop = el("div", "sess-top");
-    stop.appendChild(el("span", "tab-badge", sub.tier === "tier_c" ? "C PTY" : (sub.tier === "tier_b" ? "B" : "A")));
-    stop.appendChild(el("span", "", (sub.role || sub.id) + " (" + (sub.status || "queued") + ")"));
-    sbtn.appendChild(stop);
+    const sdot = el("span", "sdot" + (sub.status === "running" ? " working" : (sub.status === "failed" ? " error" : " idle")));
+    sdot.appendChild(el("i"));
+    sbtn.appendChild(sdot);
+    sbtn.appendChild(el("span", "t", sub.role || sub.id));
+    sbtn.appendChild(el("span", "state", sub.status || "queued"));
+    sbtn.appendChild(el("span", "badge", sub.tier === "tier_c" ? "pty" : (sub.tier === "tier_b" ? "b" : "a")));
     sbtn.addEventListener("click", () => {
       drawerBackdrop.classList.add("hidden");
       selectMuxSubagent(t.id, sub.id);
@@ -1677,7 +2222,7 @@ function selectMuxTab(tabId) {
   state.tabSeq = 0;
   state.tabEvents = false;
   state.turnOpen = false;
-  state.toolCards.clear();
+  state.toolCards.clear(); state.approvalLines.clear();
   finalizeStreamSlot();
   renderApprovalSheet();
   renderAskSheet();
@@ -1722,7 +2267,7 @@ function renderCurrentMuxView() {
     for (const entry of hist) {
       if (entry.role === "user") appendUserBubble(entry.text || "");
       else if (entry.role === "assistant") appendAssistantBubble(entry.text || "");
-      else feed.appendChild(el("div", "note-pill", entry.text || ""));
+      else appendStatusLine("note", "", entry.text || "");
     }
     if (hist.length === 0 && tab.last_message) {
       appendAssistantBubble(tab.last_message);
@@ -1744,8 +2289,8 @@ function renderCurrentMuxView() {
     clearEl(feed);
     appendUserBubble(sub.prompt_preview || "(subagent prompt)");
     if (sub.summary) appendAssistantBubble(sub.summary);
-    if (sub.error) feed.appendChild(el("div", "note-pill err", "Error: " + sub.error));
-    if (sub.artifact_path) feed.appendChild(el("div", "note-pill", "Artifact: " + sub.artifact_path));
+    if (sub.error) appendDiagnostic(sub.error, true);
+    if (sub.artifact_path) appendStatusLine("note", "artifact", sub.artifact_path);
     scrollToBottom(true);
   }
 }
@@ -1862,7 +2407,9 @@ async function openTabSse(tabId) {
         try {
           const env = JSON.parse(msg.data.join("\n"));
           if (env && env.seq > state.tabSeq) state.tabSeq = env.seq;
+          state.evTs = env && typeof env.timestamp_ms === "number" ? env.timestamp_ms : 0;
           if (env && env.event) handleTabEvent(env.event);
+          state.evTs = 0;
         } catch (_) {}
       }
     }
@@ -1880,22 +2427,7 @@ async function openTabSse(tabId) {
 }
 
 function attachDiff(callId, path, diff) {
-  const card = state.toolCards.get(callId);
-  if (!card) {
-    const det = el("details", "card-det");
-    const sum = el("summary");
-    sum.appendChild(el("span", "tool-icon ok", "±"));
-    sum.appendChild(el("span", "tool-target", path || "diff"));
-    det.appendChild(sum);
-    const body = el("div", "det-body");
-    body.appendChild(renderDiffBox(diff));
-    det.appendChild(body);
-    feed.appendChild(det);
-    return;
-  }
-  card.diffSec.classList.remove("hidden");
-  card.diffSec.appendChild(el("div", "sec-lbl", path || "Diff"));
-  card.diffSec.appendChild(renderDiffBox(diff));
+  attachDiffCard(state.toolCards.get(callId) || null, path, diff);
 }
 
 function handleTabEvent(ev) {
@@ -1913,7 +2445,7 @@ function handleTabEvent(ev) {
       break;
     case "assistant_message":
       state.turnSaid = true;
-      if (state.stream.textBox || state.stream.thinkingDet) {
+      if (state.stream.textBox || state.stream.thinking) {
         if (state.stream.textMd && ev.text) state.stream.textRaw = ev.text;
         finalizeStreamSlot();
       } else {
@@ -1934,8 +2466,7 @@ function handleTabEvent(ev) {
       updateHeader();
       break;
     case "diagnostic":
-      feed.appendChild(el("div", "note-pill" + (ev.severity === "error" ? " err" : ""), ev.message || ""));
-      scrollToBottom(false);
+      appendDiagnostic(ev.message || "", ev.severity === "error");
       break;
     case "turn_done":
     case "turn_error":
@@ -2054,28 +2585,32 @@ function renderQueueCard() {
   queueWrap.classList.toggle("hidden", !show);
   if (!show) return;
   const item = waiting[0];
-  const card = el("div", "queue-card");
-  const head = el("div", "queue-head");
-  head.appendChild(el("span", "sdot working"));
-  head.appendChild(el("span", "", item.steering ? "Steering - stopping current turn" : "Queued" + (waiting.length > 1 ? " (" + waiting.length + ")" : "")));
-  card.appendChild(head);
-  card.appendChild(el("div", "queue-text", item.text));
-  const actions = el("div", "queue-actions");
-  const steer = el("button", "btn accent", "Steer");
-  steer.type = "button";
-  steer.disabled = item.steering;
-  steer.addEventListener("click", () => (remote ? queueAction("POST", item, "/steer") : steerQueued(item)));
-  const cancel = el("button", "btn ghost", "Cancel");
+  const card = el("div", "queued" + (item.steering ? " steering" : ""));
+  const head = el("div", "queued-h");
+  head.appendChild(icon("clock"));
+  head.appendChild(el("span", "w", item.steering ? "Steering" : "Queued"));
+  const more = waiting.length > 1 ? " · " + (waiting.length - 1) + " more" : "";
+  head.appendChild(el("span", "note", (item.steering ? "interrupting the turn" : "after this turn") + more));
+  if (!item.steering) {
+    const steer = el("button", "q-act strong");
+    steer.type = "button";
+    steer.id = "queueSteerBtn";
+    steer.appendChild(el("span", "", "Steer now"));
+    steer.addEventListener("click", () => (remote ? queueAction("POST", item, "/steer") : steerQueued(item)));
+    head.appendChild(steer);
+  }
+  const cancel = el("button", "q-act", "Cancel");
   cancel.type = "button";
+  cancel.id = "queueCancelBtn";
   cancel.addEventListener("click", () => {
     if (remote) { queueAction("DELETE", item, ""); return; }
     const i = q.indexOf(item);
     if (i >= 0) q.splice(i, 1);
     renderQueueCard();
   });
-  actions.appendChild(steer);
-  actions.appendChild(cancel);
-  card.appendChild(actions);
+  head.appendChild(cancel);
+  card.appendChild(head);
+  card.appendChild(el("div", "queued-text", item.text));
   queueWrap.appendChild(card);
 }
 
@@ -2124,7 +2659,7 @@ function handleMuxEvent(ev) {
       if (state.activeView === "mux_tab" && state.activeTabId === ev.tab_id && !state.tabEvents) {
         if (ev.entry.role === "user") appendUserBubble(ev.entry.text || "");
         else if (ev.entry.role === "assistant") appendAssistantBubble(ev.entry.text || "");
-        else feed.appendChild(el("div", "note-pill", ev.entry.text || ""));
+        else appendStatusLine("note", "", ev.entry.text || "");
         scrollToBottom(false);
       }
     }
@@ -2404,7 +2939,7 @@ async function selectSession(sessionId) {
   state.muxMode = "chat";
   state.sessionId = sessionId;
   state.seenNodeIds.clear();
-  state.toolCards.clear();
+  state.toolCards.clear(); state.approvalLines.clear();
   state.pendingApprovals = [];
   state.pendingAsks = [];
   finalizeStreamSlot();
@@ -2615,7 +3150,7 @@ function handleRelayHostFrame(f) {
       state.relay.expectedChunks = Number(f.total_chunks || 0);
       state.relay.chunks = new Array(state.relay.expectedChunks);
       if (state.relay.expectedChunks === 0) {
-        clearEl(feed); state.seenNodeIds.clear(); state.toolCards.clear(); ensureEmptyState();
+        clearEl(feed); state.seenNodeIds.clear(); state.toolCards.clear(); state.approvalLines.clear(); ensureEmptyState();
       }
       updateHeader();
       break;
@@ -2623,7 +3158,7 @@ function handleRelayHostFrame(f) {
       if (state.relay.chunks && f.index < state.relay.chunks.length) {
         state.relay.chunks[f.index] = f.nodes || [];
         if (state.relay.chunks.every((c) => Array.isArray(c))) {
-          clearEl(feed); state.seenNodeIds.clear(); state.toolCards.clear();
+          clearEl(feed); state.seenNodeIds.clear(); state.toolCards.clear(); state.approvalLines.clear();
           for (const chunk of state.relay.chunks) {
             for (const node of chunk) renderDagNode(node);
           }
@@ -2666,7 +3201,7 @@ function showPairScreen(errMsg) {
   state.transport = null;
   drawerBackdrop.classList.add("hidden");
   queueWrap.classList.add("hidden");
-  titleEl.textContent = "hrn remote";
+  titleEl.textContent = "";
   state.model = "";
   state.host = null;
   state.activeTabId = null;
@@ -2685,7 +3220,7 @@ function autoGrowInput() {
   promptInput.style.height = "auto";
   promptInput.style.height = Math.min(promptInput.scrollHeight, 140) + "px";
 }
-promptInput.addEventListener("input", autoGrowInput);
+promptInput.addEventListener("input", () => { autoGrowInput(); compRowState(); });
 promptInput.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
