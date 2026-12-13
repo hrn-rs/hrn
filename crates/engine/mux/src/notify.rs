@@ -443,6 +443,7 @@ mod tests {
             exit_code: None,
             turn_done_at_ms: None,
             subagents: Vec::new(),
+            queued_prompts: Vec::new(),
         }
     }
 

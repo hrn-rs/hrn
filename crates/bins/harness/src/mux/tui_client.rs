@@ -213,6 +213,7 @@ impl MuxUiBackend for IpcMuxUiBackend {
         let client = self.client.current();
         self.rt
             .block_on(client.send_tab_prompt(tab_id, prompt))
+            .map(drop)
             .map_err(|e| e.to_string())
     }
 

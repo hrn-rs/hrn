@@ -12,10 +12,10 @@ use hrn_edge_ipc::{
     AgentDriverKind, ApproveRequest, CreateSessionRequest, CreateTabRequest,
     CreateWorkspaceRequest, DaemonBackend, DaemonEvent, DaemonServer, HookIngestBody, IpcClient,
     MuxBackend, MuxConfigDto, MuxEvent, MuxEventEnvelope, MuxPtyAttachment, MuxStartupView,
-    PaneSnapshotDto, PtyInputRequest, SendPromptRequest, SessionSummaryDto, StartTurnRequest,
-    SubBatchRequest, SubResultDto, SubSpawnRequest, SubWaitRequest, SubagentPaneDto,
-    SubagentStatus, SubagentTier, TabDto, TabRole, TabStatus, WaitTabsMode, WaitTabsRequest,
-    WaitTabsResponse, WorkspaceDto, ct_eq, post_hook_sync,
+    PaneSnapshotDto, PtyInputRequest, SendPromptRequest, SendPromptResponse, SessionSummaryDto,
+    StartTurnRequest, SubBatchRequest, SubResultDto, SubSpawnRequest, SubWaitRequest,
+    SubagentPaneDto, SubagentStatus, SubagentTier, TabDto, TabRole, TabStatus, WaitTabsMode,
+    WaitTabsRequest, WaitTabsResponse, WorkspaceDto, ct_eq, post_hook_sync,
 };
 use hrn_kernel::{BoxFuture, HrnError, Result};
 use std::collections::HashMap;
@@ -145,6 +145,7 @@ impl MockMuxBackend {
             exit_code: None,
             turn_done_at_ms: None,
             subagents: Vec::new(),
+            queued_prompts: Vec::new(),
         }
     }
 }
@@ -270,8 +271,12 @@ impl MuxBackend for MockMuxBackend {
         })
     }
 
-    fn send_prompt(&self, _tab_id: String, _req: SendPromptRequest) -> BoxFuture<Result<()>> {
-        Box::pin(async { Ok(()) })
+    fn send_prompt(
+        &self,
+        _tab_id: String,
+        _req: SendPromptRequest,
+    ) -> BoxFuture<Result<SendPromptResponse>> {
+        Box::pin(async { Ok(SendPromptResponse::sent()) })
     }
 
     fn close_tab(&self, _tab_id: String) -> BoxFuture<Result<()>> {
@@ -530,14 +535,14 @@ impl MuxBackend for MockMuxBackend {
         workspace_id: String,
         tab_id: String,
         _req: SendPromptRequest,
-    ) -> BoxFuture<Result<()>> {
+    ) -> BoxFuture<Result<SendPromptResponse>> {
         let ok =
             self.tabs.lock().unwrap().iter().any(|t| {
                 t.id == tab_id && t.workspace_id.as_deref() == Some(workspace_id.as_str())
             });
         Box::pin(async move {
             if ok {
-                Ok(())
+                Ok(SendPromptResponse::sent())
             } else {
                 Err(HrnError::Auth("cross-workspace prompt denied".to_owned()))
             }

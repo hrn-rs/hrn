@@ -1418,6 +1418,9 @@ pub struct TabDto {
     /// stayed quiet and its screen showed no busy marker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_done_at_ms: Option<u64>,
+    /// Prompts waiting for the running turn to end, oldest first (structured tabs only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued_prompts: Vec<QueuedPromptDto>,
     /// Flat (`depth = 1`) leaf subagents belonging exclusively to this tab.
     #[serde(default)]
     pub subagents: Vec<SubagentPaneDto>,
@@ -1514,6 +1517,86 @@ pub struct SendPromptRequest {
     /// Optional client-supplied idempotency / optimistic-echo correlation identifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_msg_id: Option<String>,
+    /// What to do when the tab is busy (structured tabs only; PTY tabs take type-ahead).
+    #[serde(default, skip_serializing_if = "PromptMode::is_queue")]
+    pub mode: PromptMode,
+}
+
+/// How `POST /v1/mux/tabs/{id}/prompt` treats a structured tab that is mid-turn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptMode {
+    /// Wait behind the running turn and any earlier queued prompts (FIFO).
+    #[default]
+    Queue,
+    /// Go to the front of the queue and interrupt the running turn.
+    Steer,
+}
+
+impl PromptMode {
+    /// `true` for the default [`PromptMode::Queue`].
+    #[must_use]
+    pub const fn is_queue(&self) -> bool {
+        matches!(self, Self::Queue)
+    }
+}
+
+/// Whether a submitted prompt reached the agent or is waiting in the tab's queue.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptDelivery {
+    /// Handed to the agent (or typed into the PTY) right away.
+    #[default]
+    Sent,
+    /// Held in `TabDto::queued_prompts` until the running turn ends.
+    Queued,
+}
+
+/// A prompt waiting in a structured tab's daemon-side queue.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedPromptDto {
+    /// Queue item identifier (`qp_<n>`), used by the cancel and steer routes.
+    pub id: String,
+    /// Prompt text.
+    pub prompt: String,
+    /// Correlation id echoed on the `turn_start` this prompt opens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_msg_id: Option<String>,
+    /// When the prompt was queued (Unix ms).
+    pub queued_at_ms: u64,
+    /// Set once the prompt was steered: it is first in line and the running turn was interrupted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub steer: bool,
+}
+
+/// Response body for `POST /v1/mux/tabs/{id}/prompt` (old daemons answer `{"ok":true}`, which
+/// reads as [`PromptDelivery::Sent`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendPromptResponse {
+    /// Always `true` on success.
+    pub ok: bool,
+    /// Sent now or queued.
+    #[serde(default)]
+    pub delivery: PromptDelivery,
+    /// The queue item when `delivery` is `queued`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued: Option<QueuedPromptDto>,
+    /// 1-based place in the queue when `delivery` is `queued`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<usize>,
+}
+
+impl SendPromptResponse {
+    /// A prompt that went to the agent right away.
+    #[must_use]
+    pub const fn sent() -> Self {
+        Self {
+            ok: true,
+            delivery: PromptDelivery::Sent,
+            queued: None,
+            position: None,
+        }
+    }
 }
 
 /// Request body for `POST /v1/mux/panes/{pane_id}/input`.
@@ -2001,8 +2084,38 @@ pub trait MuxBackend: Send + Sync + 'static {
     fn get_tab(&self, tab_id: String) -> BoxFuture<Result<TabDto>>;
     /// Spawn a new isolated top-level tab (or opt-in Conductor `#0`) with its own `ProcessJob`.
     fn create_tab(&self, req: CreateTabRequest) -> BoxFuture<Result<TabDto>>;
-    /// Submit a prompt to `tab_id` using its driver's verified submit protocol.
-    fn send_prompt(&self, tab_id: String, req: SendPromptRequest) -> BoxFuture<Result<()>>;
+    /// Submit a prompt to `tab_id` using its driver's verified submit protocol, or queue it
+    /// behind the running turn of a busy structured tab.
+    fn send_prompt(
+        &self,
+        tab_id: String,
+        req: SendPromptRequest,
+    ) -> BoxFuture<Result<SendPromptResponse>>;
+    /// Drop a queued prompt (`DELETE /v1/mux/tabs/{id}/queue/{queued_id}`).
+    fn cancel_queued_prompt(
+        &self,
+        _tab_id: String,
+        _queued_id: String,
+    ) -> BoxFuture<Result<TabDto>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Config(
+                "prompt queue is not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Move a queued prompt to the front and interrupt the running turn
+    /// (`POST /v1/mux/tabs/{id}/queue/{queued_id}/steer`).
+    fn steer_queued_prompt(
+        &self,
+        _tab_id: String,
+        _queued_id: String,
+    ) -> BoxFuture<Result<TabDto>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Config(
+                "prompt queue is not supported by this backend".to_owned(),
+            ))
+        })
+    }
     /// Gracefully close `tab_id`, terminate its `ProcessJob`, and clean up ephemeral resources.
     fn close_tab(&self, tab_id: String) -> BoxFuture<Result<()>>;
     /// Restart `tab_id` in place (preserving its ID, index, title, role, and workspace), resuming
@@ -2155,7 +2268,7 @@ pub trait MuxBackend: Send + Sync + 'static {
         _workspace_id: String,
         _tab_id: String,
         _req: SendPromptRequest,
-    ) -> BoxFuture<Result<()>> {
+    ) -> BoxFuture<Result<SendPromptResponse>> {
         Box::pin(async {
             Err(hrn_kernel::HrnError::Auth(
                 "workspace-scoped routes are not supported by this backend".to_owned(),
@@ -2378,6 +2491,7 @@ mod tests {
             exit_code: None,
             turn_done_at_ms: None,
             subagents: Vec::new(),
+            queued_prompts: Vec::new(),
         }
     }
 

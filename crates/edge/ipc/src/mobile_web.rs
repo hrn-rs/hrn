@@ -641,9 +641,7 @@ async fn route_mux_mobile(
                 ["api", "mux", "tabs", id, "prompt"] => {
                     match read_json::<SendPromptRequest>(req, PROFILE).await {
                         Ok(body) => match mux.send_prompt((*id).to_owned(), body).await {
-                            Ok(()) => {
-                                json_ok(PROFILE, StatusCode::ACCEPTED, &OkResponse { ok: true })
-                            }
+                            Ok(res) => json_ok(PROFILE, StatusCode::ACCEPTED, &res),
                             Err(err) => err_to_response(PROFILE, &err),
                         },
                         Err(resp) => *resp,

@@ -35,6 +35,10 @@ pub const CAP_MUX_EVENTS_REPLAY: &str = "mux_events_replay";
 /// Capability: error bodies carry a stable `code` and statuses follow one kind-to-status table.
 pub const CAP_TYPED_ERRORS: &str = "typed_errors";
 
+/// Capability: a prompt to a busy structured tab is queued daemon-side (FIFO, drained when the
+/// turn ends), listed in `TabDto::queued_prompts`, and can be cancelled or steered.
+pub const CAP_PROMPT_QUEUE: &str = "prompt_queue";
+
 /// Additive feature flags advertised by this daemon build on `/v1/health` and `run.json`.
 pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAP_FILE_DIFF,
@@ -46,6 +50,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAP_CONTEXT_WINDOW,
     CAP_MUX_EVENTS_REPLAY,
     CAP_TYPED_ERRORS,
+    CAP_PROMPT_QUEUE,
 ];
 
 /// Owned copy of [`DAEMON_CAPABILITIES`] for wire payloads.

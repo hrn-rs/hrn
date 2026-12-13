@@ -11,9 +11,9 @@ use hrn_edge_ipc::{
     IpcClient, MobileApproveRequest, MobileAskAnswerRequest, MobileHostInfo, MobileWebBackend,
     MuxBackend, MuxEventEnvelope, MuxPtyAttachment, PaneSnapshotDto, PtyInputRequest,
     RestartTabRequest, RestartTabsRequest, RestartTabsResponse, SendPromptRequest,
-    SessionSummaryDto, SessionTranscriptDto, StartTurnRequest, SubBatchRequest, SubResultDto,
-    SubSpawnRequest, SubWaitRequest, SubagentPaneDto, TabDto, WaitTabsRequest, WaitTabsResponse,
-    WorkspaceDto,
+    SendPromptResponse, SessionSummaryDto, SessionTranscriptDto, StartTurnRequest, SubBatchRequest,
+    SubResultDto, SubSpawnRequest, SubWaitRequest, SubagentPaneDto, TabDto, WaitTabsRequest,
+    WaitTabsResponse, WorkspaceDto,
 };
 use hrn_harness::AgentRuntime;
 use hrn_kernel::{BoxFuture, HrnError, Result, SessionStore};
@@ -249,7 +249,11 @@ impl MuxBackend for IpcMuxProxy {
         })
     }
 
-    fn send_prompt(&self, tab_id: String, req: SendPromptRequest) -> BoxFuture<Result<()>> {
+    fn send_prompt(
+        &self,
+        tab_id: String,
+        req: SendPromptRequest,
+    ) -> BoxFuture<Result<SendPromptResponse>> {
         let client = self.client();
         Box::pin(async move { client?.send_tab_prompt_req(&tab_id, &req).await })
     }

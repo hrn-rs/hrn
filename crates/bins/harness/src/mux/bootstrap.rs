@@ -9,9 +9,10 @@ use crate::term::out;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use hrn_edge_ipc::{
     AgentDriverKind, CreateTabRequest, CreateWorkspaceRequest, IpcClient, MuxConfigDto,
-    MuxStartupView, RestartTabRequest, RestartTabsRequest, RestartTabsResponse, SendPromptRequest,
-    StructuredProtocol, TabDto, TabRole, TabStatus, TabTransport, WaitTabsMode, WaitTabsRequest,
-    WaitTabsResponse, WorkspaceDto,
+    MuxStartupView, PromptDelivery, PromptMode, RestartTabRequest, RestartTabsRequest,
+    RestartTabsResponse, SendPromptRequest, SendPromptResponse, StructuredProtocol, TabDto,
+    TabRole, TabStatus, TabTransport, WaitTabsMode, WaitTabsRequest, WaitTabsResponse,
+    WorkspaceDto,
 };
 use hrn_kernel::{HrnError, Result};
 use std::io::IsTerminal as _;
@@ -454,7 +455,10 @@ async fn run_admin_subcommand(client: &IpcClient, cmd: MuxCommand) -> Result<()>
             prompt,
             notify,
             no_notify,
-        } => run_send_subcommand(client, None, &tab, prompt, notify, no_notify).await?,
+            steer,
+        } => {
+            run_send_subcommand(client, None, &tab, prompt, (notify, no_notify), steer).await?;
+        }
         MuxCommand::Wait {
             tabs,
             any,
@@ -542,8 +546,8 @@ async fn run_send_subcommand(
     workspace_id: Option<&str>,
     tab: &str,
     prompt: String,
-    notify: bool,
-    no_notify: bool,
+    (notify, no_notify): (bool, bool),
+    steer: bool,
 ) -> Result<()> {
     let resolved = match workspace_id {
         Some(ws) => {
@@ -557,20 +561,39 @@ async fn run_send_subcommand(
         prompt,
         notify_tab_id,
         client_msg_id: None,
+        mode: if steer {
+            PromptMode::Steer
+        } else {
+            PromptMode::Queue
+        },
     };
-    match workspace_id {
+    let res = match workspace_id {
         Some(ws) => {
             client
                 .ws_send_tab_prompt_req(ws, &resolved.id, &req)
-                .await?;
+                .await?
         }
         None => client.send_tab_prompt_req(&resolved.id, &req).await?,
-    }
-    out(&format!(
-        "sent prompt to #{} ({})\n",
-        resolved.index, resolved.id
-    ));
+    };
+    out(&send_outcome_line(&resolved, &res));
     Ok(())
+}
+
+fn send_outcome_line(tab: &TabDto, res: &SendPromptResponse) -> String {
+    match (&res.queued, res.position) {
+        (Some(item), Some(pos)) if res.delivery == PromptDelivery::Queued => {
+            let how = if item.steer {
+                "steering: the running turn is interrupted and this prompt goes next"
+            } else {
+                "it goes out when the running turn ends"
+            };
+            format!(
+                "queued prompt {} for #{} ({}) at position {pos}; {how}\n",
+                item.id, tab.index, tab.id
+            )
+        }
+        _ => format!("sent prompt to #{} ({})\n", tab.index, tab.id),
+    }
 }
 
 async fn run_ws_new_session_subcommand(
@@ -646,9 +669,17 @@ async fn run_workspace_scoped_subcommand(
             prompt,
             notify,
             no_notify,
+            steer,
         } => {
-            run_send_subcommand(client, Some(workspace_id), &tab, prompt, notify, no_notify)
-                .await?;
+            run_send_subcommand(
+                client,
+                Some(workspace_id),
+                &tab,
+                prompt,
+                (notify, no_notify),
+                steer,
+            )
+            .await?;
         }
         MuxCommand::Wait {
             tabs,
@@ -1661,7 +1692,39 @@ mod tests {
             pending_approvals: 0,
             attention: hrn_edge_ipc::TabAttention::None,
             subagents: Vec::new(),
+            queued_prompts: Vec::new(),
         }
+    }
+
+    #[test]
+    fn send_reports_a_queued_prompt_with_its_place_in_line() {
+        let tab = sample_tab("tab_2", 2, TabRole::Session, "review");
+        assert_eq!(
+            send_outcome_line(&tab, &SendPromptResponse::sent()),
+            format!("sent prompt to #{} ({})\n", tab.index, tab.id)
+        );
+        let mut queued = SendPromptResponse {
+            ok: true,
+            delivery: PromptDelivery::Queued,
+            queued: Some(hrn_edge_ipc::QueuedPromptDto {
+                id: "qp_4".to_owned(),
+                prompt: "next".to_owned(),
+                client_msg_id: None,
+                queued_at_ms: 1,
+                steer: false,
+            }),
+            position: Some(2),
+        };
+        let line = send_outcome_line(&tab, &queued);
+        assert!(line.starts_with("queued prompt qp_4 for #"), "{line}");
+        assert!(
+            line.contains("position 2; it goes out when the running turn ends"),
+            "{line}"
+        );
+        if let Some(item) = queued.queued.as_mut() {
+            item.steer = true;
+        }
+        assert!(send_outcome_line(&tab, &queued).contains("steering"));
     }
 
     #[test]
