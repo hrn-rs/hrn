@@ -35,6 +35,10 @@ struct HookFileSlot {
     refcount: usize,
     original_bytes: Option<Vec<u8>>,
     created_parent_dir: bool,
+    /// Bytes of the last merge written to the file.
+    written: Vec<u8>,
+    /// Strips the `hrn-mux` entries from edited contents; `None` when they do not parse.
+    unmerge: fn(&[u8]) -> Option<Vec<u8>>,
 }
 
 static SHARED_HOOK_FILES: LazyLock<Mutex<HashMap<PathBuf, HookFileSlot>>> =
@@ -42,7 +46,8 @@ static SHARED_HOOK_FILES: LazyLock<Mutex<HashMap<PathBuf, HookFileSlot>>> =
 
 /// Refcounted RAII guard that merges `hrn-mux` hooks into a shared project file (such as
 /// `.codex/hooks.json` or `.agents/hooks.json`) and restores exact original bytes (or deletes the
-/// file and newly created parent dir) once the last referencing tab/leaf closes.
+/// file and newly created parent dir) once the last referencing tab/leaf closes. If the file was
+/// changed after the last merge, only the `hrn-mux` entries are removed from it.
 #[derive(Debug)]
 pub(crate) struct SharedFileRestoreGuard {
     path: PathBuf,
@@ -54,6 +59,7 @@ impl SharedFileRestoreGuard {
     pub(crate) fn acquire_merged(
         path: PathBuf,
         merge_fn: impl FnOnce(Option<&[u8]>) -> Result<Vec<u8>>,
+        unmerge: fn(&[u8]) -> Option<Vec<u8>>,
     ) -> Result<Self> {
         let mut table = lock_unpoisoned(&SHARED_HOOK_FILES);
         let existing_bytes = if path.is_file() {
@@ -69,10 +75,17 @@ impl SharedFileRestoreGuard {
             std::fs::create_dir_all(parent)?;
             created_parent_dir = true;
         }
-        std::fs::write(&path, merged)?;
+        std::fs::write(&path, &merged)?;
 
         if let Some(slot) = table.get_mut(&path) {
             slot.refcount = slot.refcount.saturating_add(1);
+            if existing_bytes.as_ref() != Some(&slot.written) {
+                slot.original_bytes = existing_bytes
+                    .as_deref()
+                    .map(|b| unmerge(b).unwrap_or_else(|| b.to_vec()));
+                slot.created_parent_dir = false;
+            }
+            slot.written = merged;
         } else {
             table.insert(
                 path.clone(),
@@ -80,6 +93,8 @@ impl SharedFileRestoreGuard {
                     refcount: 1,
                     original_bytes: existing_bytes,
                     created_parent_dir,
+                    written: merged,
+                    unmerge,
                 },
             );
         }
@@ -102,6 +117,14 @@ impl Drop for SharedFileRestoreGuard {
         let Some(slot) = table.remove(&self.path) else {
             return;
         };
+        if let Ok(current) = std::fs::read(&self.path)
+            && current != slot.written
+        {
+            if let Some(stripped) = (slot.unmerge)(&current) {
+                let _ = std::fs::write(&self.path, stripped);
+            }
+            return;
+        }
         if let Some(bytes) = slot.original_bytes {
             let _ = std::fs::write(&self.path, bytes);
         } else {
@@ -506,9 +529,11 @@ fn build_codex_spec(
     let codex_bin = resolve_native_codex_binary()?;
     let hooks_path = ctx.cwd.join(".codex").join("hooks.json");
     let exe_owned = hrn_exe.to_path_buf();
-    let guard = SharedFileRestoreGuard::acquire_merged(hooks_path, |existing| {
-        merge_codex_hooks_json(existing, &exe_owned)
-    })?;
+    let guard = SharedFileRestoreGuard::acquire_merged(
+        hooks_path,
+        |existing| merge_codex_hooks_json(existing, &exe_owned),
+        unmerge_codex_hooks_json,
+    )?;
     let args = build_codex_args(ctx, system_prompt, is_leaf);
     Ok((codex_bin, args, vec![CleanupGuard::RestoreFile(guard)]))
 }
@@ -565,9 +590,11 @@ fn build_agy_spec(
     let agy_bin = resolve_agy_binary()?;
     let hooks_path = ctx.cwd.join(".agents").join("hooks.json");
     let exe_owned = hrn_exe.to_path_buf();
-    let guard = SharedFileRestoreGuard::acquire_merged(hooks_path, |existing| {
-        merge_agy_hooks_json(existing, &exe_owned)
-    })?;
+    let guard = SharedFileRestoreGuard::acquire_merged(
+        hooks_path,
+        |existing| merge_agy_hooks_json(existing, &exe_owned),
+        unmerge_agy_hooks_json,
+    )?;
     let args = build_agy_args(hrn_exe, ctx, is_leaf)?;
     Ok((agy_bin, args, vec![CleanupGuard::RestoreFile(guard)]))
 }
@@ -1035,6 +1062,25 @@ pub(crate) fn merge_agy_hooks_json(existing: Option<&[u8]>, hrn_exe: &Path) -> R
     Ok(serde_json::to_vec_pretty(&root)?)
 }
 
+/// Remove the `hrn-mux` entries [`merge_codex_hooks_json`] adds, keeping everything else.
+pub(crate) fn unmerge_codex_hooks_json(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut root: Value = serde_json::from_slice(bytes).ok()?;
+    if let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) {
+        for list in hooks.values_mut().filter_map(Value::as_array_mut) {
+            list.retain(|item| !item_has_mux_tag(item, HRN_MUX_HOOK_TAG));
+        }
+        hooks.retain(|_, list| list.as_array().is_none_or(|l| !l.is_empty()));
+    }
+    serde_json::to_vec_pretty(&root).ok()
+}
+
+/// Remove the `hrn-mux` named hook [`merge_agy_hooks_json`] adds, keeping everything else.
+pub(crate) fn unmerge_agy_hooks_json(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut root: Value = serde_json::from_slice(bytes).ok()?;
+    root.as_object_mut()?.remove(HRN_MUX_HOOK_TAG);
+    serde_json::to_vec_pretty(&root).ok()
+}
+
 fn upsert_hook_array(
     hooks_obj: &mut serde_json::Map<String, Value>,
     event: &str,
@@ -1467,13 +1513,17 @@ mod tests {
         std::fs::write(&hooks_file, original).expect("seed");
 
         {
-            let g1 = SharedFileRestoreGuard::acquire_merged(hooks_file.clone(), |ex| {
-                merge_codex_hooks_json(ex, Path::new("/bin/hrn"))
-            })
+            let g1 = SharedFileRestoreGuard::acquire_merged(
+                hooks_file.clone(),
+                |ex| merge_codex_hooks_json(ex, Path::new("/bin/hrn")),
+                unmerge_codex_hooks_json,
+            )
             .expect("g1");
-            let g2 = SharedFileRestoreGuard::acquire_merged(hooks_file.clone(), |ex| {
-                merge_codex_hooks_json(ex, Path::new("/bin/hrn"))
-            })
+            let g2 = SharedFileRestoreGuard::acquire_merged(
+                hooks_file.clone(),
+                |ex| merge_codex_hooks_json(ex, Path::new("/bin/hrn")),
+                unmerge_codex_hooks_json,
+            )
             .expect("g2");
 
             let during: Value =
@@ -1511,9 +1561,11 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("mkdir");
         let hooks_file = dir.join(".agents").join("hooks.json");
         {
-            let _g = SharedFileRestoreGuard::acquire_merged(hooks_file.clone(), |ex| {
-                merge_agy_hooks_json(ex, Path::new("/bin/hrn"))
-            })
+            let _g = SharedFileRestoreGuard::acquire_merged(
+                hooks_file.clone(),
+                |ex| merge_agy_hooks_json(ex, Path::new("/bin/hrn")),
+                unmerge_agy_hooks_json,
+            )
             .expect("acquire");
             assert!(hooks_file.is_file());
         }
@@ -1541,6 +1593,81 @@ mod tests {
         assert_eq!(commands[0], "my-hook-sink.sh run");
         assert_eq!(commands[1], "observability-hook-sink --flush");
         assert!(commands[2].contains("/bin/hrn"), "{commands:?}");
+    }
+
+    #[test]
+    fn shared_file_restore_guard_keeps_edits_made_while_merged() {
+        let dir = std::env::temp_dir().join(format!(
+            "hrn-mux-guard-edit-{}-{}",
+            std::process::id(),
+            TEMP_JSON_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let user_edit = |path: &Path| {
+            let mut v: Value =
+                serde_json::from_slice(&std::fs::read(path).expect("read")).expect("json");
+            v["hooks"]["Stop"]
+                .as_array_mut()
+                .expect("stop")
+                .push(json!({"hooks":[{"type":"command","command":"echo added"}]}));
+            std::fs::write(path, serde_json::to_vec(&v).expect("ser")).expect("write");
+        };
+        let stop_commands = |path: &Path| -> Vec<String> {
+            let v: Value =
+                serde_json::from_slice(&std::fs::read(path).expect("read")).expect("json");
+            v["hooks"]["Stop"]
+                .as_array()
+                .expect("stop")
+                .iter()
+                .map(|i| i["hooks"][0]["command"].as_str().unwrap_or("").to_owned())
+                .collect()
+        };
+
+        let existed = dir.join("a").join(".codex").join("hooks.json");
+        std::fs::create_dir_all(existed.parent().expect("parent")).expect("mkdir");
+        std::fs::write(
+            &existed,
+            br#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo user"}]}]}}"#,
+        )
+        .expect("seed");
+        let fresh = dir.join("b").join(".codex").join("hooks.json");
+        std::fs::create_dir_all(dir.join("b")).expect("mkdir");
+        for path in [&existed, &fresh] {
+            let guard = SharedFileRestoreGuard::acquire_merged(
+                path.clone(),
+                |ex| merge_codex_hooks_json(ex, Path::new("/bin/hrn")),
+                unmerge_codex_hooks_json,
+            )
+            .expect("acquire");
+            user_edit(path);
+            drop(guard);
+            assert!(path.is_file(), "{}", path.display());
+            let commands = stop_commands(path);
+            assert!(commands.iter().any(|c| c == "echo added"), "{commands:?}");
+            assert!(
+                !commands.iter().any(|c| c.contains("hook-sink")),
+                "{commands:?}"
+            );
+        }
+        assert_eq!(stop_commands(&existed), vec!["echo user", "echo added"]);
+
+        let acquire = |path: &Path| {
+            SharedFileRestoreGuard::acquire_merged(
+                path.to_path_buf(),
+                |ex| merge_codex_hooks_json(ex, Path::new("/bin/hrn")),
+                unmerge_codex_hooks_json,
+            )
+            .expect("acquire")
+        };
+        let g1 = acquire(&existed);
+        user_edit(&existed);
+        let g2 = acquire(&existed);
+        drop(g1);
+        drop(g2);
+        assert_eq!(
+            stop_commands(&existed),
+            vec!["echo user", "echo added", "echo added"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
