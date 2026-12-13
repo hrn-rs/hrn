@@ -358,11 +358,7 @@ pub(crate) fn clip_title(raw: &str, max_chars: usize) -> String {
 /// Parse an integer epoch (ms or seconds) or ISO-8601 / RFC3339 timestamp string into Unix ms.
 pub fn parse_timestamp_ms(val: &Value) -> Option<i64> {
     if let Some(n) = val.as_i64() {
-        return Some(if n.abs() < 10_000_000_000 {
-            n.saturating_mul(1000)
-        } else {
-            n
-        });
+        return epoch_to_ms(n);
     }
     if let Some(f) = val.as_f64()
         && f.is_finite()
@@ -372,13 +368,22 @@ pub fn parse_timestamp_ms(val: &Value) -> Option<i64> {
             reason = "timestamps fit comfortably in i64"
         )]
         let n = f as i64;
-        return Some(if n.abs() < 10_000_000_000 {
-            n.saturating_mul(1000)
-        } else {
-            n
-        });
+        return epoch_to_ms(n);
     }
     parse_iso8601_ms(val.as_str()?)
+}
+
+/// Latest instant accepted in either direction: 9999-12-31T23:59:59.999Z.
+const MAX_TS_MS: i64 = 253_402_300_799_999;
+
+/// Integer epoch in seconds (below 1e10 in magnitude) or milliseconds.
+fn epoch_to_ms(n: i64) -> Option<i64> {
+    let ms = if n.unsigned_abs() < 10_000_000_000 {
+        n * 1000
+    } else {
+        n
+    };
+    (ms.unsigned_abs() <= MAX_TS_MS.unsigned_abs()).then_some(ms)
 }
 
 /// Parse `YYYY-MM-DDTHH:MM:SS[.fff][Z|+HH:MM|-HH:MM]` into Unix milliseconds.
@@ -389,7 +394,7 @@ pub(crate) fn parse_iso8601_ms(raw: &str) -> Option<i64> {
     let year: i64 = dp.next()?.parse().ok()?;
     let month: u32 = dp.next()?.parse().ok()?;
     let day: u32 = dp.next()?.parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if !(0..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
     let (time_part, offset_secs) = split_tz_offset(rest)?;
@@ -430,6 +435,9 @@ fn split_tz_offset(rest: &str) -> Option<(&str, i64)> {
         ),
         _ => return None,
     };
+    if !(0..=23).contains(&hh) || !(0..=59).contains(&mm) {
+        return None;
+    }
     Some((time, sign * (hh * 3600 + mm * 60)))
 }
 

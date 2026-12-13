@@ -530,3 +530,28 @@ fn forbidden_credential_files_are_refused() {
     fs::create_dir_all(&omp_dir).expect("mkdir");
     assert!(discover_codex(&omp_dir).is_err());
 }
+
+#[test]
+fn timestamp_parser_rejects_out_of_range_input_without_panicking() {
+    use crate::parse_timestamp_ms;
+    assert_eq!(parse_timestamp_ms(&json!(i64::MIN)), None);
+    assert_eq!(parse_timestamp_ms(&json!(-1e300)), None);
+    for raw in [
+        "9000000000000000000-01-01T00:00:00Z",
+        "-9223372036854775808-03-01T00:00:00Z",
+        "2026-01-01T00:00:00+9999999999999999:00",
+        "2026-01-01T00:00:00+24:00",
+        "2026-01-01T00:00:00+05:60",
+    ] {
+        assert_eq!(parse_timestamp_ms(&json!(raw)), None, "{raw}");
+    }
+    assert_eq!(
+        parse_timestamp_ms(&json!("2026-01-01T05:30:00+05:30")),
+        Some(1_767_225_600_000)
+    );
+    assert_eq!(
+        parse_timestamp_ms(&json!(1_767_225_600)),
+        Some(1_767_225_600_000)
+    );
+    assert_eq!(parse_timestamp_ms(&json!(-5)), Some(-5000));
+}
