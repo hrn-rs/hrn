@@ -402,13 +402,12 @@ select.field-in{appearance:auto}
 <div class="drawer-backdrop hidden" id="drawerBackdrop">
   <aside class="drawer" id="drawer">
     <div class="drawer-head">
-      <strong id="drawerTitle">Sessions</strong>
+      <strong id="drawerTitle">Workspaces</strong>
       <button class="icon-btn" id="drawerCloseBtn" type="button" aria-label="Close">✕</button>
     </div>
     <div class="drawer-search">
-      <input class="field-in" id="sessSearch" type="search" placeholder="Search tabs & sessions…">
+      <input class="field-in" id="sessSearch" type="search" placeholder="Search tabs">
       <button class="btn accent hidden" id="newTabToggleBtn" type="button">+ New Mux Tab</button>
-      <button class="btn ghost hidden" id="newSessToggleBtn" type="button">+ New Session</button>
     </div>
     <div class="new-form hidden" id="newTabForm">
       <select class="field-in" id="newTabDriverIn">
@@ -420,12 +419,6 @@ select.field-in{appearance:auto}
       <input class="field-in" id="newTabTitleIn" type="text" placeholder="Tab title (optional)">
       <input class="field-in" id="newTabCwdIn" type="text" placeholder="Working directory (e.g. .)">
       <button class="btn ok" id="newTabCreateBtn" type="button">Launch Tab</button>
-    </div>
-    <div class="new-form hidden" id="newSessForm">
-      <input class="field-in" id="newTitleIn" type="text" placeholder="Session title">
-      <input class="field-in" id="newCwdIn" type="text" placeholder="Working directory (e.g. .)">
-      <input class="field-in" id="newModelIn" type="text" placeholder="Model (optional)">
-      <button class="btn ok" id="newSessCreateBtn" type="button">Create</button>
     </div>
     <div class="drawer-list" id="sessList"></div>
     <div class="drawer-foot hidden" id="drawerFoot">
@@ -458,11 +451,8 @@ const drawerBackdrop = $("drawerBackdrop"), drawerCloseBtn = $("drawerCloseBtn")
 const sessSearch = $("sessSearch"), sessList = $("sessList");
 const newTabToggleBtn = $("newTabToggleBtn"), newTabForm = $("newTabForm");
 const newTabDriverIn = $("newTabDriverIn"), newTabTitleIn = $("newTabTitleIn"), newTabCwdIn = $("newTabCwdIn"), newTabCreateBtn = $("newTabCreateBtn");
-const newSessToggleBtn = $("newSessToggleBtn"), newSessForm = $("newSessForm");
-const newTitleIn = $("newTitleIn"), newCwdIn = $("newCwdIn"), newModelIn = $("newModelIn"), newSessCreateBtn = $("newSessCreateBtn");
 const toastEl = $("toastEl");
 const queueWrap = $("queueWrap"), drawerFoot = $("drawerFoot"), deviceMeta = $("deviceMeta"), logoutBtn = $("logoutBtn");
-const drawerTitle = $("drawerTitle");
 
 // An installed home-screen app starts a fresh session each launch, so the bearer lives in
 // localStorage; tokens left in sessionStorage by older builds are migrated once.
@@ -600,9 +590,7 @@ function updateHeader() {
   const isCtrl = state.role === "control";
   rolePill.textContent = isCtrl ? "Control" : "View";
   rolePill.className = "pill" + (isCtrl ? " live" : "");
-  const hasDrawer = state.transport === "direct" && state.host && (state.host.mode === "daemon" || state.host.mode === "mux");
-  menuBtn.classList.toggle("hidden", !hasDrawer);
-  newSessToggleBtn.classList.toggle("hidden", !isCtrl || isMuxHost());
+  menuBtn.classList.toggle("hidden", !(state.transport === "direct" && isMuxHost()));
   newTabToggleBtn.classList.toggle("hidden", !isCtrl || !state.muxAvailable);
 
   const canTerm = Boolean(activePaneIdForView());
@@ -1612,8 +1600,6 @@ function renderSessionDrawer() {
   clearEl(sessList);
   const q = sessSearch.value.trim().toLowerCase();
 
-  drawerTitle.textContent = isMuxHost() ? "Workspaces" : "Sessions";
-  sessSearch.placeholder = isMuxHost() ? "Search tabs" : "Search tabs & sessions";
   if (state.muxAvailable || state.muxTabs.length > 0) {
     const tabs = state.muxTabs.filter((t) =>
       !q || (t.title || "").toLowerCase().includes(q) || (t.cwd || "").toLowerCase().includes(q) || String(t.driver || "").toLowerCase().includes(q)
@@ -1638,31 +1624,6 @@ function renderSessionDrawer() {
       sessList.appendChild(sec);
       for (const t of list) renderTabRow(t);
     }
-  }
-
-  if (isMuxHost()) return;
-  const sSec = el("div", "drawer-sec");
-  sSec.appendChild(el("span", "", "Sessions (" + state.sessions.length + ")"));
-  sessList.appendChild(sSec);
-  const filtered = state.sessions.filter((s) =>
-    !q || (s.title || "").toLowerCase().includes(q) || (s.cwd || "").toLowerCase().includes(q)
-  );
-  for (const s of filtered) {
-    const isAct = state.activeView === "session" && s.id === state.sessionId;
-    const btn = el("button", "sess-item" + (isAct ? " active" : ""));
-    btn.type = "button";
-    const top = el("div", "sess-top");
-    if (s.active_turn || s.status === "working") {
-      const p = el("span", "pill working pulse"); p.appendChild(el("span", "dot")); top.appendChild(p);
-    }
-    top.appendChild(el("span", "", s.title || s.id));
-    btn.appendChild(top);
-    btn.appendChild(el("div", "sess-meta", (s.model ? s.model + " · " : "") + (s.cwd || "")));
-    btn.addEventListener("click", () => {
-      drawerBackdrop.classList.add("hidden");
-      selectSession(s.id);
-    });
-    sessList.appendChild(btn);
   }
 }
 
@@ -2787,21 +2748,6 @@ newTabCreateBtn.addEventListener("click", async () => {
     selectMuxTab(created.id);
   } catch (err) { showToast(err.message || "Launch failed", true); }
 });
-newSessToggleBtn.addEventListener("click", () => newSessForm.classList.toggle("hidden"));
-newSessCreateBtn.addEventListener("click", async () => {
-  const title = newTitleIn.value.trim() || "Mobile session";
-  const cwd = newCwdIn.value.trim() || ".";
-  const model = newModelIn.value.trim() || null;
-  try {
-    const created = await apiJson("POST", "/api/sessions", { title, cwd, model });
-    newSessForm.classList.add("hidden");
-    newTitleIn.value = ""; newCwdIn.value = ""; newModelIn.value = "";
-    drawerBackdrop.classList.add("hidden");
-    await refreshSessions();
-    await selectSession(created.id);
-  } catch (err) { showToast(err.message || "Create failed", true); }
-});
-
 pairSubmitBtn.addEventListener("click", async () => {
   const raw = pairInput.value.trim();
   if (!raw) return;

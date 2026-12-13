@@ -1,6 +1,5 @@
 use super::*;
-use crate::mobile_web::{MobileApproveRequest, MobileAskAnswerRequest};
-use crate::mobile_web::{MobileHostInfo, SessionTranscriptDto};
+use crate::mobile_web::MobileHostInfo;
 use crate::protocol::{CreateSessionRequest, DaemonEvent, SessionSummaryDto, StartTurnRequest};
 use hrn_kernel::BoxFuture;
 use std::sync::Mutex;
@@ -12,39 +11,12 @@ impl MobileWebBackend for NoSessions {
     fn host_info(&self) -> MobileHostInfo {
         MobileHostInfo {
             host_name: "test-host".to_owned(),
-            mode: "daemon".to_owned(),
+            mode: "mux".to_owned(),
             active_session_id: None,
             models: Vec::new(),
             version: "0.0.0".to_owned(),
             capabilities: Vec::new(),
         }
-    }
-    fn list_sessions(&self) -> BoxFuture<Result<Vec<SessionSummaryDto>>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-    fn create_session(&self, _req: CreateSessionRequest) -> BoxFuture<Result<SessionSummaryDto>> {
-        Box::pin(async { Err(HrnError::NotFound("sessions".to_owned())) })
-    }
-    fn session_transcript(&self, _id: &str) -> BoxFuture<Result<SessionTranscriptDto>> {
-        Box::pin(async { Err(HrnError::NotFound("sessions".to_owned())) })
-    }
-    fn start_turn(&self, _id: String, _req: StartTurnRequest) -> BoxFuture<Result<()>> {
-        Box::pin(async { Err(HrnError::NotFound("sessions".to_owned())) })
-    }
-    fn steer(&self, _id: String, _text: String) -> BoxFuture<Result<()>> {
-        Box::pin(async { Err(HrnError::NotFound("sessions".to_owned())) })
-    }
-    fn interrupt(&self, _id: String) -> BoxFuture<Result<()>> {
-        Box::pin(async { Err(HrnError::NotFound("sessions".to_owned())) })
-    }
-    fn approve(&self, _id: String, _req: MobileApproveRequest) -> BoxFuture<Result<()>> {
-        Box::pin(async { Err(HrnError::NotFound("sessions".to_owned())) })
-    }
-    fn answer_ask(&self, _id: String, _req: MobileAskAnswerRequest) -> BoxFuture<Result<()>> {
-        Box::pin(async { Err(HrnError::NotFound("sessions".to_owned())) })
-    }
-    fn subscribe(&self, _id: String) -> BoxFuture<Result<broadcast::Receiver<DaemonEvent>>> {
-        Box::pin(async { Err(HrnError::NotFound("sessions".to_owned())) })
     }
 }
 

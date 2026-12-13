@@ -9,9 +9,8 @@ pub(super) use crate::session_hub::{
     lock_unpoisoned as lock, session_summary_dto,
 };
 use hrn_edge_ipc::{
-    CreateSessionRequest, DaemonEvent, MobileApproveRequest, MobileAskAnswerRequest,
-    MobileHostInfo, MobileWebBackend, MobileWebHandle, SessionSummaryDto, SessionTranscriptDto,
-    StartTurnRequest,
+    DaemonEvent, MobileApproveRequest, MobileAskAnswerRequest, MobileHostInfo, MobileWebBackend,
+    MobileWebHandle, SessionSummaryDto, SessionTranscriptDto, StartTurnRequest,
 };
 use hrn_kernel::{
     AgentEvent, ApprovalRequest, AskRequest, BoxFuture, HrnError, Result, SessionStore,
@@ -215,15 +214,6 @@ impl MobileWebBackend for RemoteLiveHub {
                 return Ok(Vec::new());
             };
             Ok(vec![session_summary_dto(meta, busy)])
-        })
-    }
-
-    fn create_session(&self, _req: CreateSessionRequest) -> BoxFuture<Result<SessionSummaryDto>> {
-        Box::pin(async {
-            Err(HrnError::Config(
-                "live /remote mirrors the active desktop TUI session · run `hrn remote pair` for multi-session mode"
-                    .to_owned(),
-            ))
         })
     }
 
