@@ -4,43 +4,35 @@
 use crate::remote_web::host_display_name;
 use crate::toml_write;
 use hrn_edge_ipc::{
-    CreateSessionRequest, DaemonEvent, DaemonHandle, MobileApproveRequest, MobileAskAnswerRequest,
-    MobileHostInfo, MobileWebBackend, MuxBackend, PairingStore, RemoteConfigDto, RemoteController,
-    SessionPolicy, SessionSummaryDto, SessionTranscriptDto, StartTurnRequest,
+    DaemonHandle, MobileHostInfo, MobileWebBackend, MuxBackend, PairingStore, RemoteConfigDto,
+    RemoteController, SessionPolicy,
 };
-use hrn_kernel::{BoxFuture, HrnError, Result};
+use hrn_kernel::Result;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::broadcast;
 use toml_edit::{Item, Table, value};
 
 const DEVICES_FILE: &str = "remote-devices.json";
 
-/// Phone backend that only exposes mux tabs; the legacy single-session API stays with
-/// `hrn remote pair`.
-pub(crate) struct DaemonMobileBackend {
+/// Phone backend that only exposes mux tabs: the daemon's in-process mux, or the
+/// `hrn remote pair` proxy to it.
+pub(crate) struct MuxMobileBackend {
     mux: Arc<dyn MuxBackend>,
     host_name: String,
+    capabilities: Vec<String>,
 }
 
-impl DaemonMobileBackend {
-    pub(crate) fn new(mux: Arc<dyn MuxBackend>) -> Self {
+impl MuxMobileBackend {
+    pub(crate) fn new(mux: Arc<dyn MuxBackend>, capabilities: Vec<String>) -> Self {
         Self {
             mux,
             host_name: host_display_name(),
+            capabilities,
         }
     }
 }
 
-fn no_sessions<T: Send + 'static>() -> BoxFuture<Result<T>> {
-    Box::pin(async {
-        Err(HrnError::NotFound(
-            "the daemon phone listener serves mux tabs only (`/api/mux/*`)".to_owned(),
-        ))
-    })
-}
-
-impl MobileWebBackend for DaemonMobileBackend {
+impl MobileWebBackend for MuxMobileBackend {
     fn host_info(&self) -> MobileHostInfo {
         MobileHostInfo {
             host_name: self.host_name.clone(),
@@ -48,42 +40,8 @@ impl MobileWebBackend for DaemonMobileBackend {
             active_session_id: None,
             models: Vec::new(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
-            capabilities: hrn_edge_ipc::protocol::daemon_capabilities(),
+            capabilities: self.capabilities.clone(),
         }
-    }
-    fn list_sessions(&self) -> BoxFuture<Result<Vec<SessionSummaryDto>>> {
-        Box::pin(async { Ok(Vec::new()) })
-    }
-    fn create_session(&self, _req: CreateSessionRequest) -> BoxFuture<Result<SessionSummaryDto>> {
-        no_sessions()
-    }
-    fn session_transcript(&self, _session_id: &str) -> BoxFuture<Result<SessionTranscriptDto>> {
-        no_sessions()
-    }
-    fn start_turn(&self, _session_id: String, _req: StartTurnRequest) -> BoxFuture<Result<()>> {
-        no_sessions()
-    }
-    fn steer(&self, _session_id: String, _text: String) -> BoxFuture<Result<()>> {
-        no_sessions()
-    }
-    fn interrupt(&self, _session_id: String) -> BoxFuture<Result<()>> {
-        no_sessions()
-    }
-    fn approve(&self, _session_id: String, _req: MobileApproveRequest) -> BoxFuture<Result<()>> {
-        no_sessions()
-    }
-    fn answer_ask(
-        &self,
-        _session_id: String,
-        _req: MobileAskAnswerRequest,
-    ) -> BoxFuture<Result<()>> {
-        no_sessions()
-    }
-    fn subscribe(
-        &self,
-        _session_id: String,
-    ) -> BoxFuture<Result<broadcast::Receiver<DaemonEvent>>> {
-        no_sessions()
     }
     fn mux_backend(&self) -> Option<Arc<dyn MuxBackend>> {
         Some(Arc::clone(&self.mux))
@@ -107,7 +65,10 @@ pub(crate) async fn start(
         }
     };
     let ctrl = RemoteController::new(
-        Arc::new(DaemonMobileBackend::new(mux)),
+        Arc::new(MuxMobileBackend::new(
+            mux,
+            hrn_edge_ipc::protocol::daemon_capabilities(),
+        )),
         Arc::new(store),
         host_key.to_owned(),
         config.clone(),

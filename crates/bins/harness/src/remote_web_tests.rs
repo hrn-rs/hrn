@@ -1,44 +1,9 @@
 use super::*;
-use hrn_edge_ipc::{MobileHostInfo, PairResponse, SessionSummaryDto, SessionTranscriptDto};
-use hrn_edge_store::SqliteStore;
-use hrn_edge_tools::StdWorkspaceFs;
-use hrn_harness::{AgentRuntime, HarnessConfig, ToolRegistry};
-use hrn_kernel::{
-    CancelFlag, ChunkSink, FinishReason, LlmProvider, LlmRequest, LlmResponse, ModelInfo,
-    ScopedFuture,
-};
+use hrn_edge_ipc::{MobileHostInfo, PairResponse, SessionSummaryDto};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-
-struct StubLlm;
-
-impl LlmProvider for StubLlm {
-    fn stream_chat<'a>(
-        &'a self,
-        _request: &'a LlmRequest,
-        _cancel: &'a CancelFlag,
-        _sink: &'a dyn ChunkSink,
-    ) -> ScopedFuture<'a, Result<LlmResponse>> {
-        Box::pin(async {
-            Ok(LlmResponse {
-                model_used: "stub".to_owned(),
-                fallback_from: None,
-                content: "ok".to_owned(),
-                reasoning: String::new(),
-                thinking_blocks: Vec::new(),
-                tool_calls: Vec::new(),
-                usage: None,
-                finish_reason: FinishReason::Stop,
-            })
-        })
-    }
-
-    fn models(&self) -> Vec<ModelInfo> {
-        Vec::new()
-    }
-}
 
 fn req(choices: Vec<ApprovalGrantScope>) -> ApprovalRequest {
     ApprovalRequest {
@@ -202,22 +167,12 @@ fn answers_to_submission_maps_all_form_field_kinds() {
 }
 
 #[tokio::test]
-async fn runtime_mobile_backend_serves_pairing_sessions_and_rbac_over_http() {
-    let store = Arc::new(SqliteStore::open_in_memory().expect("store"));
-    let runtime = AgentRuntime::new(
-        Arc::new(StubLlm),
-        Arc::clone(&store) as Arc<dyn hrn_kernel::SessionStore>,
-        ToolRegistry::default(),
-        Arc::new(StdWorkspaceFs),
-        HarnessConfig::default(),
-    );
-    let cwd = std::env::current_dir().expect("cwd");
-    let backend = Arc::new(RuntimeMobileBackend::new(
-        runtime,
-        store,
-        cwd,
-        vec!["flash".to_owned(), "opus".to_owned()],
-        None,
+async fn pair_backend_serves_mux_only_with_pairing_and_rbac_over_http() {
+    let run_file =
+        std::env::temp_dir().join(format!("hrn-pair-no-daemon-{}.json", std::process::id()));
+    let backend = Arc::new(MuxMobileBackend::new(
+        Arc::new(IpcMuxProxy::new(run_file)),
+        Vec::new(),
     ));
     let handle =
         MobileWebServer::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), backend)
@@ -225,90 +180,51 @@ async fn runtime_mobile_backend_serves_pairing_sessions_and_rbac_over_http() {
             .expect("bind");
     let addr = handle.addr();
 
-    // Pair one control device and one view-only device.
-    let ctrl_code = handle
-        .create_pairing(MobileRole::Control, Duration::from_mins(1))
-        .expect("ctrl code");
-    let (st, body) = http_call(
-        addr,
-        "POST",
-        "/api/pair",
-        None,
-        Some(&format!(r#"{{"code":"{ctrl_code}"}}"#)),
-    )
-    .await;
-    assert_eq!(st, 200, "{body}");
-    let ctrl: PairResponse = serde_json::from_str(&body).expect("ctrl pair");
-    assert_eq!(ctrl.role, MobileRole::Control);
+    let mut tokens = Vec::new();
+    for role in [MobileRole::Control, MobileRole::View] {
+        let code = handle
+            .create_pairing(role, Duration::from_mins(1))
+            .expect("code");
+        let (st, body) = http_call(
+            addr,
+            "POST",
+            "/api/pair",
+            None,
+            Some(&format!(r#"{{"code":"{code}"}}"#)),
+        )
+        .await;
+        assert_eq!(st, 200, "{body}");
+        let paired: PairResponse = serde_json::from_str(&body).expect("pair");
+        assert_eq!(paired.role, role);
+        tokens.push(paired.token);
+    }
+    let (ctrl, view) = (&tokens[0], &tokens[1]);
 
-    let view_code = handle
-        .create_pairing(MobileRole::View, Duration::from_mins(1))
-        .expect("view code");
-    let (st, body) = http_call(
-        addr,
-        "POST",
-        "/api/pair",
-        None,
-        Some(&format!(r#"{{"code":"{view_code}"}}"#)),
-    )
-    .await;
-    assert_eq!(st, 200, "{body}");
-    let view: PairResponse = serde_json::from_str(&body).expect("view pair");
-    assert_eq!(view.role, MobileRole::View);
-
-    // Host info reports daemon mode & configured models.
-    let (st, body) = http_call(addr, "GET", "/api/info", Some(&ctrl.token), None).await;
+    let (st, body) = http_call(addr, "GET", "/api/info", Some(ctrl), None).await;
     assert_eq!(st, 200, "{body}");
     let info: MobileHostInfo = serde_json::from_str(&body).expect("info");
-    assert_eq!(info.mode, "daemon");
-    assert_eq!(info.models, vec!["flash".to_owned(), "opus".to_owned()]);
+    assert_eq!(info.mode, "mux");
+    assert!(info.capabilities.is_empty(), "{:?}", info.capabilities);
 
-    // View-only token cannot create sessions (403).
+    let (st, body) = http_call(addr, "GET", "/api/sessions", Some(view), None).await;
+    assert_eq!(st, 200, "{body}");
+    let sessions: Vec<SessionSummaryDto> = serde_json::from_str(&body).expect("sessions");
+    assert!(sessions.is_empty(), "{sessions:?}");
+    let (st, _) = http_call(addr, "GET", "/api/sessions/s1/transcript", Some(view), None).await;
+    assert_eq!(st, 404);
+
     let (st, _) = http_call(
         addr,
         "POST",
-        "/api/sessions",
-        Some(&view.token),
-        Some(r#"{"title":"blocked","cwd":"."}"#),
+        "/api/mux/tabs",
+        Some(view),
+        Some(r#"{"driver":"claude","cwd":"."}"#),
     )
     .await;
     assert_eq!(st, 403);
 
-    // Control token creates a session, lists it, and reads its transcript.
-    let (st, body) = http_call(
-        addr,
-        "POST",
-        "/api/sessions",
-        Some(&ctrl.token),
-        Some(r#"{"title":"Pocket Session","cwd":"."}"#),
-    )
-    .await;
-    assert_eq!(st, 201, "{body}");
-    let created: SessionSummaryDto = serde_json::from_str(&body).expect("created");
-    assert_eq!(created.title, "Pocket Session");
-
-    let (st, body) = http_call(addr, "GET", "/api/sessions", Some(&view.token), None).await;
-    assert_eq!(st, 200, "{body}");
-    let sessions: Vec<SessionSummaryDto> = serde_json::from_str(&body).expect("sessions");
-    assert_eq!(sessions.len(), 1);
-    assert_eq!(sessions[0].id, created.id);
-
-    let (st, body) = http_call(
-        addr,
-        "GET",
-        &format!("/api/sessions/{}/transcript", created.id),
-        Some(&view.token),
-        None,
-    )
-    .await;
-    assert_eq!(st, 200, "{body}");
-    let tr: SessionTranscriptDto = serde_json::from_str(&body).expect("transcript");
-    assert_eq!(tr.meta.id, created.id);
-    assert!(!tr.busy);
-
-    // Revoking all sessions immediately invalidates bearer tokens (401).
     handle.revoke_all();
-    let (st, _) = http_call(addr, "GET", "/api/info", Some(&ctrl.token), None).await;
+    let (st, _) = http_call(addr, "GET", "/api/info", Some(ctrl), None).await;
     assert_eq!(st, 401);
 
     handle.shutdown().await;

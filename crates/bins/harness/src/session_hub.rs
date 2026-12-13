@@ -1,12 +1,8 @@
 //! Shared live session event broadcast, pending approval/ask prompt registries, and `TurnIo`
-//! channel adapters unifying `hrn daemon`, `hrn remote pair` (`RuntimeMobileBackend`), and live
-//! TUI `/remote` (`RemoteLiveHub`).
+//! channel adapters unifying `hrn daemon` and live TUI `/remote` (`RemoteLiveHub`).
 
 use crate::remote_web::{answers_to_submission, approval_decision_from_mobile};
-use hrn_edge_ipc::{
-    DaemonEvent, MobileApproveRequest, MobileAskAnswerRequest, SessionSummaryDto,
-    SessionTranscriptDto,
-};
+use hrn_edge_ipc::{DaemonEvent, SessionSummaryDto, SessionTranscriptDto};
 use hrn_harness::{SessionControl, TurnIo};
 use hrn_kernel::{
     AgentEvent, ApprovalDecision, ApprovalGate, ApprovalGrantScope, ApprovalRequest, AskHandler,
@@ -338,7 +334,7 @@ impl AskHandler for ChannelAskHandler {
     }
 }
 
-/// Multi-session registry of [`SessionChannel`]s shared by daemon and mobile web backends.
+/// Multi-session registry of [`SessionChannel`]s behind the daemon's `/v1/sessions/*`.
 #[derive(Default)]
 pub(crate) struct SessionHub {
     channels: Mutex<HashMap<String, Arc<SessionChannel>>>,
@@ -442,59 +438,6 @@ impl SessionHub {
             )))
         }
     }
-
-    /// Resolve a pending approval using mobile `(approved, always)` semantics and broadcast
-    /// [`AgentEvent::ApprovalResolved`].
-    pub(crate) fn approve_mobile(&self, session_id: &str, req: MobileApproveRequest) -> Result<()> {
-        let chan = self.channel(session_id);
-        let Some((_, decision)) =
-            chan.prompts
-                .resolve_approval_mobile(&req.call_id, req.approved, req.always)
-        else {
-            return Err(HrnError::Tool(format!(
-                "no pending approval `{}` for session `{session_id}`",
-                req.call_id
-            )));
-        };
-        chan.publish(
-            session_id,
-            AgentEvent::ApprovalResolved {
-                id: req.call_id,
-                decision,
-                resolved_by: Some("mobile".to_owned()),
-            },
-        );
-        Ok(())
-    }
-
-    /// Resolve a pending `ask` form from a mobile client.
-    pub(crate) fn answer_ask_mobile(
-        &self,
-        session_id: &str,
-        req: &MobileAskAnswerRequest,
-    ) -> Result<()> {
-        let chan = self.channel(session_id);
-        if chan
-            .prompts
-            .resolve_ask_answers(&req.id, &req.answers)
-            .is_some()
-        {
-            chan.publish(
-                session_id,
-                AgentEvent::AskResolved {
-                    id: req.id.clone(),
-                    answered: true,
-                    resolved_by: Some("mobile".to_owned()),
-                },
-            );
-            Ok(())
-        } else {
-            Err(HrnError::Tool(format!(
-                "no pending ask `{}` for session `{session_id}`",
-                req.id
-            )))
-        }
-    }
 }
 
 /// Convert persisted [`SessionMeta`] plus live turn state into a [`SessionSummaryDto`].
@@ -582,7 +525,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_hub_routes_mobile_approvals_asks_and_cancellation() {
+    async fn session_channel_routes_mobile_approvals_asks_and_cancellation() {
         let hub = SessionHub::new();
         let chan = hub.channel("s1");
         let mut rx = chan.subscribe();
@@ -597,24 +540,13 @@ mod tests {
         let gate = io.approval.expect("gate");
         let ask_handler = io.ask.expect("ask");
 
-        // Approval resolution broadcasts ApprovalRequested then ApprovalResolved.
+        // Approval resolution broadcasts ApprovalRequested and maps `always` to a session grant.
         let pending_apr = gate.await_decision(sample_approval("a1"), CancelFlag::new());
         let ev1 = rx.recv().await.expect("ev1");
         assert!(matches!(ev1.event, AgentEvent::ApprovalRequested { .. }));
-        hub.approve_mobile(
-            "s1",
-            MobileApproveRequest {
-                call_id: "a1".to_owned(),
-                approved: true,
-                always: true,
-            },
-        )
-        .expect("approve");
-        let ev2 = rx.recv().await.expect("ev2");
-        assert!(matches!(
-            ev2.event,
-            AgentEvent::ApprovalResolved { ref decision, .. } if decision.is_approved()
-        ));
+        chan.prompts
+            .resolve_approval_mobile("a1", true, true)
+            .expect("approve");
         assert_eq!(
             pending_apr.await.expect("decision"),
             ApprovalDecision::tool_session()
@@ -622,16 +554,11 @@ mod tests {
 
         // Ask form submission delivers parsed Submission.
         let pending_ask = ask_handler.ask(sample_ask("q1"), CancelFlag::new());
-        let ev3 = rx.recv().await.expect("ev3");
-        assert!(matches!(ev3.event, AgentEvent::AskRequested { .. }));
-        hub.answer_ask_mobile(
-            "s1",
-            &MobileAskAnswerRequest {
-                id: "q1".to_owned(),
-                answers: vec!["staging".to_owned()],
-            },
-        )
-        .expect("answer ask");
+        let ev2 = rx.recv().await.expect("ev2");
+        assert!(matches!(ev2.event, AgentEvent::AskRequested { .. }));
+        chan.prompts
+            .resolve_ask_answers("q1", &["staging".to_owned()])
+            .expect("answer ask");
         let sub = pending_ask.await.expect("submission");
         assert!(!sub.timed_out);
         assert_eq!(

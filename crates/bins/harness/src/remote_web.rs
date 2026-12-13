@@ -1,14 +1,10 @@
-//! `hrn remote pair` (alias `web`): opt-in multi-session mobile PWA server + QR pairing CLI,
-//! plus shared mobile approval/ask/URL helpers reused by `/remote` in the live TUI.
+//! `hrn remote pair` (alias `web`): a foreground phone server for the daemon's mux tabs with QR
+//! pairing, also on a Unix socket behind an authenticating reverse proxy, plus mobile
+//! approval/ask/URL helpers shared with `/remote` in the live TUI.
 
-#[path = "remote_web_backend.rs"]
-mod backend;
-
-pub(crate) use backend::RuntimeMobileBackend;
-
-use crate::config::Config;
+use crate::remote_daemon::MuxMobileBackend;
+use crate::remote_mux_proxy::IpcMuxProxy;
 use crate::term::{err_line, out};
-use crate::wiring::{Background, build_runtime_with_mcp, open_store};
 use hrn_edge_ipc::{MobileRole, MobileWebHandle, MobileWebServer, QrMatrix, discover_lan_addrs};
 use hrn_kernel::{
     Answer, ApprovalDecision, ApprovalGrantScope, ApprovalRequest, Field, Form, HrnError, Kind,
@@ -238,33 +234,11 @@ fn print_pairing_qr(
 }
 
 /// Run `hrn remote pair` (alias `hrn remote web`) until `q` or `Ctrl+C`.
-pub(crate) async fn run_pair(
-    cfg: &Config,
-    db_path: &Path,
-    run_file_path: &Path,
-    opts: &PairOptions,
-) -> Result<()> {
+pub(crate) async fn run_pair(run_file_path: &Path, opts: &PairOptions) -> Result<()> {
     let listen_addr = resolve_bind_addr(&opts.bind, opts.port)?;
-    let store = open_store(db_path, false)?;
-    let cwd = std::env::current_dir()?;
-    let mut cfg = cfg.clone();
-    let background = Background::new();
-    let (runtime, mcp_manager, warnings) =
-        build_runtime_with_mcp(&mut cfg, Arc::clone(&store), &cwd, &background).await?;
-    for warn in warnings {
-        err_line(&format!("warning: {warn}"));
-    }
-
-    let models: Vec<String> = hrn_edge_llm::enabled_presets(&cfg.llm)
-        .into_iter()
-        .map(|(alias, _)| alias.to_owned())
-        .collect();
-    let backend = Arc::new(RuntimeMobileBackend::new(
-        runtime,
-        store,
-        cwd,
-        models,
-        Some(run_file_path.to_path_buf()),
+    let backend = Arc::new(MuxMobileBackend::new(
+        Arc::new(IpcMuxProxy::new(run_file_path.to_path_buf())),
+        Vec::new(),
     ));
     let handle = bind_server(listen_addr, opts, backend).await?;
     let ttl = Duration::from_mins(opts.ttl_mins.max(1));
@@ -318,14 +292,13 @@ pub(crate) async fn run_pair(
     out("\nrevoking mobile pairings and stopping server...\n");
     handle.revoke_all();
     handle.shutdown().await;
-    mcp_manager.shutdown().await;
     Ok(())
 }
 
 async fn bind_server(
     listen_addr: SocketAddr,
     opts: &PairOptions,
-    backend: Arc<RuntimeMobileBackend>,
+    backend: Arc<MuxMobileBackend>,
 ) -> Result<MobileWebHandle> {
     match &opts.listen_unix {
         #[cfg(unix)]

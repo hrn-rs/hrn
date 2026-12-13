@@ -81,7 +81,7 @@ pub(crate) enum RemoteCommand {
         /// Remote host (`host` or `host:ssh_port`).
         host: String,
     },
-    /// Serve the mobile PWA and print a QR code for instant phone pairing.
+    /// Serve the phone PWA for daemon tabs in the foreground, on TCP or behind a proxy socket.
     #[command(visible_alias = "web")]
     Pair {
         /// Pair with full interactive control (default unless `--view` is set).
