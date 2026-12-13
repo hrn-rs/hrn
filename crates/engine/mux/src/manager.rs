@@ -4366,12 +4366,15 @@ impl MuxManager {
         meta: EventMeta<'_>,
         event: TabEvent,
     ) -> TabEventEnvelope {
-        if let Some(store) = &self.event_store
-            && let Ok(env) = store.append(tab_id, meta, event.clone())
-        {
-            return env;
-        }
-        let seq = self.fallback_event_seq.fetch_add(1, Ordering::Relaxed);
+        // A failed append goes out as an ephemeral `seq == 0` frame: any number here could
+        // collide with the tab's durable seq space.
+        let seq = match &self.event_store {
+            Some(store) => match store.append(tab_id, meta, event.clone()) {
+                Ok(env) => return env,
+                Err(_) => 0,
+            },
+            None => self.fallback_event_seq.fetch_add(1, Ordering::Relaxed),
+        };
         TabEventEnvelope {
             tab_id: tab_id.to_owned(),
             seq,
@@ -9486,6 +9489,31 @@ Do you want to proceed?\n\
         ] {
             assert_eq!(pty_interrupt_bytes(driver), b"\x03", "{driver:?}");
         }
+    }
+
+    #[test]
+    fn failed_event_append_is_not_numbered_in_the_durable_seq_space() {
+        let (mgr, base) = make_test_manager("append-fail", MuxConfigDto::default());
+        let ev = || TabEvent::Diagnostic {
+            severity: DiagnosticSeverity::Info,
+            message: "x".to_owned(),
+            artifact: None,
+        };
+        let first = mgr.append_tab_event("tab_1", EventMeta::default(), ev());
+        assert_eq!(first.seq, 1);
+        let db = base
+            .join("data")
+            .join(crate::event_store::TAB_EVENTS_FILENAME);
+        rusqlite::Connection::open(&db)
+            .expect("open db")
+            .execute_batch("DROP TABLE tab_events;")
+            .expect("drop");
+        let failed = mgr.append_tab_event("tab_1", EventMeta::default(), ev());
+        assert_eq!(failed.seq, 0, "a non-durable event must carry seq 0");
+        let other = mgr.append_tab_event("tab_2", EventMeta::default(), ev());
+        assert_eq!(other.seq, 0);
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[tokio::test]
