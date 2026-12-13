@@ -39,6 +39,10 @@ pub const CAP_TYPED_ERRORS: &str = "typed_errors";
 /// turn ends), listed in `TabDto::queued_prompts`, and can be cancelled or steered.
 pub const CAP_PROMPT_QUEUE: &str = "prompt_queue";
 
+/// Capability: `/v1/remote/*` manages the opt-in phone listener, pairing QR codes, and paired
+/// devices.
+pub const CAP_REMOTE_PAIRING: &str = "remote_pairing";
+
 /// Additive feature flags advertised by this daemon build on `/v1/health` and `run.json`.
 pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAP_FILE_DIFF,
@@ -51,6 +55,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAP_MUX_EVENTS_REPLAY,
     CAP_TYPED_ERRORS,
     CAP_PROMPT_QUEUE,
+    CAP_REMOTE_PAIRING,
 ];
 
 /// Owned copy of [`DAEMON_CAPABILITIES`] for wire payloads.

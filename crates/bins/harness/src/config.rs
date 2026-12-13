@@ -209,6 +209,9 @@ struct ConfigFile {
     /// Multi-workspace `hrn` daemon multiplexer settings (`[mux]`).
     #[serde(default)]
     mux: hrn_edge_ipc::MuxConfigDto,
+    /// Opt-in phone remote access served by the daemon (`[remote]`).
+    #[serde(default)]
+    remote: hrn_edge_ipc::RemoteConfigDto,
     /// Optional allowlist of enabled model selectors (path-scoped arrays resolved before lowering).
     #[serde(default)]
     enabled_models: Vec<String>,
@@ -308,6 +311,8 @@ pub(crate) struct Config {
     pub(crate) update: UpdateConfig,
     /// Multi-workspace `hrn` daemon multiplexer settings (`[mux]`).
     pub(crate) mux: hrn_edge_ipc::MuxConfigDto,
+    /// Opt-in phone remote access served by the daemon (`[remote]`).
+    pub(crate) remote: hrn_edge_ipc::RemoteConfigDto,
 }
 
 fn bad(msg: impl Into<String>) -> HrnError {
@@ -578,6 +583,7 @@ impl Config {
             commit: file.commit,
             update: file.update,
             mux: file.mux,
+            remote: file.remote,
         })
     }
 

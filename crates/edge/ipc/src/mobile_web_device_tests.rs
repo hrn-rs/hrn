@@ -10,7 +10,7 @@ async fn bind_with_mux() -> (Arc<MockMuxBackend>, MobileWebHandle) {
     let handle = MobileWebServer::bind_with_store(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
         backend,
-        PairingStore::with_policy(SessionPolicy::DEVICE),
+        Arc::new(PairingStore::with_policy(SessionPolicy::DEVICE)),
     )
     .await
     .expect("bind");

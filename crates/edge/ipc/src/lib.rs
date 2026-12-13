@@ -20,6 +20,7 @@ pub mod qr;
 pub mod relay;
 pub mod relay_ws;
 pub mod remote;
+pub mod remote_admin;
 pub mod server;
 pub mod tool_cli;
 
@@ -37,7 +38,9 @@ pub use mobile_web::{
     MobileHostInfo, MobileInfoResponse, MobileWebBackend, MobileWebHandle, MobileWebServer,
     PairRequest, PairResponse, SessionTranscriptDto, TrustedProxyUser,
 };
-pub use mobile_web_auth::{MobileRole, PairingStore, discover_lan_addrs, is_tailscale_ip};
+pub use mobile_web_auth::{
+    DeviceInfo, MobileRole, PairingStore, SessionPolicy, discover_lan_addrs, is_tailscale_ip,
+};
 pub use mux_client::{
     MuxAcpBridgeReader, MuxAcpBridgeStream, MuxAcpBridgeWriter, MuxEventStream, MuxPtyWsReader,
     MuxPtyWsStream, MuxPtyWsWriter, TabEventStream,
@@ -85,5 +88,9 @@ pub use remote::{
     DoctorReport, HostTrustStore, RemoteTarget, SshTunnel, TrustedHost, doctor_remote,
     fetch_remote_host_key, fetch_remote_run_file, parse_host_spec, parse_remote_target,
     validate_fingerprint,
+};
+pub use remote_admin::{
+    CreatePairingRequest, PairingDto, QrDto, RemoteCandidate, RemoteConfigDto, RemoteController,
+    RemoteStatusDto, RevokeAllResponse,
 };
 pub use server::{DaemonBackend, DaemonHandle, DaemonServer};

@@ -188,26 +188,33 @@ pub(crate) async fn run_daemon(
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let mux = Arc::new(hrn_mux::MuxManager::new_with_config(
         Arc::clone(&shared_runtime),
-        data_dir,
+        data_dir.clone(),
         token.clone(),
         cfg.mux.clone(),
-        config_path,
+        config_path.clone(),
         Arc::new(crate::mux::host::BinMuxHost),
     ));
     let backend = Arc::new(RuntimeDaemonBackend::new(
         Arc::clone(&shared_runtime),
         Arc::clone(&store) as Arc<dyn SessionStore>,
     ));
+    let mux_api: Arc<dyn hrn_edge_ipc::MuxBackend> =
+        Arc::new(hrn_mux::MuxBackendHandle(Arc::clone(&mux)));
     let handle = DaemonServer::bind_with_mux(
         listen_addr,
         token.clone(),
         identity.fingerprint.clone(),
         backend,
-        Some(Arc::new(hrn_mux::MuxBackendHandle(Arc::clone(&mux)))
-            as Arc<dyn hrn_edge_ipc::MuxBackend>),
+        Some(Arc::clone(&mux_api)),
     )
     .await?;
     let bound = handle.addr();
+    let remote_setup = (
+        data_dir.as_path(),
+        config_path,
+        identity.fingerprint.as_str(),
+    );
+    let remote = crate::remote_daemon::start(&handle, mux_api, remote_setup, &cfg.remote).await;
     mux.set_daemon_addr(bound);
     mux.restore_saved_workspaces();
     mux.ensure_notification_dispatcher();
@@ -250,6 +257,7 @@ pub(crate) async fn run_daemon(
     if let Some(task) = turn_hook_task {
         task.abort();
     }
+    crate::remote_daemon::stop(remote).await;
     mux.shutdown_all().await;
     handle.shutdown().await;
     if let Some(mcp_manager) = mcp_slot.lock().await.take() {
