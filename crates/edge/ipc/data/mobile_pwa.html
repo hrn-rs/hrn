@@ -3,25 +3,27 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" content="#0b0e14">
+<meta name="theme-color" content="#0a0b11">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <link rel="manifest" href="/manifest.json" crossorigin="use-credentials">
-<link rel="icon" href="data:,">
+<link rel="icon" href="/icons/icon-192.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-title" content="hrn">
 <title>hrn remote</title>
 <style>
 :root{
   color-scheme:dark;
-  --bg:#0b0e14;--surface:#121721;--card:#171e2b;--card-alt:#1d2636;--line:#263144;
-  --fg:#e6edf3;--fg-dim:#8b98ab;--fg-mute:#647185;
-  --accent:#58a6ff;--accent-bg:rgba(88,166,255,.14);
-  --user-bg:#142844;--user-line:#244878;
-  --ok:#3fb950;--ok-bg:rgba(63,185,80,.14);
-  --err:#f85149;--err-bg:rgba(248,81,73,.14);
-  --warn:#d29922;--warn-bg:rgba(210,153,34,.16);
-  --think:#a371f7;--think-bg:rgba(163,113,247,.12);
-  --diff-add:rgba(63,185,80,.18);--diff-del:rgba(248,81,73,.18);--diff-hunk:rgba(88,166,255,.15);
-  --shadow:0 8px 28px rgba(0,0,0,.45);
+  --bg:#0a0b11;--surface:#101219;--glass:rgba(16,18,25,.82);--card:#14161e;--card-alt:#1a1d27;--line:#262a36;
+  --fg:#eceef6;--fg-dim:#a3a8ba;--fg-mute:#80869a;
+  --accent:#8e97e6;--accent-bg:rgba(142,151,230,.14);--on-accent:#0a0b11;
+  --user-bg:#171b2c;--user-line:#2c3354;
+  --ok:#7cc79a;--ok-bg:rgba(124,199,154,.13);
+  --err:#e07a84;--err-bg:rgba(224,122,132,.13);
+  --warn:#d9b36a;--warn-bg:rgba(217,179,106,.14);
+  --think:#b4aaf2;--think-bg:rgba(160,150,255,.07);
+  --diff-add:rgba(124,199,154,.15);--diff-del:rgba(224,122,132,.15);--diff-hunk:rgba(142,151,230,.13);
+  --shadow:0 10px 30px rgba(0,0,0,.5);
   --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;
   --sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
 }
@@ -29,7 +31,7 @@
   color-scheme:light;
   --bg:#f4f6f9;--surface:#ffffff;--card:#ffffff;--card-alt:#eef2f7;--line:#d5dde8;
   --fg:#1b2230;--fg-dim:#576375;--fg-mute:#7b8798;
-  --accent:#0969da;--accent-bg:rgba(9,105,218,.1);
+  --accent:#4a54b8;--accent-bg:rgba(74,84,184,.1);--on-accent:#ffffff;--glass:rgba(255,255,255,.86);
   --user-bg:#dff0ff;--user-line:#a6d1ff;
   --ok:#1a7f37;--ok-bg:rgba(26,127,55,.12);
   --err:#cf222e;--err-bg:rgba(207,34,46,.11);
@@ -46,16 +48,19 @@ button{cursor:pointer;border:none;background:none;padding:0}
 .topbar{
   display:flex;align-items:center;gap:10px;
   padding:max(10px,env(safe-area-inset-top)) 12px 10px;
-  background:var(--surface);border-bottom:1px solid var(--line);flex-shrink:0;z-index:10;
+  background:var(--glass);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px);
+  border-bottom:1px solid var(--line);flex-shrink:0;z-index:10;
 }
 .icon-btn{
-  width:38px;height:38px;border-radius:10px;display:inline-flex;align-items:center;justify-content:center;
+  width:44px;height:44px;border-radius:12px;display:inline-flex;align-items:center;justify-content:center;
   background:var(--card-alt);color:var(--fg);font-size:17px;flex-shrink:0;border:1px solid var(--line);
 }
 .icon-btn:active{transform:scale(.95)}
 .title-col{min-width:0;flex:1}
 .title-row{display:flex;align-items:center;gap:6px}
 .title{font-weight:650;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.topbar:has(#modeToggle:not(.hidden)) #statusTxt{display:none}
+.topbar:has(#modeToggle:not(.hidden)) #statusPill{padding:0;width:44px;height:44px;justify-content:center}
 .subtitle{font-size:12px;color:var(--fg-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:flex;align-items:center;gap:6px}
 .pill{
   display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;
@@ -83,6 +88,7 @@ button{cursor:pointer;border:none;background:none;padding:0}
   flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;
   padding:14px 12px 24px;display:flex;flex-direction:column;gap:10px;
 }
+.feed>*{flex-shrink:0}
 .empty-state{
   margin:auto;text-align:center;color:var(--fg-dim);max-width:340px;padding:28px 16px;
 }
@@ -97,6 +103,7 @@ button{cursor:pointer;border:none;background:none;padding:0}
   background:var(--user-bg);border-color:var(--user-line);
   margin-left:24px;align-self:flex-end;max-width:min(92%,680px);
 }
+.msg.user .raw-pre{font-family:var(--sans);font-size:15px;line-height:1.45;background:none;border:0;padding:0;margin:0;max-height:none}
 .msg.assistant{margin-right:8px}
 .msg-head{
   display:flex;align-items:center;justify-content:space-between;gap:8px;
@@ -117,7 +124,7 @@ button{cursor:pointer;border:none;background:none;padding:0}
   background:var(--card-alt);border-bottom:1px solid var(--line);font-size:11px;color:var(--fg-dim);font-family:var(--mono);
 }
 .copy-btn{
-  padding:3px 9px;border-radius:6px;background:var(--card);border:1px solid var(--line);
+  min-height:32px;min-width:56px;padding:3px 10px;border-radius:8px;background:var(--card);border:1px solid var(--line);
   color:var(--fg);font-size:11px;font-family:var(--sans);font-weight:600;
 }
 .copy-btn:active{opacity:.75}
@@ -132,7 +139,7 @@ details.card-det{
 details.card-det.think{border-color:rgba(163,113,247,.35);background:var(--think-bg)}
 details.card-det.tool-err{border-color:rgba(248,81,73,.45)}
 details.card-det>summary{
-  list-style:none;display:flex;align-items:center;gap:8px;padding:9px 12px;cursor:pointer;
+  list-style:none;display:flex;align-items:center;gap:8px;padding:9px 12px;min-height:44px;cursor:pointer;
   font-size:13px;user-select:none;
 }
 details.card-det>summary::-webkit-details-marker{display:none}
@@ -160,21 +167,21 @@ details.card-det>summary::-webkit-details-marker{display:none}
 .todo-item{display:flex;align-items:flex-start;gap:7px;font-size:13px;padding:2px 0}
 
 .jump-btn{
-  position:absolute;right:14px;bottom:14px;padding:8px 13px;border-radius:999px;
+  position:absolute;right:14px;bottom:14px;min-height:44px;padding:8px 16px;border-radius:999px;
   background:var(--surface);border:1px solid var(--accent);color:var(--accent);
   font-size:12px;font-weight:650;box-shadow:var(--shadow);z-index:5;
 }
 
 .sheet{
-  background:var(--surface);border-top:2px solid var(--warn);
+  background:var(--surface);border-top:2px solid var(--warn);border-radius:16px 16px 0 0;
   padding:12px 14px;display:flex;flex-direction:column;gap:10px;
-  max-height:48dvh;overflow-y:auto;flex-shrink:0;box-shadow:0 -8px 24px rgba(0,0,0,.35);
+  max-height:56dvh;overflow-y:auto;flex-shrink:0;box-shadow:0 -10px 28px rgba(0,0,0,.45);
 }
 .sheet.ask{border-top-color:var(--accent)}
 .sheet-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-weight:650;font-size:14px}
 .sheet-cmd{
   font:12.5px/1.4 var(--mono);background:var(--bg);border:1px solid var(--line);
-  border-radius:10px;padding:9px 10px;max-height:110px;overflow:auto;white-space:pre-wrap;word-break:break-word;
+  border-radius:10px;padding:9px 10px;max-height:40dvh;overflow:auto;white-space:pre-wrap;word-break:break-word;
 }
 .sheet-actions{display:flex;gap:8px;flex-wrap:wrap}
 .btn{
@@ -183,16 +190,16 @@ details.card-det>summary::-webkit-details-marker{display:none}
   border:1px solid var(--line);background:var(--card-alt);color:var(--fg);
 }
 .btn:active{transform:scale(.97)}
-.btn.ok{background:var(--ok);color:#061409;border-color:transparent}
-.btn.accent{background:var(--accent);color:#061221;border-color:transparent}
-.btn.danger{background:var(--err);color:#fff;border-color:transparent}
+.btn.ok{background:var(--ok);color:#08140d;border-color:transparent}
+.btn.accent{background:var(--accent);color:var(--on-accent);border-color:transparent}
+.btn.danger{background:transparent;color:var(--err);border-color:rgba(224,122,132,.55)}
 .btn.ghost{background:var(--card-alt);color:var(--fg)}
 
 .ask-field{display:flex;flex-direction:column;gap:6px}
 .ask-q{font-size:13.5px;font-weight:600}
 .chips{display:flex;flex-wrap:wrap;gap:7px}
 .chip{
-  min-height:38px;padding:6px 12px;border-radius:999px;font-size:13px;font-weight:550;
+  min-height:44px;padding:6px 14px;border-radius:999px;font-size:13px;font-weight:550;
   border:1px solid var(--line);background:var(--card);color:var(--fg);
 }
 .chip.sel{background:var(--accent-bg);border-color:var(--accent);color:var(--accent);font-weight:650}
@@ -202,7 +209,7 @@ details.card-det>summary::-webkit-details-marker{display:none}
 }
 
 .composer{
-  background:var(--surface);border-top:1px solid var(--line);
+  background:var(--glass);-webkit-backdrop-filter:blur(18px);backdrop-filter:blur(18px);border-top:1px solid var(--line);
   padding:10px 12px max(10px,env(safe-area-inset-bottom));
   display:flex;align-items:flex-end;gap:8px;flex-shrink:0;
 }
@@ -216,9 +223,9 @@ details.card-det>summary::-webkit-details-marker{display:none}
   height:44px;padding:0 15px;border-radius:12px;font-weight:650;font-size:14px;flex-shrink:0;
   display:inline-flex;align-items:center;justify-content:center;
 }
-.send-btn{background:var(--accent);color:#061221}
+.send-btn{background:var(--accent);color:var(--on-accent)}
 .send-btn:disabled{opacity:.45}
-.stop-btn{background:var(--err);color:#fff}
+.stop-btn{background:var(--err-bg);color:var(--err);border:1px solid rgba(224,122,132,.45)}
 .readonly-bar{
   width:100%;text-align:center;font-size:13px;color:var(--fg-dim);padding:6px 8px;
   background:var(--card-alt);border-radius:10px;border:1px solid var(--line);
@@ -240,7 +247,8 @@ details.card-det>summary::-webkit-details-marker{display:none}
   background:var(--card);display:flex;flex-direction:column;gap:3px;
 }
 .sess-item.active{border-color:var(--accent);background:var(--accent-bg)}
-.sess-top{display:flex;align-items:center;gap:6px;font-weight:600;font-size:14px}
+.sess-top{display:flex;align-items:center;gap:8px;font-weight:600;font-size:14px;min-width:0}
+.sess-top>span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sess-meta{font-size:11.5px;color:var(--fg-dim);font-family:var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .new-form{padding:10px 12px;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:8px;background:var(--card-alt)}
 
@@ -262,13 +270,13 @@ details.card-det>summary::-webkit-details-marker{display:none}
 .toast.err{border-color:var(--err);color:var(--err);background:var(--surface)}
 
 .mode-toggle{
-  display:inline-flex;align-items:center;border:1px solid var(--line);border-radius:9px;
-  background:var(--card-alt);padding:2px;flex-shrink:0;
+  display:inline-flex;align-items:center;border:1px solid var(--line);border-radius:12px;
+  background:var(--card-alt);padding:0;flex-shrink:0;overflow:hidden;
 }
 .mode-btn{
-  padding:4px 9px;border-radius:7px;font-size:12px;font-weight:650;color:var(--fg-dim);
+  min-height:44px;min-width:44px;padding:0 10px;font-size:12px;font-weight:650;color:var(--fg-dim);
 }
-.mode-btn.active{background:var(--accent);color:#061221}
+.mode-btn.active{background:var(--accent);color:var(--on-accent)}
 .term-wrap{
   flex:1;min-height:0;display:flex;flex-direction:column;background:#090c12;color:#e6edf3;
 }
@@ -283,12 +291,12 @@ details.card-det>summary::-webkit-details-marker{display:none}
   background:var(--surface);border-top:1px solid var(--line);flex-shrink:0;
 }
 .term-key{
-  min-height:36px;padding:0 10px;border-radius:8px;border:1px solid var(--line);
+  min-height:44px;min-width:44px;padding:0 10px;border-radius:10px;border:1px solid var(--line);
   background:var(--card-alt);color:var(--fg);font:12px var(--mono);font-weight:650;flex-shrink:0;
 }
 .term-key:active{transform:scale(.95)}
-.term-in{flex:1;min-width:120px;min-height:36px;padding:6px 10px}
-.term-send{height:36px;padding:0 12px;font-size:13px}
+.term-in{flex:1;min-width:120px;min-height:44px;padding:6px 10px}
+.term-send{height:44px;padding:0 14px;font-size:13px}
 .drawer-sec{
   padding:8px 10px 4px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;
   color:var(--fg-dim);display:flex;align-items:center;justify-content:space-between;gap:8px;
@@ -304,6 +312,25 @@ details.card-det>summary::-webkit-details-marker{display:none}
 }
 .sub-item.active{border-color:var(--accent);background:var(--accent-bg)}
 select.field-in{appearance:auto}
+.sdot{width:9px;height:9px;border-radius:50%;flex-shrink:0;background:var(--fg-mute)}
+.sdot.working{background:var(--accent);animation:pulse 1.3s ease-in-out infinite}
+.sdot.attention{background:var(--warn);box-shadow:0 0 0 3px var(--warn-bg)}
+.sdot.error{background:var(--err)}
+.sdot.idle{background:var(--ok)}
+.sess-item{min-height:52px}
+.queue-card{
+  display:flex;flex-direction:column;gap:8px;padding:10px 12px;margin:0 12px 8px;border-radius:14px;
+  border:1px solid rgba(142,151,230,.35);background:var(--accent-bg);
+}
+.queue-head{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:700;color:var(--accent);text-transform:uppercase;letter-spacing:.05em}
+.queue-text{font-size:14px;color:var(--fg);white-space:pre-wrap;word-break:break-word;max-height:4.4em;overflow:hidden}
+.queue-actions{display:flex;gap:8px}
+.queue-actions .btn{flex:1}
+.queue-wrap{flex-shrink:0;background:var(--glass)}
+.drawer-foot{border-top:1px solid var(--line);padding:10px 12px;display:flex;align-items:center;gap:10px}
+.drawer-foot .sess-meta{flex:1}
+.drawer-foot .btn{flex:0 0 auto}
+.ws-title{color:var(--fg);text-transform:none;letter-spacing:0;font-size:13px;font-weight:650}
 @media (max-width:440px){
   .topbar #rolePill{display:none}
   .topbar #statusPill{padding:4px 8px}
@@ -334,8 +361,8 @@ select.field-in{appearance:auto}
 
   <section class="pair-screen hidden" id="pairScreen">
     <div class="pair-card">
-      <h1>hrn remote</h1>
-      <p>Scan the QR code from <code>hrn remote pair</code> or paste a pairing code or room link below.</p>
+      <h1><img src="/icons/icon-192.png" alt="" width="36" height="36">hrn remote</h1>
+      <p>On your computer open hrn-desk, Settings, Remote, and scan the code with this phone's camera. You can also paste a pairing link below.</p>
       <input class="field-in" id="pairInput" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Pairing code or /r/<room>#<key> link">
       <button class="btn accent" id="pairSubmitBtn" type="button">Connect</button>
       <p id="pairErr" class="hidden pair-err"></p>
@@ -364,6 +391,7 @@ select.field-in{appearance:auto}
   <section class="sheet hidden" id="approvalSheet"></section>
   <section class="sheet ask hidden" id="askSheet"></section>
 
+  <div class="queue-wrap hidden" id="queueWrap"></div>
   <footer class="composer hidden" id="composer">
     <textarea id="promptInput" rows="1" placeholder="Message agent…"></textarea>
     <button class="stop-btn hidden" id="stopBtn" type="button">Stop</button>
@@ -374,7 +402,7 @@ select.field-in{appearance:auto}
 <div class="drawer-backdrop hidden" id="drawerBackdrop">
   <aside class="drawer" id="drawer">
     <div class="drawer-head">
-      <strong>Sessions</strong>
+      <strong id="drawerTitle">Sessions</strong>
       <button class="icon-btn" id="drawerCloseBtn" type="button" aria-label="Close">✕</button>
     </div>
     <div class="drawer-search">
@@ -400,6 +428,10 @@ select.field-in{appearance:auto}
       <button class="btn ok" id="newSessCreateBtn" type="button">Create</button>
     </div>
     <div class="drawer-list" id="sessList"></div>
+    <div class="drawer-foot hidden" id="drawerFoot">
+      <div class="sess-meta" id="deviceMeta"></div>
+      <button class="btn ghost" id="logoutBtn" type="button">Disconnect</button>
+    </div>
   </aside>
 </div>
 
@@ -429,6 +461,26 @@ const newTabDriverIn = $("newTabDriverIn"), newTabTitleIn = $("newTabTitleIn"), 
 const newSessToggleBtn = $("newSessToggleBtn"), newSessForm = $("newSessForm");
 const newTitleIn = $("newTitleIn"), newCwdIn = $("newCwdIn"), newModelIn = $("newModelIn"), newSessCreateBtn = $("newSessCreateBtn");
 const toastEl = $("toastEl");
+const queueWrap = $("queueWrap"), drawerFoot = $("drawerFoot"), deviceMeta = $("deviceMeta"), logoutBtn = $("logoutBtn");
+const drawerTitle = $("drawerTitle");
+
+// An installed home-screen app starts a fresh session each launch, so the bearer lives in
+// localStorage; tokens left in sessionStorage by older builds are migrated once.
+function loadToken() {
+  const legacy = sessionStorage.getItem(TOKEN_KEY);
+  if (legacy) { localStorage.setItem(TOKEN_KEY, legacy); sessionStorage.removeItem(TOKEN_KEY); }
+  return localStorage.getItem(TOKEN_KEY);
+}
+function saveToken(tok) { localStorage.setItem(TOKEN_KEY, tok); }
+function clearToken() { localStorage.removeItem(TOKEN_KEY); sessionStorage.removeItem(TOKEN_KEY); }
+
+function deviceName() {
+  const ua = navigator.userAgent || "";
+  if (/iPhone/.test(ua)) return "iPhone";
+  if (/iPad/.test(ua)) return "iPad";
+  if (/Android/.test(ua)) return /Mobile/.test(ua) ? "Android phone" : "Android tablet";
+  return "Browser";
+}
 
 const state = {
   transport: null, // "direct" | "relay"
@@ -458,6 +510,14 @@ const state = {
   ptyDelay: 1000,
   ptyRetryTimer: null,
   activeView: "session", // "session" | "mux_tab" | "mux_sub"
+  workspaces: [],
+  me: null,
+  muxSeq: 0,
+  tabSseAbort: null,
+  tabSseDelay: 1000,
+  tabSeq: 0,
+  tabEvents: false,
+  queue: new Map(), // tab id -> [{ id, text, steering }]
   activeTabId: null,
   activeSubId: null,
   muxMode: "chat", // "chat" | "terminal"
@@ -522,7 +582,8 @@ function currentMuxSub() {
 function activePaneIdForView() {
   if (state.activeView === "mux_tab") {
     const tab = currentMuxTab();
-    return tab ? tab.pane_id : null;
+    if (!tab || (tab.transport && tab.transport.kind && tab.transport.kind !== "pty")) return null;
+    return tab.pane_id || null;
   }
   if (state.activeView === "mux_sub") {
     const sub = currentMuxSub();
@@ -539,9 +600,9 @@ function updateHeader() {
   const isCtrl = state.role === "control";
   rolePill.textContent = isCtrl ? "Control" : "View";
   rolePill.className = "pill" + (isCtrl ? " live" : "");
-  const hasDrawer = state.transport === "direct" && state.host && state.host.mode === "daemon";
+  const hasDrawer = state.transport === "direct" && state.host && (state.host.mode === "daemon" || state.host.mode === "mux");
   menuBtn.classList.toggle("hidden", !hasDrawer);
-  newSessToggleBtn.classList.toggle("hidden", !isCtrl);
+  newSessToggleBtn.classList.toggle("hidden", !isCtrl || isMuxHost());
   newTabToggleBtn.classList.toggle("hidden", !isCtrl || !state.muxAvailable);
 
   const canTerm = Boolean(activePaneIdForView());
@@ -566,7 +627,7 @@ function updateHeader() {
   } else {
     cls += " live"; txt = "Live";
   }
-  statusPill.className = cls;
+  statusPill.className = cls + (state.transport ? "" : " hidden");
   statusTxt.textContent = txt;
 
   const parts = [];
@@ -595,8 +656,10 @@ function updateTermBar() {
 function updateComposer() {
   if (!state.transport || isTerminalView() || state.activeView === "mux_sub") {
     composer.classList.add("hidden");
+    queueWrap.classList.add("hidden");
     return;
   }
+  if (state.activeView !== "mux_tab") queueWrap.classList.add("hidden");
   composer.classList.remove("hidden");
   const isCtrl = state.role === "control";
   const ro = composer.querySelector(".readonly-bar");
@@ -611,9 +674,10 @@ function updateComposer() {
   promptInput.classList.remove("hidden");
   sendBtn.classList.remove("hidden");
   if (state.activeView === "mux_tab") {
-    stopBtn.classList.add("hidden");
-    promptInput.placeholder = "Send prompt to tab…";
-    sendBtn.textContent = "Send";
+    stopBtn.classList.toggle("hidden", !state.busy);
+    promptInput.placeholder = state.busy ? "Queue the next prompt…" : "Message this tab…";
+    sendBtn.textContent = state.busy ? "Queue" : "Send";
+    renderQueueCard();
     return;
   }
   stopBtn.classList.toggle("hidden", !state.busy);
@@ -854,6 +918,11 @@ function appendAssistantBubble(markdownText) {
   return { box, md };
 }
 
+// Some drivers put the target into the tool name ("write `src/x.rs`"); keep the verb only.
+function toolLabel(name) {
+  return String(name || "tool").split(/[\s:`(]/)[0] || "tool";
+}
+
 function upsertToolCard(callId, name, argsRaw, running) {
   removeEmptyState();
   let card = callId ? state.toolCards.get(callId) : null;
@@ -862,7 +931,7 @@ function upsertToolCard(callId, name, argsRaw, running) {
     const sum = el("summary");
     const icon = el("span", "tool-icon " + (running ? "run" : "ok"));
     if (!running) icon.textContent = "✓";
-    const nameEl = el("span", "tool-name", name || "tool");
+    const nameEl = el("span", "tool-name", toolLabel(name));
     const targetEl = el("span", "tool-target", summarizeToolArgs(argsRaw));
     sum.appendChild(icon); sum.appendChild(nameEl); sum.appendChild(targetEl);
     det.appendChild(sum);
@@ -1175,7 +1244,7 @@ function renderApprovalSheet() {
   const head = el("div", "sheet-head");
   const left = el("div", "title-row");
   left.appendChild(el("span", "pill blocked", "Approval"));
-  left.appendChild(el("span", "tool-name", req.tool_name || "tool"));
+  left.appendChild(el("span", "tool-name", toolLabel(req.tool_name)));
   if (req.tier) left.appendChild(el("span", "pill", req.tier));
   head.appendChild(left);
   if (state.pendingApprovals.length > 1) {
@@ -1222,6 +1291,7 @@ function renderAskSheet() {
 
   const items = (req.form && Array.isArray(req.form.items)) ? req.form.items : [];
   const collectors = [];
+  const namers = [];
 
   for (const item of items) {
     if (item && item.Text) {
@@ -1231,6 +1301,7 @@ function renderAskSheet() {
       if (f.kind && typeof f.kind === "object" && "Hidden" in f.kind) {
         const hiddenVal = String(f.kind.Hidden || "");
         collectors.push(() => hiddenVal);
+        namers.push(() => [f.name, hiddenVal]);
         continue;
       }
       const wrap = el("div", "ask-field");
@@ -1270,6 +1341,13 @@ function renderAskSheet() {
           if (custom) vals.push(custom);
           return vals.join(", ");
         });
+        namers.push(() => {
+          const custom = customIn ? customIn.value.trim() : "";
+          const vals = Array.from(selected);
+          if (custom) vals.push(custom);
+          if (vals.length === 0) return [f.name, undefined];
+          return [f.name, multi ? vals : vals[0]];
+        });
       } else {
         const spec = (f.kind && f.kind.Text) || {};
         const inp = el(spec.multiline ? "textarea" : "input", "field-in");
@@ -1278,6 +1356,7 @@ function renderAskSheet() {
         inp.placeholder = spec.placeholder || "Type your answer…";
         wrap.appendChild(inp);
         collectors.push(() => inp.value.trim());
+        namers.push(() => [f.name, inp.value.trim() || undefined]);
       }
       askSheet.appendChild(wrap);
     }
@@ -1298,7 +1377,12 @@ function renderAskSheet() {
   submit.type = "button";
   submit.addEventListener("click", () => {
     const answers = collectors.map((fn) => fn());
-    sendAskAnswer(req.id, answers);
+    const named = {};
+    for (const fn of namers) {
+      const [k, v] = fn();
+      if (k && v !== undefined) named[k] = v;
+    }
+    sendAskAnswer(req.id, answers, named);
   });
   askSheet.appendChild(submit);
 }
@@ -1310,10 +1394,12 @@ async function sendPromptOrSteer() {
   promptInput.value = "";
   autoGrowInput();
   if (state.activeView === "mux_tab" && state.activeTabId) {
-    try {
-      await apiJson("POST", "/api/mux/tabs/" + encodeURIComponent(state.activeTabId) + "/prompt", { prompt: text });
-      showToast("Prompt sent", false);
-    } catch (err) { showToast(err.message || "Send failed", true); }
+    if (state.busy) {
+      tabQueue(state.activeTabId).push({ id: newMsgId(), text, steering: false });
+      renderQueueCard();
+      return;
+    }
+    await postTabPrompt(state.activeTabId, { id: newMsgId(), text });
     return;
   }
   const wasBusy = state.busy;
@@ -1344,6 +1430,13 @@ async function sendPromptOrSteer() {
 
 async function sendInterrupt() {
   if (state.role !== "control") return;
+  if (state.activeView === "mux_tab" && state.activeTabId) {
+    try {
+      await apiJson("POST", "/api/mux/tabs/" + encodeURIComponent(state.activeTabId) + "/cancel");
+      showToast("Stopping", false);
+    } catch (err) { showToast(err.message || "Stop failed", true); }
+    return;
+  }
   try {
     if (state.transport === "direct") {
       await apiJson("POST", "/api/sessions/" + encodeURIComponent(state.sessionId) + "/interrupt");
@@ -1360,7 +1453,11 @@ async function sendApproval(callId, approved, always) {
   renderApprovalSheet();
   updateHeader();
   try {
-    if (state.transport === "direct") {
+    if (state.activeView === "mux_tab" && state.activeTabId) {
+      const decision = !approved ? { decision: "deny" }
+        : { decision: "approve", scope: always ? "tool_session" : "once" };
+      await apiJson("POST", "/api/mux/tabs/" + encodeURIComponent(state.activeTabId) + "/approve", { id: callId, decision });
+    } else if (state.transport === "direct") {
       await apiJson("POST", "/api/sessions/" + encodeURIComponent(state.sessionId) + "/approve", {
         call_id: callId, approved, always: Boolean(always),
       });
@@ -1370,13 +1467,15 @@ async function sendApproval(callId, approved, always) {
   } catch (err) { showToast(err.message || "Approval failed", true); }
 }
 
-async function sendAskAnswer(id, answers) {
+async function sendAskAnswer(id, answers, named) {
   if (state.role !== "control") return;
   state.pendingAsks = state.pendingAsks.filter((a) => a.id !== id);
   renderAskSheet();
   updateHeader();
   try {
-    if (state.transport === "direct") {
+    if (state.activeView === "mux_tab" && state.activeTabId) {
+      await apiJson("POST", "/api/mux/tabs/" + encodeURIComponent(state.activeTabId) + "/ask", { id, answers: named });
+    } else if (state.transport === "direct") {
       await apiJson("POST", "/api/sessions/" + encodeURIComponent(state.sessionId) + "/ask", { id, answers });
     } else if (state.transport === "relay") {
       await sendRelayFrame({ type: "ask-answer", id, answers });
@@ -1394,13 +1493,13 @@ async function apiJson(method, path, body) {
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   if (resp.status === 401) {
-    sessionStorage.removeItem(TOKEN_KEY);
+    clearToken();
     state.token = null;
     if (!state.proxyRetry && await tryProxySession()) {
       state.proxyRetry = true;
       try { return await apiJson(method, path, body); } finally { state.proxyRetry = false; }
     }
-    showPairScreen("Session expired or revoked — pair again.");
+    showPairScreen("This phone was disconnected. Scan a new pairing code on your computer.");
     throw new Error("Unauthorized");
   }
   const text = await resp.text();
@@ -1425,7 +1524,7 @@ async function tryProxySession() {
     state.token = data.token;
     state.role = data.role || "view";
     state.host = data.host || null;
-    sessionStorage.setItem(TOKEN_KEY, data.token);
+    saveToken(data.token);
     return true;
   } catch (_) {
     return false;
@@ -1436,7 +1535,7 @@ async function pairWithCode(code) {
   const resp = await fetch("/api/pair", {
     method: "POST", cache: "no-store",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ code: code.trim() }),
+    body: JSON.stringify({ code: code.trim(), device_name: deviceName() }),
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok || !data.token) {
@@ -1445,7 +1544,7 @@ async function pairWithCode(code) {
   state.token = data.token;
   state.role = data.role || "view";
   state.host = data.host || null;
-  sessionStorage.setItem(TOKEN_KEY, data.token);
+  saveToken(data.token);
   await startDirectApp();
 }
 
@@ -1458,7 +1557,7 @@ async function startDirectApp() {
   mainWrap.classList.remove("hidden");
   setBanner("", "");
 
-  await Promise.all([refreshSessions(), refreshMuxTabs()]);
+  await Promise.all([refreshSessions(), refreshMuxTabs(), refreshWorkspaces(), refreshMe()]);
   if (state.muxAvailable) openMuxSse();
 
   const target = (info.active_session_id && state.sessions.some((s) => s.id === info.active_session_id))
@@ -1477,8 +1576,22 @@ async function startDirectApp() {
 }
 
 async function refreshSessions() {
+  if (isMuxHost()) { state.sessions = []; return; }
   state.sessions = await apiJson("GET", "/api/sessions");
   renderSessionDrawer();
+}
+
+function isMuxHost() { return Boolean(state.host && state.host.mode === "mux"); }
+
+async function refreshWorkspaces() {
+  try { state.workspaces = await apiJson("GET", "/api/mux/workspaces") || []; }
+  catch (_) { state.workspaces = []; }
+}
+
+async function refreshMe() {
+  try { state.me = await apiJson("GET", "/api/me"); } catch (_) { state.me = null; }
+  drawerFoot.classList.toggle("hidden", !state.me);
+  if (state.me) deviceMeta.textContent = state.me.name + " · " + (state.me.role === "control" ? "control" : "view only");
 }
 
 async function refreshMuxTabs() {
@@ -1498,60 +1611,35 @@ function renderSessionDrawer() {
   clearEl(sessList);
   const q = sessSearch.value.trim().toLowerCase();
 
+  drawerTitle.textContent = isMuxHost() ? "Workspaces" : "Sessions";
+  sessSearch.placeholder = isMuxHost() ? "Search tabs" : "Search tabs & sessions";
   if (state.muxAvailable || state.muxTabs.length > 0) {
-    const sec = el("div", "drawer-sec");
-    sec.appendChild(el("span", "", "Mux Tabs (" + state.muxTabs.length + ")"));
-    sessList.appendChild(sec);
     const tabs = state.muxTabs.filter((t) =>
       !q || (t.title || "").toLowerCase().includes(q) || (t.cwd || "").toLowerCase().includes(q) || String(t.driver || "").toLowerCase().includes(q)
     );
-    if (tabs.length === 0) {
-      sessList.appendChild(el("div", "sess-meta", "  No active mux tabs"));
-    }
+    const groups = new Map();
     for (const t of tabs) {
-      const isAct = state.activeView === "mux_tab" && state.activeTabId === t.id;
-      const btn = el("button", "sess-item" + (isAct ? " active" : ""));
-      btn.type = "button";
-      const top = el("div", "sess-top");
-      const badge = el("span", "tab-badge" + (t.is_conductor ? " cond" : ""), "#" + t.index + " " + String(t.driver || "hrn").toUpperCase());
-      top.appendChild(badge);
-      if (t.status === "working" || t.status === "starting") {
-        const p = el("span", "pill working pulse"); p.appendChild(el("span", "dot")); top.appendChild(p);
-      } else if (t.status === "waiting_input") {
-        const p = el("span", "pill blocked pulse"); p.appendChild(el("span", "dot")); top.appendChild(p);
-      }
-      top.appendChild(el("span", "", t.title || t.id));
-      btn.appendChild(top);
-      btn.appendChild(el("div", "sess-meta", (t.status || "idle") + " · " + (t.cwd || "")));
-      btn.addEventListener("click", () => {
-        drawerBackdrop.classList.add("hidden");
-        selectMuxTab(t.id);
-      });
-      sessList.appendChild(btn);
-
-      if (Array.isArray(t.subagents)) {
-        for (const sub of t.subagents) {
-          const isSubAct = state.activeView === "mux_sub" && state.activeTabId === t.id && state.activeSubId === sub.id;
-          const sbtn = el("button", "sub-item" + (isSubAct ? " active" : ""));
-          sbtn.type = "button";
-          const stop = el("div", "sess-top");
-          const tierLbl = sub.tier === "tier_c" ? "C PTY" : (sub.tier === "tier_b" ? "B" : "A");
-          stop.appendChild(el("span", "tab-badge", tierLbl));
-          stop.appendChild(el("span", "", (sub.role || sub.id) + " (" + (sub.status || "queued") + ")"));
-          sbtn.appendChild(stop);
-          if (sub.summary || sub.prompt_preview) {
-            sbtn.appendChild(el("div", "sess-meta", sub.summary || sub.prompt_preview));
-          }
-          sbtn.addEventListener("click", () => {
-            drawerBackdrop.classList.add("hidden");
-            selectMuxSubagent(t.id, sub.id);
-          });
-          sessList.appendChild(sbtn);
-        }
-      }
+      const key = t.workspace_id || "";
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(t);
+    }
+    if (tabs.length === 0) {
+      const sec = el("div", "drawer-sec");
+      sec.appendChild(el("span", "", "Tabs"));
+      sessList.appendChild(sec);
+      sessList.appendChild(el("div", "sess-meta", "  No open tabs"));
+    }
+    for (const [wsId, list] of groups) {
+      const ws = state.workspaces.find((w) => w.id === wsId);
+      const sec = el("div", "drawer-sec");
+      sec.appendChild(el("span", "ws-title", ws ? (ws.name || ws.id) : (wsId || "Tabs")));
+      sec.appendChild(el("span", "", String(list.length)));
+      sessList.appendChild(sec);
+      for (const t of list) renderTabRow(t);
     }
   }
 
+  if (isMuxHost()) return;
   const sSec = el("div", "drawer-sec");
   sSec.appendChild(el("span", "", "Sessions (" + state.sessions.length + ")"));
   sessList.appendChild(sSec);
@@ -1577,16 +1665,62 @@ function renderSessionDrawer() {
   }
 }
 
+function tabDotClass(t) {
+  if ((t.pending_approvals || 0) > 0 || (t.attention && t.attention !== "none") || t.status === "waiting_input") return "sdot attention";
+  if (t.status === "working" || t.status === "starting") return "sdot working";
+  if (t.status === "error" || t.status === "exited" || t.status === "failed") return "sdot error";
+  return "sdot idle";
+}
+
+function renderTabRow(t) {
+  const isAct = state.activeView === "mux_tab" && state.activeTabId === t.id;
+  const btn = el("button", "sess-item" + (isAct ? " active" : ""));
+  btn.type = "button";
+  const top = el("div", "sess-top");
+  top.appendChild(el("span", tabDotClass(t)));
+  top.appendChild(el("span", "tab-badge" + (t.is_conductor ? " cond" : ""), String(t.driver || "hrn")));
+  top.appendChild(el("span", "", t.title || t.id));
+  btn.appendChild(top);
+  const waiting = (t.pending_approvals || 0) > 0 ? "needs approval" : (t.status || "idle");
+  btn.appendChild(el("div", "sess-meta", waiting + (t.last_message ? " · " + t.last_message : "")));
+  btn.addEventListener("click", () => {
+    drawerBackdrop.classList.add("hidden");
+    selectMuxTab(t.id);
+  });
+  sessList.appendChild(btn);
+  for (const sub of (Array.isArray(t.subagents) ? t.subagents : [])) {
+    const isSubAct = state.activeView === "mux_sub" && state.activeTabId === t.id && state.activeSubId === sub.id;
+    const sbtn = el("button", "sub-item" + (isSubAct ? " active" : ""));
+    sbtn.type = "button";
+    const stop = el("div", "sess-top");
+    stop.appendChild(el("span", "tab-badge", sub.tier === "tier_c" ? "C PTY" : (sub.tier === "tier_b" ? "B" : "A")));
+    stop.appendChild(el("span", "", (sub.role || sub.id) + " (" + (sub.status || "queued") + ")"));
+    sbtn.appendChild(stop);
+    sbtn.addEventListener("click", () => {
+      drawerBackdrop.classList.add("hidden");
+      selectMuxSubagent(t.id, sub.id);
+    });
+    sessList.appendChild(sbtn);
+  }
+}
+
 function selectMuxTab(tabId) {
   if (state.sseAbort) { state.sseAbort.abort(); state.sseAbort = null; }
+  closeTabSse();
   state.activeView = "mux_tab";
   state.activeTabId = tabId;
   state.activeSubId = null;
   state.pendingApprovals = [];
   state.pendingAsks = [];
+  state.tabSeq = 0;
+  state.tabEvents = false;
+  state.turnOpen = false;
+  state.toolCards.clear();
+  finalizeStreamSlot();
   renderApprovalSheet();
   renderAskSheet();
   renderCurrentMuxView();
+  openTabSse(tabId);
   renderSessionDrawer();
   updateHeader();
   if (isTerminalView()) openPtyWs(activePaneIdForView());
@@ -1595,6 +1729,7 @@ function selectMuxTab(tabId) {
 
 function selectMuxSubagent(tabId, subId) {
   if (state.sseAbort) { state.sseAbort.abort(); state.sseAbort = null; }
+  closeTabSse();
   state.activeView = "mux_sub";
   state.activeTabId = tabId;
   state.activeSubId = subId;
@@ -1615,10 +1750,11 @@ function renderCurrentMuxView() {
   if (state.activeView === "mux_tab") {
     const tab = currentMuxTab();
     if (!tab) return;
-    titleEl.textContent = "#" + tab.index + " " + (tab.title || tab.id);
-    state.model = String(tab.driver || "").toUpperCase() + (tab.model ? " (" + tab.model + ")" : "");
+    titleEl.textContent = tab.title || tab.id;
+    state.model = String(tab.driver || "") + (tab.model ? " · " + tab.model : "");
     state.agentStatus = tab.status || "idle";
-    state.busy = tab.status === "working" || tab.status === "starting";
+    state.busy = tab.status === "working" || tab.status === "starting" || (state.tabEvents && state.turnOpen);
+    if (state.tabEvents) return;
     clearEl(feed);
     const hist = Array.isArray(tab.chat_history) ? tab.chat_history : [];
     for (const entry of hist) {
@@ -1631,8 +1767,8 @@ function renderCurrentMuxView() {
     }
     if (feed.children.length === 0) {
       const box = el("div", "empty-state");
-      box.appendChild(el("h2", "", "#" + tab.index + " · " + String(tab.driver || "hrn").toUpperCase()));
-      box.appendChild(el("p", "", "Send a prompt below or tap Terminal for live PTY output."));
+      box.appendChild(el("h2", "", tab.title || String(tab.driver || "hrn")));
+      box.appendChild(el("p", "", "Send a prompt below or switch to Terminal for the live screen."));
       feed.appendChild(box);
     }
     scrollToBottom(true);
@@ -1657,7 +1793,8 @@ async function openMuxSse() {
   const ctrl = new AbortController();
   state.muxSseAbort = ctrl;
   try {
-    const resp = await fetch("/api/mux/events", {
+    const resume = state.muxSeq > 0 ? "?after_seq=" + state.muxSeq : "";
+    const resp = await fetch("/api/mux/events" + resume, {
       headers: { Authorization: "Bearer " + state.token, Accept: "text/event-stream" },
       cache: "no-store", signal: ctrl.signal,
     });
@@ -1691,17 +1828,258 @@ async function openMuxSse() {
   setTimeout(() => { if (state.token && state.muxAvailable) openMuxSse(); }, wait);
 }
 
-function processMuxSseBlock(block) {
-  const dataLines = [];
+function parseSseBlock(block) {
+  const out = { event: "message", id: null, data: [] };
   for (const line of block.split("\n")) {
     if (!line || line.startsWith(":")) continue;
-    if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+    if (line.startsWith("data:")) out.data.push(line.slice(5).trimStart());
+    else if (line.startsWith("event:")) out.event = line.slice(6).trim();
+    else if (line.startsWith("id:")) out.id = line.slice(3).trim();
   }
-  if (dataLines.length === 0) return;
+  return out;
+}
+
+function processMuxSseBlock(block) {
+  const msg = parseSseBlock(block);
+  if (msg.event === "resync") {
+    let latest = 0;
+    try { latest = Number(JSON.parse(msg.data.join("\n")).latest_seq || 0); } catch (_) {}
+    state.muxSeq = latest;
+    refreshMuxTabs().catch(() => {});
+    return;
+  }
+  if (msg.data.length === 0) return;
   try {
-    const env = JSON.parse(dataLines.join("\n"));
+    const env = JSON.parse(msg.data.join("\n"));
+    if (env && typeof env.seq === "number" && env.seq > state.muxSeq) state.muxSeq = env.seq;
     if (env && env.event) handleMuxEvent(env.event);
   } catch (_) {}
+}
+
+// ---- Typed tab events (structured transcript) ----
+function closeTabSse() {
+  if (state.tabSseAbort) { state.tabSseAbort.abort(); state.tabSseAbort = null; }
+}
+
+async function openTabSse(tabId) {
+  closeTabSse();
+  const ctrl = new AbortController();
+  state.tabSseAbort = ctrl;
+  try {
+    const resp = await fetch("/api/mux/tabs/" + encodeURIComponent(tabId) + "/events?after_seq=" + state.tabSeq, {
+      headers: { Authorization: "Bearer " + state.token, Accept: "text/event-stream" },
+      cache: "no-store", signal: ctrl.signal,
+    });
+    if (resp.status === 401) {
+      clearToken();
+      showPairScreen("This phone was disconnected. Scan a new pairing code on your computer.");
+      return;
+    }
+    if (resp.status === 404 || resp.status === 501 || resp.status === 400) return;
+    if (!resp.ok || !resp.body) throw new Error("Tab SSE HTTP " + resp.status);
+    if (!state.tabEvents) {
+      state.tabEvents = true;
+      clearEl(feed);
+    }
+    state.tabSseDelay = 1000;
+    state.connected = true;
+    updateHeader();
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+      let idx;
+      while ((idx = buf.indexOf("\n\n")) !== -1) {
+        const block = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        const msg = parseSseBlock(block);
+        if (msg.data.length === 0) continue;
+        try {
+          const env = JSON.parse(msg.data.join("\n"));
+          if (env && env.seq > state.tabSeq) state.tabSeq = env.seq;
+          if (env && env.event) handleTabEvent(env.event);
+        } catch (_) {}
+      }
+    }
+  } catch (_) {
+    if (ctrl.signal.aborted) return;
+  }
+  if (ctrl.signal.aborted || state.activeTabId !== tabId || !state.token) return;
+  state.connected = false;
+  updateHeader();
+  const wait = state.tabSseDelay;
+  state.tabSseDelay = Math.min(state.tabSseDelay * 2, 10000);
+  setTimeout(() => {
+    if (state.activeView === "mux_tab" && state.activeTabId === tabId && state.token) openTabSse(tabId);
+  }, wait);
+}
+
+function attachDiff(callId, path, diff) {
+  const card = state.toolCards.get(callId);
+  if (!card) {
+    const det = el("details", "card-det");
+    const sum = el("summary");
+    sum.appendChild(el("span", "tool-icon ok", "±"));
+    sum.appendChild(el("span", "tool-target", path || "diff"));
+    det.appendChild(sum);
+    const body = el("div", "det-body");
+    body.appendChild(renderDiffBox(diff));
+    det.appendChild(body);
+    feed.appendChild(det);
+    return;
+  }
+  card.diffSec.classList.remove("hidden");
+  card.diffSec.appendChild(el("div", "sec-lbl", path || "Diff"));
+  card.diffSec.appendChild(renderDiffBox(diff));
+}
+
+function handleTabEvent(ev) {
+  if (!ev || typeof ev !== "object") return;
+  switch (ev.type) {
+    case "turn_start":
+      dropQueued(ev.client_msg_id);
+      state.turnSaid = false;
+      state.turnOpen = true;
+      handleAgentEvent(ev);
+      break;
+    case "text_delta":
+      state.turnSaid = true;
+      handleAgentEvent(ev);
+      break;
+    case "assistant_message":
+      state.turnSaid = true;
+      if (state.stream.textBox || state.stream.thinkingDet) {
+        if (state.stream.textMd && ev.text) state.stream.textRaw = ev.text;
+        finalizeStreamSlot();
+      } else {
+        if (ev.thinking) appendThinkingCard(ev.thinking, false);
+        if (ev.text) appendAssistantBubble(ev.text);
+      }
+      break;
+    case "file_diff":
+      attachDiff(ev.call_id, ev.path, ev.unified_diff);
+      scrollToBottom(false);
+      break;
+    case "approval_resolved":
+      handleAgentEvent({ type: "approval_resolved", id: ev.id, approved: !(ev.decision && ev.decision.decision === "deny") });
+      break;
+    case "ask_resolved":
+      state.pendingAsks = state.pendingAsks.filter((a) => a.id !== ev.id);
+      renderAskSheet();
+      updateHeader();
+      break;
+    case "diagnostic":
+      feed.appendChild(el("div", "note-pill" + (ev.severity === "error" ? " err" : ""), ev.message || ""));
+      scrollToBottom(false);
+      break;
+    case "turn_done":
+    case "turn_error":
+      state.turnOpen = false;
+      handleAgentEvent(state.turnSaid ? Object.assign({}, ev, { text: "" }) : ev);
+      drainQueue(state.activeTabId);
+      break;
+    default:
+      handleAgentEvent(ev);
+  }
+}
+
+// ---- Queued prompts (held on the phone until the tab is idle) ----
+function newMsgId() {
+  const a = new Uint8Array(8);
+  crypto.getRandomValues(a);
+  return "m_" + Array.from(a, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function tabQueue(tabId) {
+  if (!state.queue.has(tabId)) state.queue.set(tabId, []);
+  return state.queue.get(tabId);
+}
+
+function dropQueued(msgId) {
+  if (!msgId) return;
+  for (const [tabId, q] of state.queue) {
+    const i = q.findIndex((x) => x.id === msgId);
+    if (i >= 0) { q.splice(i, 1); if (tabId === state.activeTabId) renderQueueCard(); }
+  }
+}
+
+async function postTabPrompt(tabId, item) {
+  try {
+    await apiJson("POST", "/api/mux/tabs/" + encodeURIComponent(tabId) + "/prompt", { prompt: item.text, client_msg_id: item.id });
+    if (tabId === state.activeTabId && !state.tabEvents) showToast("Prompt sent", false);
+  } catch (err) {
+    item.sent = false;
+    showToast(err.message || "Send failed", true);
+  }
+}
+
+// One prompt in flight per tab: it stays queued as `sent` until its turn starts, so a late
+// idle status from the previous turn cannot release a second prompt.
+function drainQueue(tabId) {
+  if (!tabId) return;
+  const q = tabQueue(tabId);
+  if (q.length === 0 || q.some((x) => x.sent)) return;
+  const tab = state.muxTabs.find((t) => t.id === tabId);
+  if (tabId === state.activeTabId && state.tabEvents && state.turnOpen) return;
+  if (tab && (tab.status === "working" || tab.status === "starting")) return;
+  const next = q[0];
+  next.sent = true;
+  if (tabId === state.activeTabId) renderQueueCard();
+  postTabPrompt(tabId, next).then(() => {}, () => {});
+}
+
+function clearSent(tabId) {
+  const q = tabQueue(tabId);
+  const before = q.length;
+  for (let i = q.length - 1; i >= 0; i--) if (q[i].sent) q.splice(i, 1);
+  if (q.length !== before && tabId === state.activeTabId) renderQueueCard();
+}
+
+async function steerQueued(item) {
+  item.steering = true;
+  renderQueueCard();
+  try {
+    await apiJson("POST", "/api/mux/tabs/" + encodeURIComponent(state.activeTabId) + "/cancel");
+  } catch (err) {
+    item.steering = false;
+    renderQueueCard();
+    showToast(err.message || "Steer failed", true);
+  }
+}
+
+function renderQueueCard() {
+  clearEl(queueWrap);
+  const q = state.activeTabId ? tabQueue(state.activeTabId) : [];
+  const waiting = q.filter((x) => !x.sent);
+  const show = state.activeView === "mux_tab" && waiting.length > 0 && state.role === "control" && !isTerminalView();
+  queueWrap.classList.toggle("hidden", !show);
+  if (!show) return;
+  const item = waiting[0];
+  const card = el("div", "queue-card");
+  const head = el("div", "queue-head");
+  head.appendChild(el("span", "sdot working"));
+  head.appendChild(el("span", "", item.steering ? "Steering - stopping current turn" : "Queued" + (waiting.length > 1 ? " (" + waiting.length + ")" : "")));
+  card.appendChild(head);
+  card.appendChild(el("div", "queue-text", item.text));
+  const actions = el("div", "queue-actions");
+  const steer = el("button", "btn accent", "Steer");
+  steer.type = "button";
+  steer.disabled = item.steering;
+  steer.addEventListener("click", () => steerQueued(item));
+  const cancel = el("button", "btn ghost", "Cancel");
+  cancel.type = "button";
+  cancel.addEventListener("click", () => {
+    const i = q.indexOf(item);
+    if (i >= 0) q.splice(i, 1);
+    renderQueueCard();
+  });
+  actions.appendChild(steer);
+  actions.appendChild(cancel);
+  card.appendChild(actions);
+  queueWrap.appendChild(card);
 }
 
 function handleMuxEvent(ev) {
@@ -1717,6 +2095,8 @@ function handleMuxEvent(ev) {
       renderCurrentMuxView();
       updateHeader();
     }
+    if (tab.status === "working" || tab.status === "starting") clearSent(tab.id);
+    else drainQueue(tab.id);
   } else if (ev.type === "tab_closed") {
     state.muxTabs = state.muxTabs.filter((t) => t.id !== ev.tab_id);
     renderSessionDrawer();
@@ -1744,7 +2124,7 @@ function handleMuxEvent(ev) {
     if (tab && ev.entry) {
       if (!Array.isArray(tab.chat_history)) tab.chat_history = [];
       tab.chat_history.push(ev.entry);
-      if (state.activeView === "mux_tab" && state.activeTabId === ev.tab_id) {
+      if (state.activeView === "mux_tab" && state.activeTabId === ev.tab_id && !state.tabEvents) {
         if (ev.entry.role === "user") appendUserBubble(ev.entry.text || "");
         else if (ev.entry.role === "assistant") appendAssistantBubble(ev.entry.text || "");
         else feed.appendChild(el("div", "note-pill", ev.entry.text || ""));
@@ -2061,8 +2441,8 @@ async function openDirectSse(sessionId) {
       cache: "no-store", signal: ctrl.signal,
     });
     if (resp.status === 401) {
-      sessionStorage.removeItem(TOKEN_KEY);
-      showPairScreen("Session revoked — pair again.");
+      clearToken();
+      showPairScreen("This phone was disconnected. Scan a new pairing code on your computer.");
       return;
     }
     if (!resp.ok || !resp.body) throw new Error("SSE HTTP " + resp.status);
@@ -2284,8 +2664,15 @@ function handleRelayHostFrame(f) {
 function showPairScreen(errMsg) {
   if (state.sseAbort) { state.sseAbort.abort(); state.sseAbort = null; }
   if (state.muxSseAbort) { state.muxSseAbort.abort(); state.muxSseAbort = null; }
+  closeTabSse();
   closePtyWs();
   state.transport = null;
+  drawerBackdrop.classList.add("hidden");
+  queueWrap.classList.add("hidden");
+  titleEl.textContent = "hrn remote";
+  state.model = "";
+  state.host = null;
+  state.activeTabId = null;
   mainWrap.classList.add("hidden");
   termWrap.classList.add("hidden");
   composer.classList.add("hidden");
@@ -2393,9 +2780,24 @@ pairSubmitBtn.addEventListener("click", async () => {
   }
 });
 
+logoutBtn.addEventListener("click", async () => {
+  try { await apiJson("POST", "/api/me/logout"); } catch (_) {}
+  clearToken();
+  state.token = null;
+  showPairScreen("This phone is disconnected.");
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible" || !state.token) return;
+  if (state.activeView === "mux_tab" && state.activeTabId && !state.tabSseAbort) openTabSse(state.activeTabId);
+});
+
 // ---- Entrypoint ----
 async function boot() {
   initTheme();
+  if ("serviceWorker" in navigator && window.isSecureContext && !location.pathname.startsWith("/r/")) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }
   const roomMatch = location.pathname.match(/^\/r\/([A-Za-z0-9_-]{8,64})\/?$/);
   const hash = location.hash.startsWith("#") ? location.hash.slice(1) : "";
 
@@ -2411,7 +2813,7 @@ async function boot() {
     catch (err) { showPairScreen(err.message || "Pairing code invalid or expired."); }
     return;
   }
-  const saved = sessionStorage.getItem(TOKEN_KEY);
+  const saved = loadToken();
   if (saved) {
     state.token = saved;
     try { await startDirectApp(); return; } catch (_) {}
@@ -2421,6 +2823,13 @@ async function boot() {
   }
   showPairScreen("");
 }
+
+window.addEventListener("hashchange", () => {
+  if (!location.hash.startsWith("#pair=")) return;
+  const code = location.hash.slice(6);
+  history.replaceState(null, "", "/");
+  pairWithCode(code).catch((err) => showPairScreen(err.message || "Pairing code invalid or expired."));
+});
 
 boot().catch((err) => showPairScreen(err && err.message ? err.message : String(err)));
 })();

@@ -306,3 +306,17 @@ async fn pwa_shell_assets_and_hash_csp() {
     assert_eq!(apple.status(), StatusCode::OK);
     handle.shutdown().await;
 }
+
+#[test]
+fn pwa_keeps_one_inline_style_and_script_and_builds_dom_by_hand() {
+    let html = MOBILE_PWA_HTML;
+    assert_eq!(html.matches("<style>").count(), 1);
+    assert_eq!(html.matches("<script>").count(), 1);
+    assert_eq!(html.matches("<script").count(), 1, "no external or extra scripts");
+    assert!(!html.contains("innerHTML"));
+    assert!(!html.contains(" style=\""), "inline style attributes break the hash CSP");
+    assert!(html.contains("localStorage.setItem(TOKEN_KEY"));
+    assert!(html.contains("device_name: deviceName()"));
+    assert!(html.contains("/events?after_seq="));
+    assert!(html.contains("window.isSecureContext"));
+}
