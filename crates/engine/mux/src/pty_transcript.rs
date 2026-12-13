@@ -165,7 +165,7 @@ impl TranscriptMapper {
 
     /// Map one raw JSONL line; `None` when it yields no events.
     pub(crate) fn map_line(&mut self, line: &str) -> Option<TranscriptEntry> {
-        let val: Value = serde_json::from_str(line.trim()).ok()?;
+        let val: Value = serde_json::from_str(line.trim_start_matches('\u{FEFF}').trim()).ok()?;
         if !val.is_object() {
             return None;
         }
@@ -895,6 +895,17 @@ mod tests {
             launch_model: None,
             cwd: dir.to_path_buf(),
         }
+    }
+
+    #[test]
+    fn maps_a_first_line_that_starts_with_a_utf8_bom() {
+        let mut mapper = TranscriptMapper::new(TailSource::Claude, "");
+        let line = format!("\u{FEFF}{}", user("u1", "2026-01-01T00:00:00Z", "hi"));
+        let entry = mapper.map_line(&line).expect("entry");
+        assert_eq!(
+            entry.events.first().map(|(_, e)| e.kind_tag()),
+            Some("turn_start")
+        );
     }
 
     #[test]
