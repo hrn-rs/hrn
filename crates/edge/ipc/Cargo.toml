@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 base64.workspace = true
 bytes.workspace = true
+flate2.workspace = true
 getrandom.workspace = true
 hrn-edge-e2ee.workspace = true
 hrn-edge-http.workspace = true

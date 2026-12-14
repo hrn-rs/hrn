@@ -314,11 +314,14 @@ async fn pwa_shell_assets_and_hash_csp() {
 
     let manifest = send_http(handle.addr(), Method::GET, "/manifest.json", None, None).await;
     let m: serde_json::Value = serde_json::from_str(&body_text(manifest).await).expect("json");
+    assert_eq!(m["start_url"], "./");
+    assert_eq!(m["scope"], "./");
     let icons = m["icons"].as_array().expect("icons");
     assert!(icons.iter().any(|i| i["purpose"] == "maskable"));
     for icon in icons {
         let src = icon["src"].as_str().expect("src");
-        let r = send_http(handle.addr(), Method::GET, src, None, None).await;
+        assert!(!src.starts_with('/'), "{src}");
+        let r = send_http(handle.addr(), Method::GET, &format!("/{src}"), None, None).await;
         assert_eq!(r.status(), StatusCode::OK, "{src}");
         assert_eq!(
             r.headers()
@@ -341,7 +344,7 @@ async fn pwa_shell_assets_and_hash_csp() {
 
 #[test]
 fn pwa_keeps_one_inline_style_and_script_and_builds_dom_by_hand() {
-    let html = MOBILE_PWA_HTML;
+    let html = MOBILE_PWA_TEMPLATE;
     assert_eq!(html.matches("<style>").count(), 1);
     assert_eq!(html.matches("<script>").count(), 1);
     assert_eq!(
@@ -358,4 +361,118 @@ fn pwa_keeps_one_inline_style_and_script_and_builds_dom_by_hand() {
     assert!(html.contains("device_name: deviceName()"));
     assert!(html.contains("/events?after_seq="));
     assert!(html.contains("window.isSecureContext"));
+    for marker in ["/*@NOBLE@*/", "/*@E2EE@*/", "\"@PWA_BUILD@\""] {
+        assert_eq!(html.matches(marker).count(), 1, "{marker}");
+    }
+    assert!(html.find("/*@NOBLE@*/") < html.find("/*@E2EE@*/"));
+    assert!(html.contains("indexedDB.open(\"hrn\", 1)"));
+    assert!(html.contains("navigator.storage.persist()"));
+    assert!(html.contains("BASE + \"ws/c\""));
+    assert!(html.contains("BASE + \"sw.js\""));
+    assert!(
+        !html.contains("href=\"/"),
+        "head links stay relative so the page also runs under /h/<hid>/"
+    );
+}
+
+#[test]
+fn assembled_pwa_inlines_the_crypto_and_matches_its_csp() {
+    let html = mobile_pwa_html();
+    for marker in ["/*@NOBLE@*/", "/*@E2EE@*/", "@PWA_BUILD@"] {
+        assert!(!html.contains(marker), "{marker} left in the page");
+    }
+    assert!(html.contains("var HrnE2ee"));
+    assert!(html.contains("ml_kem768"));
+    assert_eq!(html.matches("<style>").count(), 1);
+    assert_eq!(
+        html.matches("</script>").count(),
+        1,
+        "inlined code closes the tag early"
+    );
+    assert!(!html.contains("<!--"));
+    assert!(!html.contains("innerHTML"));
+
+    let script = inline_tag_sha256(html, "<script>", "</script>");
+    let style = inline_tag_sha256(html, "<style>", "</style>");
+    assert_eq!(
+        mobile_pwa_csp(),
+        format!(
+            "default-src 'none'; script-src 'sha256-{script}'; style-src 'sha256-{style}'; \
+             connect-src 'self' ws: wss:; img-src 'self' data:; manifest-src 'self'; \
+             worker-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+        )
+    );
+    for banned in ["unsafe-inline", "unsafe-eval", "wasm-unsafe-eval"] {
+        assert!(!mobile_pwa_csp().contains(banned), "{banned}");
+    }
+
+    let build = mobile_pwa_build();
+    assert_eq!(build.len(), 64);
+    let joined = MOBILE_PWA_TEMPLATE
+        .replacen("/*@NOBLE@*/", include_str!("../data/pwa/noble.min.js"), 1)
+        .replacen("/*@E2EE@*/", include_str!("../data/pwa/e2ee.js"), 1);
+    assert_eq!(build, crate::auth::sha256_hex(joined.as_bytes()));
+    assert!(html.contains(&format!("const PWA_BUILD = \"{build}\";")));
+    assert!(mobile_sw_js().contains(&format!("'hrn-shell-{}'", &build[..8])));
+
+    let gz = mobile_pwa_gzip();
+    let mut plain = String::new();
+    std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(&gz[..]), &mut plain)
+        .expect("gunzip");
+    assert_eq!(plain, html);
+    assert_eq!(mobile_pwa_sha256(), crate::auth::sha256(gz));
+    assert!(gz.len() < 128 * 1024, "gzip {} B", gz.len());
+}
+
+async fn get_with_headers(
+    addr: SocketAddr,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> http::Response<Incoming> {
+    let stream = connect_loopback(addr).await;
+    let (mut sender, conn) = client_http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut b = Request::builder()
+        .method(Method::GET)
+        .uri(path)
+        .header(header::HOST, addr.to_string());
+    for (k, v) in headers {
+        b = b.header(*k, *v);
+    }
+    let req = b.body(Full::new(Bytes::new())).expect("req");
+    sender.send_request(req).await.expect("send")
+}
+
+#[tokio::test]
+async fn pwa_is_served_gzip_with_vary_and_plain_without_accept_encoding() {
+    let (_mux, handle) = bind_with_mux().await;
+    let gz = get_with_headers(
+        handle.addr(),
+        "/",
+        &[("accept-encoding", "gzip, deflate, br")],
+    )
+    .await;
+    assert_eq!(gz.status(), StatusCode::OK);
+    assert_eq!(gz.headers()[header::CONTENT_ENCODING], "gzip");
+    assert_eq!(gz.headers()[header::VARY], "Accept-Encoding");
+    assert_eq!(
+        gz.headers()[header::CONTENT_SECURITY_POLICY],
+        mobile_pwa_csp()
+    );
+    let body = gz.into_body().collect().await.expect("body").to_bytes();
+    assert_eq!(&body[..], &mobile_pwa_gzip()[..]);
+
+    let refused = get_with_headers(handle.addr(), "/", &[("accept-encoding", "gzip;q=0")]).await;
+    assert!(refused.headers().get(header::CONTENT_ENCODING).is_none());
+    let plain = send_http(handle.addr(), Method::GET, "/", None, None).await;
+    assert!(plain.headers().get(header::CONTENT_ENCODING).is_none());
+    assert_eq!(body_text(plain).await, mobile_pwa_html());
+
+    let sw = send_http(handle.addr(), Method::GET, "/sw.js", None, None).await;
+    assert_eq!(body_text(sw).await, mobile_sw_js());
+    handle.shutdown().await;
 }
