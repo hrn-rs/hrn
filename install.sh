@@ -3,7 +3,7 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/hrn-rs/hrn/main/install.sh | sh
 #
-# Env: HRN_VERSION (tag such as v0.1.5, default latest), HRN_INSTALL_DIR (default ~/.local/bin).
+# Env: HRN_VERSION (tag such as v0.1.6, default latest), HRN_INSTALL_DIR (default ~/.local/bin).
 set -eu
 
 REPO="hrn-rs/hrn"
