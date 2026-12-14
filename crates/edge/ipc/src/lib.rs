@@ -66,7 +66,11 @@ pub use mux_protocol::{
     TabSessionActionKind, TabSessionActionRequest, TabStatus, TabTransport, WaitTabsMode,
     WaitTabsRequest, WaitTabsResponse, WorkspaceDto,
 };
-pub use mux_protocol::{MAX_ARTIFACT_ID_LEN, TabArtifact, is_valid_artifact_id};
+pub use mux_protocol::{
+    AttachmentDto, MAX_ARTIFACT_ID_LEN, MAX_ATTACHMENT_BYTES, MAX_PROMPT_ATTACHMENTS, PromptImage,
+    TabArtifact, is_valid_artifact_id, is_valid_attachment_id, prompt_with_image_markers,
+    sniff_image,
+};
 pub use mux_protocol::{ToolStatus, diff_line_counts};
 pub use native_msg::{
     MAX_NATIVE_MESSAGE_BYTES, MAX_NATIVE_READ_BYTES, MAX_NATIVE_WRITE_BYTES, read_native_message,
@@ -78,9 +82,9 @@ pub use protocol::{
     SessionSummaryDto, StartTurnRequest, SteerRequest,
 };
 pub use protocol::{
-    CAP_ARTIFACTS, CAP_CONTEXT_WINDOW, CAP_FILE_DIFF, CAP_MUX_EVENTS_REPLAY, CAP_PROMPT_QUEUE,
-    CAP_PTY_JSONL_TRANSCRIPT, CAP_TAB_EVENTS_SSE, CAP_TOOL_DURATION, CAP_TOOL_STATUS,
-    CAP_TYPED_ERRORS, DAEMON_CAPABILITIES, daemon_capabilities,
+    CAP_ARTIFACTS, CAP_ATTACHMENTS, CAP_CONTEXT_WINDOW, CAP_FILE_DIFF, CAP_MUX_EVENTS_REPLAY,
+    CAP_PROMPT_QUEUE, CAP_PTY_JSONL_TRANSCRIPT, CAP_TAB_EVENTS_SSE, CAP_TOOL_DURATION,
+    CAP_TOOL_STATUS, CAP_TYPED_ERRORS, DAEMON_CAPABILITIES, daemon_capabilities,
 };
 pub use qr::{EcLevel, QrMatrix};
 pub use relay_ws::{

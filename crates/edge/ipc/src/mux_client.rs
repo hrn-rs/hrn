@@ -321,6 +321,7 @@ impl IpcClient {
                 notify_tab_id: None,
                 client_msg_id: None,
                 mode: PromptMode::Queue,
+                attachments: Vec::new(),
             },
         )
         .await
@@ -518,6 +519,7 @@ impl IpcClient {
                 notify_tab_id: None,
                 client_msg_id: None,
                 mode: PromptMode::Queue,
+                attachments: Vec::new(),
             },
         )
         .await

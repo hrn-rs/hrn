@@ -12,11 +12,11 @@
 
 use crate::acp_client::{AcpClientEvent, AcpSessionClient, AcpSpawnSpec};
 use crate::rpc::RPC_METHOD_NOT_FOUND;
-use crate::session::{AgentSession, AgentSessionUpdate};
+use crate::session::{AgentSession, AgentSessionUpdate, codex_image_item, image_prompt_blocks};
 use crate::supervise::StderrRing;
 use hrn_edge_ipc::{
-    BackendCaps, DiagnosticSeverity, DiffState, StructuredProtocol, TabEvent, TabSessionActionKind,
-    TabSessionActionRequest, TabStatus, ToolStatus, model_context_window,
+    BackendCaps, DiagnosticSeverity, DiffState, PromptImage, StructuredProtocol, TabEvent,
+    TabSessionActionKind, TabSessionActionRequest, TabStatus, ToolStatus, model_context_window,
 };
 use hrn_edge_proc::ProcessJob;
 use hrn_edge_rt::lock_unpoisoned;
@@ -1098,25 +1098,13 @@ fn codex_approval_response(_kind: CodexApprovalKind, decision: &ApprovalDecision
     json!({ "decision": wire })
 }
 
-impl AgentSession for CodexAppServerSession {
-    fn protocol(&self) -> StructuredProtocol {
-        StructuredProtocol::CodexAppServer
-    }
-
-    fn capabilities(&self) -> BackendCaps {
-        codex_caps()
-    }
-
-    fn cli_session_id(&self) -> Option<String> {
-        let tid = lock_unpoisoned(&self.inner.thread_id).clone();
-        (!tid.is_empty()).then_some(tid)
-    }
-
-    fn model(&self) -> Option<String> {
-        lock_unpoisoned(&self.inner.model).clone()
-    }
-
-    fn send_prompt(&self, prompt: String, client_msg_id: Option<String>) -> BoxFuture<Result<()>> {
+impl CodexAppServerSession {
+    fn start_turn(
+        &self,
+        prompt: String,
+        input: Vec<Value>,
+        client_msg_id: Option<String>,
+    ) -> BoxFuture<Result<()>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             let thread_id = lock_unpoisoned(&inner.thread_id).clone();
@@ -1127,7 +1115,7 @@ impl AgentSession for CodexAppServerSession {
             }
             let mut params = json!({
                 "threadId": thread_id,
-                "input": [{ "type": "text", "text": prompt }],
+                "input": input,
             });
             if let Some(ref cid) = client_msg_id
                 && let Some(obj) = params.as_object_mut()
@@ -1158,6 +1146,41 @@ impl AgentSession for CodexAppServerSession {
             );
             Ok(())
         })
+    }
+}
+
+impl AgentSession for CodexAppServerSession {
+    fn protocol(&self) -> StructuredProtocol {
+        StructuredProtocol::CodexAppServer
+    }
+
+    fn capabilities(&self) -> BackendCaps {
+        codex_caps()
+    }
+
+    fn cli_session_id(&self) -> Option<String> {
+        let tid = lock_unpoisoned(&self.inner.thread_id).clone();
+        (!tid.is_empty()).then_some(tid)
+    }
+
+    fn model(&self) -> Option<String> {
+        lock_unpoisoned(&self.inner.model).clone()
+    }
+
+    fn send_prompt(&self, prompt: String, client_msg_id: Option<String>) -> BoxFuture<Result<()>> {
+        let input = vec![json!({ "type": "text", "text": prompt })];
+        self.start_turn(prompt, input, client_msg_id)
+    }
+
+    fn send_prompt_with_images(
+        &self,
+        prompt: String,
+        client_msg_id: Option<String>,
+        images: Vec<PromptImage>,
+    ) -> BoxFuture<Result<()>> {
+        let (user_text, input) =
+            image_prompt_blocks(&prompt, &images, |img| Some(codex_image_item(img)));
+        self.start_turn(user_text, input, client_msg_id)
     }
 
     fn cancel(&self) -> BoxFuture<Result<()>> {

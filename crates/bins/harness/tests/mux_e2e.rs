@@ -1901,6 +1901,7 @@ async fn verify_subdirector_http_isolation_notify_wait(
                     notify_tab_id: Some("tab_0".to_owned()),
                     client_msg_id: None,
                     mode: hrn_edge_ipc::PromptMode::Queue,
+                    attachments: Vec::new(),
                 }
             )
             .await

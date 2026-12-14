@@ -28,6 +28,7 @@ pub(super) struct PromptParts {
     pub(super) client_msg_id: Option<String>,
     pub(super) notify: Option<String>,
     pub(super) mode: PromptMode,
+    pub(super) attachments: Vec<String>,
 }
 
 pub(super) enum QueueTake {
@@ -84,6 +85,7 @@ pub(super) fn take_queued(tab: &mut TabEntry) -> QueueTake {
         client_msg_id: item.client_msg_id,
         notify,
         mode: PromptMode::Queue,
+        attachments: item.attachments,
     })
 }
 
@@ -102,6 +104,7 @@ pub(super) fn enqueue_if_busy(tab: &mut TabEntry, parts: PromptParts) -> Enqueue
         client_msg_id: parts.client_msg_id,
         queued_at_ms: super::now_unix_ms(),
         steer,
+        attachments: parts.attachments,
     };
     if let Some(observer) = parts.notify {
         tab.queued_notify.insert(item.id.clone(), observer);
@@ -715,6 +718,160 @@ mod tests {
         });
         wait_until("queued prompt after error", || prompts(&mock).len() == 2).await;
         assert_eq!(queued(&mgr, "tab_1"), Vec::new());
+
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    async fn http_bytes(
+        addr: SocketAddr,
+        path: &str,
+        bearer: Option<&str>,
+        body: &[u8],
+    ) -> (u16, serde_json::Value) {
+        let mut sock = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let auth = bearer.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}\
+             Content-Type: application/octet-stream\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n",
+            body.len()
+        );
+        sock.write_all(head.as_bytes()).await.expect("write head");
+        let _ = sock.write_all(body).await;
+        let mut buf = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(20), sock.read_to_end(&mut buf)).await;
+        let text = String::from_utf8_lossy(&buf);
+        let status = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .expect("status");
+        let body = text.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+        let json = body
+            .find('{')
+            .and_then(|i| body[i..].rfind('}').map(|j| &body[i..=i + j]))
+            .and_then(|b| serde_json::from_str(b).ok())
+            .unwrap_or_default();
+        (status, json)
+    }
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+
+    #[tokio::test]
+    async fn attachment_upload_checks_auth_type_size_and_tab() {
+        let (mgr, base) = make_test_manager("att-upload", MuxConfigDto::default());
+        let work_dir = base.join("work");
+        let _mock = insert_mock_structured_tab(&mgr, "tab_1", 1, TabRole::Session, &work_dir);
+        let handle = serve(&mgr).await;
+        let addr = handle.addr();
+        let route = "/v1/mux/tabs/tab_1/attachments";
+
+        let (code, body) = http_bytes(addr, route, Some(TOKEN), PNG).await;
+        assert_eq!(code, 201, "{body}");
+        let id = body["id"].as_str().expect("id").to_owned();
+        assert!(hrn_edge_ipc::is_valid_attachment_id(&id));
+        assert_eq!(body["mime"], "image/png");
+        let path = PathBuf::from(body["path"].as_str().expect("path"));
+        assert_eq!(std::fs::read(&path).expect("stored"), PNG);
+        assert!(path.starts_with(base.join("data").join("mux-attachments").join("tab_1")));
+
+        assert_eq!(http_bytes(addr, route, None, PNG).await.0, 401);
+        assert_eq!(http_bytes(addr, route, Some("wrong"), PNG).await.0, 401);
+        assert_eq!(
+            http_bytes(addr, route, Some(TOKEN), b"<svg onload=x>")
+                .await
+                .0,
+            415
+        );
+        let mut big = PNG.to_vec();
+        big.resize(hrn_edge_ipc::MAX_ATTACHMENT_BYTES + 1, 0);
+        assert_eq!(http_bytes(addr, route, Some(TOKEN), &big).await.0, 413);
+        assert_eq!(
+            http_bytes(addr, "/v1/mux/tabs/tab_9/attachments", Some(TOKEN), PNG)
+                .await
+                .0,
+            404
+        );
+        assert_eq!(
+            http_bytes(addr, "/v1/mux/tabs/..%2f/attachments", Some(TOKEN), PNG)
+                .await
+                .0,
+            400
+        );
+
+        handle.shutdown().await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn prompt_attachments_reach_the_session_and_die_with_the_tab() {
+        let (mgr, base) = make_test_manager("att-prompt", MuxConfigDto::default());
+        let work_dir = base.join("work");
+        let (mock, tx) = insert_mock_structured_tab(&mgr, "tab_1", 1, TabRole::Session, &work_dir);
+        let handle = serve(&mgr).await;
+        let addr = handle.addr();
+        let (_, a) = http_bytes(addr, "/v1/mux/tabs/tab_1/attachments", Some(TOKEN), PNG).await;
+        let id = a["id"].as_str().expect("id");
+        let path = a["path"].as_str().expect("path");
+
+        let (code, _) = http(
+            addr,
+            "POST",
+            "/v1/mux/tabs/tab_1/prompt",
+            &format!(r#"{{"prompt":"what is this","attachments":["{id}"]}}"#),
+        )
+        .await;
+        assert_eq!(code, 202);
+        wait_until("image prompt", || prompts(&mock).len() == 1).await;
+        assert_eq!(prompts(&mock)[0], format!("what is this\n[image: {path}]"));
+        finish_turn(&tx);
+        wait_until("idle", || status(&mgr, "tab_1") == TabStatus::Idle).await;
+
+        let (code, _) = http(
+            addr,
+            "POST",
+            "/v1/mux/tabs/tab_1/prompt",
+            &format!(r#"{{"prompt":"","attachments":["{id}"]}}"#),
+        )
+        .await;
+        assert_eq!(code, 202, "an image alone is a prompt");
+        wait_until("image-only prompt", || prompts(&mock).len() == 2).await;
+        assert_eq!(prompts(&mock)[1], format!("[image: {path}]"));
+        finish_turn(&tx);
+        wait_until("idle", || status(&mgr, "tab_1") == TabStatus::Idle).await;
+
+        let unknown = r#"{"prompt":"x","attachments":["att_00000000000000000000000000000000"]}"#;
+        assert_eq!(
+            http(addr, "POST", "/v1/mux/tabs/tab_1/prompt", unknown)
+                .await
+                .0,
+            404
+        );
+        let bad = r#"{"prompt":"x","attachments":["../../etc/passwd"]}"#;
+        assert_eq!(
+            http(addr, "POST", "/v1/mux/tabs/tab_1/prompt", bad).await.0,
+            400
+        );
+        let nine = serde_json::json!({ "prompt": "x", "attachments": vec![id; 9] }).to_string();
+        assert_eq!(
+            http(addr, "POST", "/v1/mux/tabs/tab_1/prompt", &nine)
+                .await
+                .0,
+            400
+        );
+        let ws = format!(r#"{{"prompt":"x","attachments":["{id}"]}}"#);
+        assert_eq!(
+            http(addr, "POST", "/v1/ws/ws_1/tabs/tab_1/prompt", &ws)
+                .await
+                .0,
+            400
+        );
+        assert_eq!(prompts(&mock).len(), 2);
+
+        let (code, _) = http(addr, "POST", "/v1/mux/tabs/tab_1/close", "{}").await;
+        assert_eq!(code, 200);
+        assert!(!std::path::Path::new(path).exists());
 
         handle.shutdown().await;
         let _ = std::fs::remove_dir_all(&base);

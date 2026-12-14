@@ -541,3 +541,54 @@ async fn legacy_bearer_off_answers_404_to_non_loopback_peers_only() {
     assert_eq!(status, StatusCode::OK, "{body}");
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn phone_and_tunnel_dispatch_take_no_attachments() {
+    let mux = RetryMux::new();
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let state = ServerState {
+        backend: Arc::new(MuxOnly(Arc::clone(&mux))),
+        store: Arc::new(PairingStore::new()),
+        proxy_user: None,
+        limiter: PairLimiter::default(),
+        shutdown_rx,
+        tunnel: None,
+        legacy_bearer: AtomicBool::new(true),
+    };
+    let control = AuthedDevice {
+        device_id: "dev_1".to_owned(),
+        role: MobileRole::Control,
+    };
+    let headers = HeaderMap::new();
+    let req = |segs: &'static [&'static str], raw: &'static [u8]| DispatchRequest {
+        method: &Method::POST,
+        segs,
+        query: None,
+        headers: &headers,
+        body: Full::new(Bytes::from_static(raw))
+            .map_err(Into::into)
+            .boxed_unsync(),
+        sse_keepalive: false,
+    };
+
+    let upload = req(
+        &["api", "mux", "tabs", "t1", "attachments"],
+        b"\x89PNG\r\n\x1a\n",
+    );
+    let resp = dispatch(&state, &control, upload).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    let with_ids = req(
+        &["api", "mux", "tabs", "t1", "prompt"],
+        br#"{"prompt":"x","attachments":["att_0123456789abcdef0123456789abcdef"]}"#,
+    );
+    let resp = dispatch(&state, &control, with_ids).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    let plain = req(
+        &["api", "mux", "tabs", "t1", "prompt"],
+        br#"{"prompt":"x"}"#,
+    );
+    let resp = dispatch(&state, &control, plain).await;
+    assert_ne!(resp.status(), StatusCode::BAD_REQUEST);
+}

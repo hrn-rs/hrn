@@ -4,10 +4,9 @@
 use crate::auth::ct_eq;
 use crate::http_util::{
     HeaderProfile, RespBody, SseOptions, err_to_response, extract_bearer, extract_query_param,
-    json_error, json_ok, read_body_bytes, read_json, sse_resync_frame,
+    json_error, json_ok, read_body_bytes, read_body_bytes_up_to, read_json, sse_resync_frame,
     sse_stream_response_with_lead, sse_stream_response_with_replay, upgrade_websocket,
 };
-use crate::mux_protocol::is_valid_artifact_id;
 use crate::mux_protocol::{
     AcpBridgeEvent, AcpBridgeRegister, AcpDaemonMessage, CreateTabRequest, CreateWorkspaceRequest,
     HookIngestBody, MuxBackend, MuxConfigDto, MuxPtyAttachment, PtyInputRequest, PtyResizeRequest,
@@ -16,6 +15,7 @@ use crate::mux_protocol::{
     TabApproveRequest, TabAskAnswerRequest, TabCancelRequest, TabMutationOutcome,
     TabMutationResponse, TabSessionActionRequest, WaitTabsRequest,
 };
+use crate::mux_protocol::{MAX_ATTACHMENT_BYTES, is_valid_artifact_id};
 use crate::protocol::{ErrorResponse, OkResponse};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use bytes::Bytes;
@@ -255,6 +255,11 @@ async fn route_workspace_scoped(
         }
         (&Method::POST, ["v1", "ws", _, "tabs", tid, "prompt"]) => {
             match read_json::<SendPromptRequest>(req, LOOPBACK_PROFILE).await {
+                Ok(body) if !body.attachments.is_empty() => json_error(
+                    LOOPBACK_PROFILE,
+                    StatusCode::BAD_REQUEST,
+                    "attachments need the admin API",
+                ),
                 Ok(body) => match mux
                     .send_workspace_prompt(ws_id.to_owned(), (*tid).to_owned(), body)
                     .await
@@ -548,6 +553,9 @@ pub(crate) async fn handle_mux_admin_request(
                 Err(resp) => *resp,
             }
         }
+        (&Method::POST, ["v1", "mux", "tabs", id, "attachments"]) => {
+            handle_tab_attachment_upload(mux, id, req).await
+        }
         (&Method::DELETE, ["v1", "mux", "tabs", id, "queue", qid]) => {
             match mux
                 .cancel_queued_prompt((*id).to_owned(), (*qid).to_owned())
@@ -700,6 +708,33 @@ pub(crate) async fn tab_events_sse(
     match mux.subscribe_tab_events(tab_id.to_owned(), after_seq).await {
         Ok(att) => sse_stream_response_with_replay(att.replay, att.live_rx, opts, |env| env.seq),
         Err(err) => err_to_response(profile, &err),
+    }
+}
+
+async fn handle_tab_attachment_upload(
+    mux: &Arc<dyn MuxBackend>,
+    tab_id: &str,
+    req: Request<Incoming>,
+) -> Response<RespBody> {
+    if !is_valid_artifact_id(tab_id) {
+        return json_error(LOOPBACK_PROFILE, StatusCode::BAD_REQUEST, "invalid tab id");
+    }
+    let bytes = match read_body_bytes_up_to(req.into_body(), LOOPBACK_PROFILE, MAX_ATTACHMENT_BYTES)
+        .await
+    {
+        Ok(bytes) => bytes,
+        Err(resp) => return *resp,
+    };
+    if crate::mux_protocol::sniff_image(&bytes).is_none() {
+        return json_error(
+            LOOPBACK_PROFILE,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "attachment must be a PNG, JPEG, GIF or WebP image",
+        );
+    }
+    match mux.upload_tab_attachment(tab_id.to_owned(), bytes).await {
+        Ok(dto) => json_ok(LOOPBACK_PROFILE, StatusCode::CREATED, &dto),
+        Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
     }
 }
 

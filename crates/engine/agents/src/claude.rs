@@ -14,10 +14,10 @@
 use crate::diff::{render_structured_patch, synth_unified_diff};
 use crate::env::apply_sanitized_worker_env;
 use crate::rpc::read_ndjson_line;
-use crate::session::{AgentSession, AgentSessionUpdate};
+use crate::session::{AgentSession, AgentSessionUpdate, claude_image_block, image_prompt_blocks};
 use crate::supervise::StderrRing;
 use hrn_edge_ipc::{
-    BackendCaps, DiagnosticSeverity, DiffState, StructuredProtocol, TabEvent,
+    BackendCaps, DiagnosticSeverity, DiffState, PromptImage, StructuredProtocol, TabEvent,
     TabSessionActionRequest, TabStatus, ToolStatus, launch_aware_context_window,
 };
 use hrn_edge_proc::{ProcessJob, query_child_rss_bytes};
@@ -38,6 +38,8 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Base64 of this many bytes stays under the API's 5 MB image limit.
+const MAX_INLINE_IMAGE_BYTES: u64 = 3_750_000;
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(10);
 const STDERR_RING_LINES: usize = 48;
 const STDERR_LINE_CHARS: usize = 512;
@@ -255,6 +257,7 @@ pub fn claude_caps() -> BackendCaps {
         structured: true,
         streaming_thinking: true,
         tool_approvals: true,
+        images: true,
         switch_to_pty: true,
         ..BackendCaps::default()
     }
@@ -1117,6 +1120,44 @@ fn drain_pending_approvals_on_cancel(inner: &ClaudeInner) {
     }
 }
 
+impl ClaudeStreamJsonSession {
+    fn start_turn(
+        &self,
+        prompt: String,
+        content: Vec<Value>,
+        client_msg_id: Option<String>,
+    ) -> BoxFuture<Result<()>> {
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            let seq = inner.turn_seq.fetch_add(1, Ordering::Relaxed);
+
+            let turn_id = format!("turn-{seq}");
+            *lock_unpoisoned(&inner.active_turn_id) = Some(turn_id.clone());
+            *lock_unpoisoned(&inner.last_request_context) = None;
+            lock_unpoisoned(&inner.seen_tool_use_ids).clear();
+            emit_claude_event(
+                &inner,
+                Some(turn_id),
+                TabEvent::TurnStart {
+                    turn_id: format!("turn-{seq}"),
+                    user_text: prompt,
+                    client_msg_id,
+                },
+            );
+            write_json_line(
+                &inner,
+                &json!({
+                    "type": "user",
+                    "message": {
+                        "role": "user",
+                        "content": content,
+                    }
+                }),
+            )
+        })
+    }
+}
+
 impl AgentSession for ClaudeStreamJsonSession {
     fn protocol(&self) -> StructuredProtocol {
         StructuredProtocol::ClaudeStreamJson
@@ -1135,33 +1176,20 @@ impl AgentSession for ClaudeStreamJsonSession {
     }
 
     fn send_prompt(&self, prompt: String, client_msg_id: Option<String>) -> BoxFuture<Result<()>> {
-        let inner = Arc::clone(&self.inner);
-        Box::pin(async move {
-            let seq = inner.turn_seq.fetch_add(1, Ordering::Relaxed);
-            let turn_id = format!("turn-{seq}");
-            *lock_unpoisoned(&inner.active_turn_id) = Some(turn_id.clone());
-            *lock_unpoisoned(&inner.last_request_context) = None;
-            lock_unpoisoned(&inner.seen_tool_use_ids).clear();
-            emit_claude_event(
-                &inner,
-                Some(turn_id),
-                TabEvent::TurnStart {
-                    turn_id: format!("turn-{seq}"),
-                    user_text: prompt.clone(),
-                    client_msg_id,
-                },
-            );
-            write_json_line(
-                &inner,
-                &json!({
-                    "type": "user",
-                    "message": {
-                        "role": "user",
-                        "content": [{ "type": "text", "text": prompt }],
-                    }
-                }),
-            )
-        })
+        let content = vec![json!({ "type": "text", "text": prompt })];
+        self.start_turn(prompt, content, client_msg_id)
+    }
+
+    fn send_prompt_with_images(
+        &self,
+        prompt: String,
+        client_msg_id: Option<String>,
+        images: Vec<PromptImage>,
+    ) -> BoxFuture<Result<()>> {
+        let (user_text, content) = image_prompt_blocks(&prompt, &images, |img| {
+            claude_image_block(img, MAX_INLINE_IMAGE_BYTES)
+        });
+        self.start_turn(user_text, content, client_msg_id)
     }
 
     fn cancel(&self) -> BoxFuture<Result<()>> {

@@ -67,7 +67,7 @@ Tab and hook tokens are rotated when a tab restarts or switches transport; reque
   "host_key": "SHA256:<hex>",
   "sessions": 0,
   "protocol_version": 1,
-  "capabilities": ["file_diff", "tool_duration", "tool_status", "pty_jsonl_transcript", "artifacts", "tab_events_sse", "context_window", "mux_events_replay", "typed_errors", "prompt_queue", "remote_pairing", "remote_e2ee_v1", "remote_relay_v2", "update"]
+  "capabilities": ["file_diff", "tool_duration", "tool_status", "pty_jsonl_transcript", "artifacts", "tab_events_sse", "context_window", "mux_events_replay", "typed_errors", "prompt_queue", "remote_pairing", "remote_e2ee_v1", "remote_relay_v2", "update", "attachments"]
 }
 ```
 
@@ -89,6 +89,7 @@ Tab and hook tokens are rotated when a tab restarts or switches transport; reque
 | `remote_e2ee_v1` | Phones connect through the encrypted tunnel on `/ws/c` and pair with a code confirmed on the computer: `POST /v1/remote/pairings` plus the long-poll and `decide` routes. |
 | `remote_relay_v2` | `PUT /v1/remote/config` accepts `relay_url` and `relay_token`, the daemon keeps a connection to that relay, and `GET /v1/remote` reports it in `relay`. |
 | `update` | `/v1/update`, `/v1/update/check` and `/v1/update/stage` are available, see [Updates](#updates-admin-token). |
+| `attachments` | `POST /v1/mux/tabs/{id}/attachments` stores an image and `SendPromptRequest.attachments` sends it, see [Attachments](#attachments). |
 
 `POST /v1/shutdown` (admin) stops the daemon. `hrn mux stop` uses it.
 
@@ -143,6 +144,7 @@ All paths below are under `/v1/mux` and need the admin token.
 | `GET /tabs/{id}` | - | `TabDto` |
 | `POST /tabs` | `CreateTabRequest` | `201` `TabDto` |
 | `POST /tabs/{id}/rename` | `{"title": "..."}` | `TabDto` |
+| `POST /tabs/{id}/attachments` | raw image bytes | `201` `{"id", "mime", "bytes", "path"}` |
 | `POST /tabs/{id}/prompt` | `SendPromptRequest` | `202` `SendPromptResponse` |
 | `DELETE /tabs/{id}/queue/{queued_id}` | - | `TabDto` |
 | `POST /tabs/{id}/queue/{queued_id}/steer` | - | `202` `TabDto` |
@@ -183,7 +185,7 @@ All paths below are under `/v1/mux` and need the admin token.
 
 Only `driver` and `cwd` are required. `driver` is one of `claude`, `codex`, `agy`, `hrn`, `shell`; `role` is `session` (default), `subdirector` or `director`. Without `transport` the daemon picks the driver default: `codex` starts on `codex_app_server` (falling back to PTY if the app-server cannot start), every other driver starts on PTY.
 
-`SendPromptRequest`: `{"prompt": "...", "notify_tab_id"?: "...", "client_msg_id"?: "...", "mode"?: "queue" | "steer"}`. `client_msg_id` comes back on the matching `turn_start` event so a client can reconcile an optimistic echo; the last 64 ids per tab are remembered and a repeated id is not sent twice (a repeat of a still-queued prompt answers with that queue item).
+`SendPromptRequest`: `{"prompt": "...", "notify_tab_id"?: "...", "client_msg_id"?: "...", "mode"?: "queue" | "steer", "attachments"?: ["att_..."]}`. `client_msg_id` comes back on the matching `turn_start` event so a client can reconcile an optimistic echo; the last 64 ids per tab are remembered and a repeated id is not sent twice (a repeat of a still-queued prompt answers with that queue item).
 
 `SendPromptResponse`: `{"ok": true, "delivery": "sent" | "queued", "queued"?: QueuedPrompt, "position"?: 1}`. Daemons before `prompt_queue` answer `{"ok": true}`, which means `sent`.
 
@@ -382,6 +384,19 @@ Notes on specific fields:
 `tool_done.output` and `file_diff.unified_diff` larger than 32 KiB are cut to a 4 KiB preview and the full text is stored under `<data dir>/mux-artifacts/<tab_id>/`. The event then carries `artifact: {"id", "bytes", "mime"}` (`text/plain` or `text/x-diff`).
 
 `GET /v1/mux/tabs/{tab_id}/artifacts/{artifact_id}` returns the raw bytes with that MIME type, `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. Ids are plain file names (`[A-Za-z0-9._-]`, at most 128 characters, no leading dot); anything else is `400`. Each new spill prunes the tab's artifacts older than 24 hours and keeps the directory under 64 MiB, so an old `artifact` reference can return `404`.
+
+## Attachments
+
+`POST /v1/mux/tabs/{id}/attachments` takes the image itself as the body (any `Content-Type`). The daemon checks the magic bytes (PNG, JPEG, GIF or WebP, else `415`), caps the body at 10 MiB (`413`) and stores it as `<data dir>/mux-attachments/<tab_id>/att_<32 hex>.<ext>`; the client's file name is never used. A tab holds at most 64 attachments and 256 MiB (`409` past that). The directory goes away when the tab closes.
+
+`attachments` on `POST /tabs/{id}/prompt` lists up to 8 ids of that tab (`400` for a malformed id or more than 8, `404` for an unknown one). `prompt` may be empty when there is at least one attachment. Delivery depends on the backing:
+
+- PTY tabs and external ACP tabs get the prompt text followed by one `[image: <absolute path>]` line per image; the agent opens the file with its own tools.
+- Structured `claude` sends base64 `image` blocks (files over about 3.7 MB go as a path line), structured `codex` sends `localImage` items, structured `agy` and `hrn` send ACP `image` blocks when the agent advertises `promptCapabilities.image` and path lines otherwise.
+
+The `turn_start.user_text` a structured tab emits carries the same `[image: ...]` lines, so every client sees one format.
+
+The route and the field exist only on the loopback admin API. The phone listener, the tunnel and the workspace-token routes answer `400` to a prompt with `attachments` and have no upload route.
 
 ## Scoped routes
 

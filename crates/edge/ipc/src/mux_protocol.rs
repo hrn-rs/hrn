@@ -1258,6 +1258,92 @@ pub struct TabArtifact {
     pub bytes: Vec<u8>,
 }
 
+/// Largest image `POST /v1/mux/tabs/{id}/attachments` accepts (10 MiB).
+pub const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+/// Most attachments one prompt may reference.
+pub const MAX_PROMPT_ATTACHMENTS: usize = 8;
+
+/// Response body for `POST /v1/mux/tabs/{id}/attachments`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentDto {
+    /// `att_<32 hex>`; pass it in [`SendPromptRequest::attachments`].
+    pub id: String,
+    /// Sniffed MIME type (`image/png`, `image/jpeg`, `image/gif` or `image/webp`).
+    pub mime: String,
+    /// Stored size in bytes.
+    pub bytes: u64,
+    /// Absolute path of the stored file on the daemon host.
+    pub path: String,
+}
+
+/// An attachment resolved for delivery to a backend.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptImage {
+    /// Attachment id.
+    pub id: String,
+    /// Sniffed MIME type.
+    pub mime: String,
+    /// Absolute path of the stored file.
+    pub path: std::path::PathBuf,
+}
+
+impl PromptImage {
+    /// The line appended to prompt text for backends that read images from disk.
+    #[must_use]
+    pub fn marker(&self) -> String {
+        format!("[image: {}]", self.path.display())
+    }
+
+    /// The file as standard base64, or `None` when it is unreadable or over `max_bytes`.
+    #[must_use]
+    pub fn base64_up_to(&self, max_bytes: u64) -> Option<String> {
+        use base64::Engine as _;
+        let len = std::fs::metadata(&self.path).ok()?.len();
+        if len > max_bytes {
+            return None;
+        }
+        let bytes = std::fs::read(&self.path).ok()?;
+        Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+    }
+}
+
+/// `prompt` followed by one [`PromptImage::marker`] line per image.
+#[must_use]
+pub fn prompt_with_image_markers(prompt: &str, images: &[PromptImage]) -> String {
+    let mut out = prompt.to_owned();
+    for img in images {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&img.marker());
+    }
+    out
+}
+
+/// MIME type and file extension of a PNG, JPEG, GIF or WebP image, from its leading bytes.
+#[must_use]
+pub fn sniff_image(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(("image/png", "png"))
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some(("image/jpeg", "jpg"))
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some(("image/gif", "gif"))
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP".as_slice()) {
+        Some(("image/webp", "webp"))
+    } else {
+        None
+    }
+}
+
+/// Returns `true` for `att_` followed by exactly 32 lowercase hex digits.
+#[must_use]
+pub fn is_valid_attachment_id(id: &str) -> bool {
+    id.strip_prefix("att_").is_some_and(|hex| {
+        hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 /// Maximum accepted length of an artifact identifier.
 pub const MAX_ARTIFACT_ID_LEN: usize = 128;
 
@@ -1557,6 +1643,9 @@ pub struct SendPromptRequest {
     /// What to do when the tab is busy (structured tabs only; PTY tabs take type-ahead).
     #[serde(default, skip_serializing_if = "PromptMode::is_queue")]
     pub mode: PromptMode,
+    /// Ids from `POST /v1/mux/tabs/{id}/attachments` (at most [`MAX_PROMPT_ATTACHMENTS`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
 }
 
 /// How `POST /v1/mux/tabs/{id}/prompt` treats a structured tab that is mid-turn.
@@ -1604,6 +1693,9 @@ pub struct QueuedPromptDto {
     /// Set once the prompt was steered: it is first in line and the running turn was interrupted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub steer: bool,
+    /// Attachment ids sent with this prompt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
 }
 
 /// Response body for `POST /v1/mux/tabs/{id}/prompt` (old daemons answer `{"ok":true}`, which
@@ -2430,6 +2522,18 @@ pub trait MuxBackend: Send + Sync + 'static {
         Box::pin(async {
             Err(hrn_kernel::HrnError::Config(
                 "structured tab events are not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Store an image for a later prompt (`POST /v1/mux/tabs/{id}/attachments`).
+    fn upload_tab_attachment(
+        &self,
+        _tab_id: String,
+        _bytes: Vec<u8>,
+    ) -> BoxFuture<Result<AttachmentDto>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::NotFound(
+                "attachments are not supported by this backend".to_owned(),
             ))
         })
     }
