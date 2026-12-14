@@ -1571,6 +1571,42 @@ const FOOTER_EXITED_PAIRS: &[(&str, &str)] = &[
 ];
 
 fn draw_footer(frame: &mut Frame<'_>, area: Rect, state: &MuxAppState, pal: &MuxPalette) {
+    draw_footer_hints(frame, area, state, pal);
+    if state.status_notice.is_none() && state.mode != MuxMode::Attached {
+        draw_update_badge(frame, area, state, pal);
+    }
+}
+
+/// Right-aligned `hrn vX available` on the footer row; dropped on narrow terminals.
+fn draw_update_badge(frame: &mut Frame<'_>, area: Rect, state: &MuxAppState, pal: &MuxPalette) {
+    let Some(version) = &state.update_badge else {
+        return;
+    };
+    let text = format!(" hrn v{version} available ");
+    let Ok(width) = u16::try_from(text.chars().count()) else {
+        return;
+    };
+    if area.width < width.saturating_add(UPDATE_BADGE_MIN_HINTS) {
+        return;
+    }
+    let badge = Rect {
+        x: area.x + area.width - width,
+        width,
+        ..area
+    };
+    let line = Line::from(Span::styled(
+        text,
+        Style::default()
+            .fg(pal.pill_fg)
+            .bg(pal.accent)
+            .add_modifier(Modifier::BOLD),
+    ));
+    render_row(frame, badge, line, pal.panel_bg);
+}
+
+const UPDATE_BADGE_MIN_HINTS: u16 = 80;
+
+fn draw_footer_hints(frame: &mut Frame<'_>, area: Rect, state: &MuxAppState, pal: &MuxPalette) {
     if let Some(notice) = &state.status_notice {
         let line = Line::from(vec![
             Span::styled(
@@ -1707,5 +1743,34 @@ mod tests {
                 .modifier
                 .contains(Modifier::REVERSED)
         );
+    }
+
+    fn footer_text(state: &MuxAppState, cols: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(cols, 1)).expect("test terminal");
+        term.draw(|f| draw_footer(f, f.area(), state, &state.palette))
+            .expect("draw");
+        let buf = term.backend().buffer();
+        (0..cols)
+            .map(|x| buf.cell((x, 0)).expect("cell").symbol().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn update_badge_shows_in_nav_footer_only() {
+        let mut state = MuxAppState::new(std::path::PathBuf::from("."), 160, 40);
+        assert!(!footer_text(&state, 160).contains("available"));
+
+        state.update_badge = Some("0.1.5".to_owned());
+        assert!(footer_text(&state, 160).ends_with(" hrn v0.1.5 available "));
+        assert!(
+            !footer_text(&state, 60).contains("available"),
+            "narrow terminals keep the key hints"
+        );
+
+        state.mode = MuxMode::Attached;
+        assert!(!footer_text(&state, 160).contains("available"));
+        state.mode = MuxMode::Nav;
+        state.status_notice = Some("daemon disconnected".to_owned());
+        assert!(!footer_text(&state, 160).contains("available"));
     }
 }

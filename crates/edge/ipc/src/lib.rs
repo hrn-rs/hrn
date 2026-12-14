@@ -25,6 +25,7 @@ pub mod remote_e2ee;
 pub mod server;
 pub mod tool_cli;
 pub mod tunnel;
+pub mod update_api;
 
 pub use auth::{
     HostIdentity, RunFile, ct_eq, ensure_host_identity, generate_token, read_run_file,
@@ -97,3 +98,6 @@ pub use remote_admin::{
     RemoteStatusDto, RevokeAllResponse,
 };
 pub use server::{DaemonBackend, DaemonHandle, DaemonServer};
+pub use update_api::{
+    ManagedInstallError, StageError, StagedUpdateDto, UpdateBackend, UpdateStatusDto,
+};

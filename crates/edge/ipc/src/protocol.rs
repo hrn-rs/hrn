@@ -51,6 +51,9 @@ pub const CAP_REMOTE_E2EE_V1: &str = "remote_e2ee_v1";
 /// with `relay_url` and `relay_token` in `PUT /v1/remote/config`.
 pub const CAP_REMOTE_RELAY_V2: &str = "remote_relay_v2";
 
+/// Capability: `GET /v1/update`, `POST /v1/update/check` and `POST /v1/update/stage`.
+pub const CAP_UPDATE: &str = "update";
+
 /// Additive feature flags advertised by this daemon build on `/v1/health` and `run.json`.
 pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAP_FILE_DIFF,
@@ -66,6 +69,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAP_REMOTE_PAIRING,
     CAP_REMOTE_E2EE_V1,
     CAP_REMOTE_RELAY_V2,
+    CAP_UPDATE,
 ];
 
 /// Owned copy of [`DAEMON_CAPABILITIES`] for wire payloads.

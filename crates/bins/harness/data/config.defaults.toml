@@ -47,6 +47,8 @@ changelog = false
 [update]
 repo = "hrn-rs/hrn"
 channel = "stable"
+auto_check = true
+check_interval_hours = 24
 
 [interaction]
 double_escape_action = "tree"

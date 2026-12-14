@@ -202,5 +202,6 @@ pub(crate) async fn update_command(overlays: &[PathBuf], args: &UpdateArgs) -> R
         StdWorkspaceFs.home_dir(),
         std::env::vars().collect(),
     )?;
-    update::run_cli(&update_cfg, args).await
+    let data_dir = app_data_dir().ok();
+    update::run_cli(&update_cfg, args, data_dir.as_deref()).await
 }
