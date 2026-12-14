@@ -3917,13 +3917,16 @@ async function boot() {
     catch (err) { showPairScreen(err.message || "Pairing code invalid or expired."); }
     return;
   }
-  const saved = loadToken();
-  if (saved) {
-    state.token = saved;
-    try { await startDirectApp(); return; } catch (_) {}
-  }
-  if (await tryProxySession()) {
-    try { await startDirectApp(); return; } catch (_) {}
+  // The bearer plane and the proxy session live only on the daemon's own root, never on a relay.
+  if (BASE === "/") {
+    const saved = loadToken();
+    if (saved) {
+      state.token = saved;
+      try { await startDirectApp(); return; } catch (_) {}
+    }
+    if (await tryProxySession()) {
+      try { await startDirectApp(); return; } catch (_) {}
+    }
   }
   showPairScreen("");
 }
