@@ -1375,6 +1375,7 @@ dependencies = [
  "base64",
  "bytes",
  "getrandom 0.2.17",
+ "hrn-edge-e2ee",
  "hrn-edge-http",
  "hrn-edge-proc",
  "hrn-edge-seal",
@@ -1657,6 +1658,7 @@ version = "0.1.3"
 dependencies = [
  "bytes",
  "clap",
+ "hrn-edge-e2ee",
  "hrn-edge-http",
  "hrn-edge-ipc",
  "hrn-kernel",

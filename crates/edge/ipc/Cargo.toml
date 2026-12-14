@@ -9,6 +9,7 @@ license.workspace = true
 base64.workspace = true
 bytes.workspace = true
 getrandom.workspace = true
+hrn-edge-e2ee.workspace = true
 hrn-edge-http.workspace = true
 hrn-edge-proc.workspace = true
 hrn-edge-seal.workspace = true

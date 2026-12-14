@@ -17,6 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+hrn-edge-e2ee.workspace = true
 hrn-edge-ipc.workspace = true
 hrn-kernel.workspace = true
 tokio.workspace = true
