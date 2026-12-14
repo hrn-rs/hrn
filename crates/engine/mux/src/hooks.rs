@@ -31,6 +31,9 @@ pub(crate) struct ParsedHookAction {
     /// still running (`fullyIdle: false` or omitted proto3 default), so screen-scrape idle
     /// fallback must stay suspended until `fullyIdle: true` or a new turn begins.
     pub(crate) agy_busy_stop: bool,
+    /// Claude/Codex `SessionStart` from the root agent (`source` is clear/compact/startup/resume,
+    /// no `agent_id`/`subagent_type`); the only hook allowed to replace an established session id.
+    pub(crate) root_session_start: bool,
 }
 
 /// Normalize one incoming `claude`, `codex`, `agy`, or `hrn` hook payload into tab state updates.
@@ -57,6 +60,7 @@ fn parse_claude_hook(event: &str, payload: &Value) -> ParsedHookAction {
     let mut act = ParsedHookAction {
         cli_session_id,
         transcript_path,
+        root_session_start: is_root_session_start(event, payload),
         ..ParsedHookAction::default()
     };
     match event {
@@ -147,6 +151,7 @@ fn parse_codex_hook(event: &str, payload: &Value) -> ParsedHookAction {
     let mut act = ParsedHookAction {
         cli_session_id,
         transcript_path,
+        root_session_start: is_root_session_start(event, payload),
         ..ParsedHookAction::default()
     };
     match event {
@@ -312,6 +317,17 @@ pub(crate) fn read_last_assistant_from_transcript(driver: &str, path: &Path) -> 
         }
     }
     last
+}
+
+fn is_root_session_start(event: &str, payload: &Value) -> bool {
+    event == "SessionStart"
+        && str_field(payload, &["source"])
+            .is_some_and(|s| matches!(s.as_str(), "clear" | "compact" | "startup" | "resume"))
+        && str_field(
+            payload,
+            &["agent_id", "subagent_id", "subagent_type", "agent_type"],
+        )
+        .is_none()
 }
 
 fn str_field(obj: &Value, keys: &[&str]) -> Option<String> {

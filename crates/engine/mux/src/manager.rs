@@ -3171,7 +3171,9 @@ impl MuxManager {
             return self.apply_subagent_hook(tab_id, child_sub_id, &action);
         }
 
-        let outcome = self.apply_tab_hook(tab_id, action)?;
+        let Some(outcome) = self.apply_tab_hook(tab_id, action)? else {
+            return Ok(());
+        };
         if outcome.session_meta_changed {
             self.persist_live_sessions();
         }
@@ -3230,14 +3232,17 @@ impl MuxManager {
         &self,
         tab_id: &str,
         action: crate::hooks::ParsedHookAction,
-    ) -> Result<TabHookOutcome> {
+    ) -> Result<Option<TabHookOutcome>> {
         let (notify_enabled, _) = self.orchestrator_notify_config();
         let mut guard = lock_unpoisoned(&self.state);
-        let tab_driver = guard
+        let tab = guard
             .tabs
             .get(tab_id)
-            .map(|t| t.dto.driver)
             .ok_or_else(|| HrnError::NotFound(format!("unknown tab `{tab_id}`")))?;
+        let tab_driver = tab.dto.driver;
+        if is_foreign_session_hook(tab, tab_driver, &action) {
+            return Ok(None);
+        }
 
         let candidate_sid =
             resolve_hook_candidate_sid(&guard, tab_driver, tab_id, action.cli_session_id);
@@ -3275,13 +3280,13 @@ impl MuxManager {
             if session_meta_changed {
                 record_tab_history_locked(&mut guard, tab_id, false);
             }
-            return Ok(TabHookOutcome {
+            return Ok(Some(TabHookOutcome {
                 tab: dto,
                 chats: Vec::new(),
                 passive,
                 enqueued_notice: false,
                 session_meta_changed,
-            });
+            }));
         }
         if tab_driver == AgentDriverKind::Agy {
             if action.agy_busy_stop {
@@ -3357,13 +3362,13 @@ impl MuxManager {
                 notify_enabled,
             )
         };
-        Ok(TabHookOutcome {
+        Ok(Some(TabHookOutcome {
             tab: dto,
             chats,
             passive,
             enqueued_notice: enqueued,
             session_meta_changed,
-        })
+        }))
     }
 
     async fn sub_spawn_inner(
@@ -7216,6 +7221,40 @@ fn resolve_hook_derived_sid(
         .filter(|sid| find_live_session_id_owner(state, tab_driver, sid, Some(tab_id)).is_none())
 }
 
+/// A hook from another conversation that inherited this tab's `HRN_MUX_TAB_ID` (a child agent,
+/// a nested `claude -p`). Agy never changes its root conversation id mid-process; Claude/Codex
+/// only do so on a root `SessionStart` (clear/compact/startup/resume).
+fn is_foreign_session_hook(
+    tab: &TabEntry,
+    tab_driver: AgentDriverKind,
+    action: &crate::hooks::ParsedHookAction,
+) -> bool {
+    if !matches!(
+        tab_driver,
+        AgentDriverKind::Agy | AgentDriverKind::Claude | AgentDriverKind::Codex
+    ) {
+        return false;
+    }
+    let Some(existing) = tab
+        .dto
+        .cli_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|sid| is_valid_session_id_for_driver(tab_driver, sid))
+    else {
+        return false;
+    };
+    let differs =
+        |sid: &str| is_valid_session_id_for_driver(tab_driver, sid) && sid.trim() != existing;
+    let foreign = action.cli_session_id.as_deref().is_some_and(differs)
+        || action
+            .transcript_path
+            .as_deref()
+            .and_then(|tp| extract_session_id_from_transcript(tab_driver, tp))
+            .is_some_and(|sid| differs(&sid));
+    foreign && (tab_driver == AgentDriverKind::Agy || !action.root_session_start)
+}
+
 fn apply_hook_session_metadata(
     tab: &mut TabEntry,
     tab_driver: AgentDriverKind,
@@ -8630,6 +8669,237 @@ Do you want to proceed?\n\
             assert!(!guard.tabs["tab_1"].inbox.is_empty());
         }
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn hook_tab_fixture(
+        tag: &str,
+        driver: AgentDriverKind,
+        sid: &str,
+        transcript: &str,
+    ) -> (Arc<MuxManager>, PathBuf) {
+        let (mgr, base) = make_test_manager(tag, MuxConfigDto::default());
+        let work_dir = base.join("work");
+        let ws = mgr
+            .create_workspace_inner(&CreateWorkspaceRequest {
+                cwd: work_dir.to_string_lossy().into_owned(),
+                name: Some("ecosystem".to_owned()),
+            })
+            .expect("create ws");
+        insert_virtual_tab(
+            &mgr,
+            "tab_1",
+            1,
+            Some(ws.id.clone()),
+            TabRole::Director,
+            AgentDriverKind::Claude,
+            &work_dir,
+        );
+        insert_virtual_tab(
+            &mgr,
+            "tab_2",
+            2,
+            Some(ws.id),
+            TabRole::Session,
+            driver,
+            &work_dir,
+        );
+        {
+            let mut guard = lock_unpoisoned(&mgr.state);
+            let tab = guard.tabs.get_mut("tab_2").expect("tab_2");
+            register_tab_watch(&mut tab.watchers, "tab_2", "tab_1", true);
+            tab.dto.status = TabStatus::Working;
+            tab.dto.cli_session_id = Some(sid.to_owned());
+            tab.dto.transcript_path = Some(transcript.to_owned());
+        }
+        (mgr, base)
+    }
+
+    fn send_tab_hook(mgr: &MuxManager, driver: &str, event: &str, payload: serde_json::Value) {
+        mgr.ingest_hook_inner(
+            "tab_2",
+            None,
+            &HookIngestBody {
+                driver: driver.to_owned(),
+                event: event.to_owned(),
+                payload,
+            },
+        )
+        .expect("ingest hook");
+    }
+
+    fn assert_tab_untouched(mgr: &MuxManager, sid: &str, transcript: &str) {
+        let guard = lock_unpoisoned(&mgr.state);
+        let tab = &guard.tabs["tab_2"];
+        assert_eq!(tab.dto.cli_session_id.as_deref(), Some(sid));
+        assert_eq!(tab.dto.transcript_path.as_deref(), Some(transcript));
+        assert_eq!(tab.dto.status, TabStatus::Working);
+        assert!(
+            tab.dto.chat_history.is_empty(),
+            "{:?}",
+            tab.dto.chat_history
+        );
+        assert!(tab.dto.last_message.is_none());
+        assert!(guard.tabs["tab_1"].inbox.is_empty());
+    }
+
+    #[tokio::test]
+    async fn agy_child_conversation_hook_does_not_hijack_parent_tab() {
+        let root = "9ae141a5-0000-4000-8000-000000000001";
+        let child = "45cfa9be-0000-4000-8000-000000000002";
+        let brain = |id: &str| {
+            format!(
+                "C:\\Users\\dev\\.gemini\\antigravity-cli\\brain\\{id}\\.system_generated\\logs\\transcript.jsonl"
+            )
+        };
+        let root_tp = brain(root);
+        let (mgr, base) = hook_tab_fixture("agy-hijack", AgentDriverKind::Agy, root, &root_tp);
+
+        send_tab_hook(
+            &mgr,
+            "agy",
+            "PreInvocation",
+            serde_json::json!({ "conversationId": child, "lastUserInput": "child prompt" }),
+        );
+        send_tab_hook(
+            &mgr,
+            "agy",
+            "Stop",
+            serde_json::json!({
+                "conversationId": child,
+                "transcript_path": brain(child),
+                "fullyIdle": true,
+                "last_assistant_message": "child done"
+            }),
+        );
+        // Only the transcript path identifies the child here.
+        send_tab_hook(
+            &mgr,
+            "agy",
+            "Stop",
+            serde_json::json!({ "transcript_path": brain(child), "fullyIdle": true }),
+        );
+        send_tab_hook(
+            &mgr,
+            "agy",
+            "SessionStart",
+            serde_json::json!({ "conversationId": child }),
+        );
+        assert_tab_untouched(&mgr, root, &root_tp);
+
+        send_tab_hook(
+            &mgr,
+            "agy",
+            "Stop",
+            serde_json::json!({
+                "conversationId": root,
+                "transcript_path": root_tp,
+                "fullyIdle": true,
+                "last_assistant_message": "root done"
+            }),
+        );
+        {
+            let guard = lock_unpoisoned(&mgr.state);
+            let tab = &guard.tabs["tab_2"];
+            assert_eq!(tab.dto.cli_session_id.as_deref(), Some(root));
+            assert_eq!(tab.dto.status, TabStatus::Idle);
+            assert_eq!(tab.dto.last_message.as_deref(), Some("root done"));
+            assert!(!guard.tabs["tab_1"].inbox.is_empty());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn claude_and_codex_replace_session_id_only_on_root_session_start() {
+        let root = "aaaaaaaa-0000-4000-8000-000000000001";
+        let other = "bbbbbbbb-0000-4000-8000-000000000002";
+        let claude_tp = |id: &str| format!("/tmp/projects/demo/{id}.jsonl");
+        let root_tp = claude_tp(root);
+        let (mgr, base) =
+            hook_tab_fixture("claude-hijack", AgentDriverKind::Claude, root, &root_tp);
+
+        for (event, payload) in [
+            (
+                "Stop",
+                serde_json::json!({
+                    "session_id": other,
+                    "transcript_path": claude_tp(other),
+                    "last_assistant_message": "nested reply"
+                }),
+            ),
+            ("PreToolUse", serde_json::json!({ "session_id": other })),
+            (
+                "PostToolUse",
+                serde_json::json!({ "transcript_path": claude_tp(other) }),
+            ),
+            (
+                "UserPromptSubmit",
+                serde_json::json!({ "session_id": other, "prompt": "nested prompt" }),
+            ),
+            (
+                "SessionStart",
+                serde_json::json!({ "session_id": other, "source": "startup", "agent_id": "a1" }),
+            ),
+            (
+                "SessionStart",
+                serde_json::json!({ "session_id": other, "source": "startup", "subagent_type": "Explore" }),
+            ),
+            ("SessionStart", serde_json::json!({ "session_id": other })),
+            (
+                "SessionStart",
+                serde_json::json!({ "session_id": other, "source": "other" }),
+            ),
+        ] {
+            send_tab_hook(&mgr, "claude", event, payload);
+        }
+        assert_tab_untouched(&mgr, root, &root_tp);
+
+        send_tab_hook(
+            &mgr,
+            "claude",
+            "SessionStart",
+            serde_json::json!({
+                "session_id": other,
+                "transcript_path": claude_tp(other),
+                "source": "clear"
+            }),
+        );
+        {
+            let guard = lock_unpoisoned(&mgr.state);
+            let tab = &guard.tabs["tab_2"];
+            assert_eq!(tab.dto.cli_session_id.as_deref(), Some(other));
+            assert_eq!(
+                tab.dto.transcript_path.as_deref(),
+                Some(claude_tp(other).as_str())
+            );
+            assert_eq!(tab.dto.status, TabStatus::Idle);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+
+        let codex_tp = |id: &str| format!("/tmp/sessions/rollout-2026-12-14T00-00-00-{id}.jsonl");
+        let root_tp = codex_tp(root);
+        let (mgr, base) = hook_tab_fixture("codex-hijack", AgentDriverKind::Codex, root, &root_tp);
+        send_tab_hook(
+            &mgr,
+            "codex",
+            "Stop",
+            serde_json::json!({ "session_id": other, "last_assistant_message": "nested" }),
+        );
+        assert_tab_untouched(&mgr, root, &root_tp);
+        send_tab_hook(
+            &mgr,
+            "codex",
+            "SessionStart",
+            serde_json::json!({ "session_id": other, "transcript_path": codex_tp(other), "source": "resume" }),
+        );
+        assert_eq!(
+            lock_unpoisoned(&mgr.state).tabs["tab_2"]
+                .dto
+                .cli_session_id
+                .as_deref(),
+            Some(other)
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -10360,6 +10630,7 @@ Do you want to proceed?\n\
             let mut guard = lock_unpoisoned(&mgr.state);
             let tab = guard.tabs.get_mut("tab_1").expect("tab_1");
             tab.dto.driver = AgentDriverKind::Claude;
+            tab.dto.cli_session_id = Some("11111111-2222-3333-4444-555555555555".to_owned());
             tab.dto.status = TabStatus::Working;
             register_tab_watch(&mut tab.watchers, "tab_1", "tab_0", true);
         }
@@ -10377,7 +10648,8 @@ Do you want to proceed?\n\
         let action = parse_hook_event(&stop_body);
         let outcome = mgr
             .apply_tab_hook("tab_1", action)
-            .expect("apply_tab_hook ok");
+            .expect("apply_tab_hook ok")
+            .expect("hook applied");
         assert!(
             outcome.chats.is_empty(),
             "structured tab must suppress duplicate hook chat entries"
