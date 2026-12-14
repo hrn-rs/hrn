@@ -8,20 +8,45 @@ use hrn_kernel::{HrnError, Result};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 pub(crate) const MAX_TAB_ATTACHMENTS: usize = 64;
 pub(crate) const MAX_TAB_ATTACHMENT_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_TOTAL_ATTACHMENT_BYTES: u64 = 1024 * 1024 * 1024;
 const EXTS: [&str; 4] = ["png", "jpg", "gif", "webp"];
+
+/// Held from the usage check to the write so parallel uploads cannot pass the caps together.
+static STORE: Mutex<()> = Mutex::new(());
+
+fn root_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("mux-attachments")
+}
 
 pub(crate) fn tab_dir(data_dir: &Path, tab_id: &str) -> Result<PathBuf> {
     if !is_valid_artifact_id(tab_id) {
         return Err(HrnError::Config(format!("invalid tab id `{tab_id}`")));
     }
-    Ok(data_dir.join("mux-attachments").join(tab_id))
+    Ok(root_dir(data_dir).join(tab_id))
 }
+
+pub(crate) struct Caps {
+    tab_files: usize,
+    tab_bytes: u64,
+    total_bytes: u64,
+}
+
+const CAPS: Caps = Caps {
+    tab_files: MAX_TAB_ATTACHMENTS,
+    tab_bytes: MAX_TAB_ATTACHMENT_BYTES,
+    total_bytes: MAX_TOTAL_ATTACHMENT_BYTES,
+};
 
 /// Validate and store `bytes` for `tab_id`.
 pub(crate) fn store(data_dir: &Path, tab_id: &str, bytes: &[u8]) -> Result<AttachmentDto> {
+    store_capped(data_dir, tab_id, bytes, &CAPS)
+}
+
+fn store_capped(data_dir: &Path, tab_id: &str, bytes: &[u8], caps: &Caps) -> Result<AttachmentDto> {
     if bytes.len() > MAX_ATTACHMENT_BYTES {
         return Err(HrnError::Config(format!(
             "attachment is larger than {} MiB",
@@ -32,18 +57,25 @@ pub(crate) fn store(data_dir: &Path, tab_id: &str, bytes: &[u8]) -> Result<Attac
         HrnError::Config("attachment must be a PNG, JPEG, GIF or WebP image".to_owned())
     })?;
     let dir = tab_dir(data_dir, tab_id)?;
+    let _held = STORE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     fs::create_dir_all(&dir)?;
     if fs::symlink_metadata(&dir)?.file_type().is_symlink() {
         return Err(HrnError::Config(
             "attachment directory is a link".to_owned(),
         ));
     }
+    let size = bytes.len() as u64;
     let (count, total) = usage(&dir)?;
-    if count >= MAX_TAB_ATTACHMENTS
-        || total.saturating_add(bytes.len() as u64) > MAX_TAB_ATTACHMENT_BYTES
-    {
+    if count >= caps.tab_files || total.saturating_add(size) > caps.tab_bytes {
         return Err(HrnError::InvalidState(
             "this tab has too many attachments; close it or start a new one".to_owned(),
+        ));
+    }
+    if total_usage(&root_dir(data_dir))?.saturating_add(size) > caps.total_bytes {
+        return Err(HrnError::InvalidState(
+            "attachments use too much disk; close some tabs first".to_owned(),
         ));
     }
     let mut token = hrn_edge_ipc::auth::generate_token()?;
@@ -140,6 +172,50 @@ fn usage(dir: &Path) -> Result<(usize, u64)> {
     Ok((count, total))
 }
 
+fn total_usage(root: &Path) -> Result<u64> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Ok(0);
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            total = total.saturating_add(usage(&entry.path())?.1);
+        }
+    }
+    Ok(total)
+}
+
+/// Drop a tab's attachments; a fresh tab must not inherit files from an earlier one with its id.
+pub(crate) fn remove_tab_dir(data_dir: &Path, tab_id: &str) {
+    if let Ok(dir) = tab_dir(data_dir, tab_id) {
+        let _held = STORE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+/// Remove every tab directory not in `keep`, e.g. what a stopped or crashed daemon left behind.
+pub(crate) fn sweep(data_dir: &Path, keep: &dyn Fn(&str) -> bool) {
+    let Ok(entries) = fs::read_dir(root_dir(data_dir)) else {
+        return;
+    };
+    let _held = STORE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_str().is_some_and(keep) {
+            continue;
+        }
+        let path = entry.path();
+        let _ = match entry.file_type() {
+            Ok(t) if t.is_dir() => fs::remove_dir_all(&path),
+            _ => fs::remove_file(&path),
+        };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,6 +249,71 @@ mod tests {
             Path::new(&a.path).parent(),
             Some(data.join("mux-attachments").join("tab_1").as_path())
         );
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn parallel_uploads_cannot_pass_the_tab_cap_together() {
+        let data = scratch("race");
+        let caps = Caps {
+            tab_files: 4,
+            tab_bytes: u64::MAX,
+            total_bytes: u64::MAX,
+        };
+        let ok = std::thread::scope(|s| {
+            let runs: Vec<_> = (0..32)
+                .map(|_| s.spawn(|| store_capped(&data, "tab_1", PNG, &caps).is_ok()))
+                .collect();
+            runs.into_iter()
+                .filter_map(|h| h.join().ok())
+                .filter(|ok| *ok)
+                .count()
+        });
+        assert_eq!(ok, 4);
+        assert_eq!(
+            usage(&data.join("mux-attachments").join("tab_1"))
+                .expect("usage")
+                .0,
+            4
+        );
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn the_global_cap_spans_tabs() {
+        let data = scratch("global");
+        let size = PNG.len() as u64;
+        let caps = Caps {
+            tab_files: 64,
+            tab_bytes: u64::MAX,
+            total_bytes: 3 * size,
+        };
+        store_capped(&data, "tab_1", PNG, &caps).expect("1");
+        store_capped(&data, "tab_1", PNG, &caps).expect("2");
+        store_capped(&data, "tab_2", PNG, &caps).expect("3");
+        let err = store_capped(&data, "tab_3", PNG, &caps).expect_err("over the global cap");
+        assert!(err.to_string().contains("too much disk"), "{err}");
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn sweep_keeps_only_live_tabs_and_remove_tab_dir_resets_a_slot() {
+        let data = scratch("sweep");
+        for tab in ["tab_0", "tab_1", "tab_7"] {
+            store(&data, tab, PNG).expect("store");
+        }
+        fs::write(data.join("mux-attachments").join("stray.png"), PNG).expect("stray");
+        sweep(&data, &|name| name == "tab_1");
+        let left: Vec<String> = fs::read_dir(data.join("mux-attachments"))
+            .expect("root")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, ["tab_1"]);
+        remove_tab_dir(&data, "tab_1");
+        assert!(!data.join("mux-attachments").join("tab_1").exists());
+        remove_tab_dir(&data, "..");
+        assert!(data.exists());
         let _ = fs::remove_dir_all(&data);
     }
 

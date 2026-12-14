@@ -719,6 +719,9 @@ async fn handle_tab_attachment_upload(
     if !is_valid_artifact_id(tab_id) {
         return json_error(LOOPBACK_PROFILE, StatusCode::BAD_REQUEST, "invalid tab id");
     }
+    if let Err(err) = mux.get_tab(tab_id.to_owned()).await {
+        return err_to_response(LOOPBACK_PROFILE, &err);
+    }
     let bytes = match read_body_bytes_up_to(req.into_body(), LOOPBACK_PROFILE, MAX_ATTACHMENT_BYTES)
         .await
     {

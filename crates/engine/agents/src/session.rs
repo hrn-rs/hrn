@@ -1006,20 +1006,22 @@ mod image_prompt_tests {
         dir
     }
 
+    const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAFElEQVR4nGM8ISfHAAZMEIqBgQEAEy4BCM4gtFgAAAAASUVORK5CYII=";
+
     #[test]
     fn claude_acp_and_codex_blocks_have_each_wire_shape() {
         let dir = scratch();
-        let a = img(&dir, "att_a", b"\x89PNG\r\n\x1a\nabc");
+        let a = img(&dir, "att_a", hrn_edge_ipc::test_images::PNG_3X2);
         assert_eq!(
             claude_image_block(&a, 1024),
             Some(json!({
                 "type": "image",
-                "source": { "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgphYmM=" },
+                "source": { "type": "base64", "media_type": "image/png", "data": PNG_B64 },
             }))
         );
         assert_eq!(
             acp_image_block(&a, 1024),
-            Some(json!({ "type": "image", "mimeType": "image/png", "data": "iVBORw0KGgphYmM=" }))
+            Some(json!({ "type": "image", "mimeType": "image/png", "data": PNG_B64 }))
         );
         assert_eq!(
             codex_image_item(&a),
@@ -1033,25 +1035,33 @@ mod image_prompt_tests {
     #[test]
     fn images_that_cannot_inline_become_marker_lines_in_the_text_block() {
         let dir = scratch();
-        let small = img(&dir, "att_s", b"\x89PNG\r\n\x1a\n");
+        let small = img(&dir, "att_s", hrn_edge_ipc::test_images::PNG_3X2);
         let big = img(&dir, "att_b", &[0u8; 64]);
-        let (shown, blocks) =
-            image_prompt_blocks("what is this", &[small.clone(), big.clone()], |i| {
-                acp_image_block(i, 32)
-            });
+        let cut = img(&dir, "att_c", &hrn_edge_ipc::test_images::PNG_3X2[..70]);
+        let (shown, blocks) = image_prompt_blocks(
+            "what is this",
+            &[small.clone(), big.clone(), cut.clone()],
+            |i| acp_image_block(i, 100),
+        );
         assert_eq!(
             shown,
-            format!("what is this\n{}\n{}", small.marker(), big.marker())
+            format!(
+                "what is this\n{}\n{}\n{}",
+                small.marker(),
+                big.marker(),
+                cut.marker()
+            )
         );
         assert_eq!(blocks.len(), 2);
         assert_eq!(
             blocks[0],
-            json!({ "type": "text", "text": format!("what is this\n{}", big.marker()) })
+            json!({ "type": "text", "text": format!("what is this\n{}\n{}", big.marker(), cut.marker()) })
         );
         assert_eq!(blocks[1]["type"], "image");
 
-        let (_, only_images) =
-            image_prompt_blocks("", std::slice::from_ref(&small), |i| acp_image_block(i, 32));
+        let (_, only_images) = image_prompt_blocks("", std::slice::from_ref(&small), |i| {
+            acp_image_block(i, 100)
+        });
         assert_eq!(only_images.len(), 1, "no empty text block");
         let _ = std::fs::remove_dir_all(&dir);
     }

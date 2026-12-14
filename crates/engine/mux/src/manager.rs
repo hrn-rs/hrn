@@ -658,6 +658,7 @@ impl MuxManager {
     /// Optionally auto-start the Global Director and/or per-workspace Sub-directors and restore
     /// persisted sessions from `mux-sessions.json` after daemon boot.
     pub async fn auto_start_orchestrators(self: Arc<Self>, default_cwd: PathBuf) {
+        self.sweep_stale_attachments();
         let cfg = { lock_unpoisoned(&self.mux_config).clone() };
         let saved = if cfg.persist_sessions {
             load_persisted_sessions(&self.data_dir)
@@ -683,6 +684,12 @@ impl MuxManager {
         if cfg.persist_sessions {
             self.persist_live_sessions();
         }
+    }
+
+    /// Restored tabs get fresh ids, so only tabs already live keep their attachments.
+    fn sweep_stale_attachments(&self) {
+        let live: HashSet<String> = lock_unpoisoned(&self.state).tabs.keys().cloned().collect();
+        crate::attachments::sweep(&self.data_dir, &|name| live.contains(name));
     }
 
     async fn restore_director(
@@ -1596,6 +1603,7 @@ impl MuxManager {
         req: CreateTabRequest,
         notify_observer: Option<String>,
     ) -> Result<TabDto> {
+        crate::attachments::remove_tab_dir(&self.data_dir, &dead_id);
         let dto = Arc::clone(&self)
             .restart_tab_inner(
                 dead_id,
@@ -2069,14 +2077,16 @@ impl MuxManager {
     }
 
     fn allocate_tab_slot(&self, is_director: bool) -> (String, usize) {
-        let mut guard = lock_unpoisoned(&self.state);
-        if is_director {
+        let slot = if is_director {
             ("tab_0".to_owned(), 0)
         } else {
+            let mut guard = lock_unpoisoned(&self.state);
             let idx = guard.next_tab_index;
             guard.next_tab_index = idx.saturating_add(1);
             (format!("tab_{idx}"), idx)
-        }
+        };
+        crate::attachments::remove_tab_dir(&self.data_dir, &slot.0);
+        slot
     }
 
     fn rollback_tab_slot(&self, is_director: bool, index: usize) {
@@ -2193,11 +2203,12 @@ impl MuxManager {
             Dispatch(PromptDispatch, TabDto, Option<ChatTurnEntry>, String),
             Queued(SendPromptResponse, TabDto, bool),
             Changed(TabDto),
+            Failed(TabDto, HrnError),
         }
 
         let request = match source {
             PromptSource::Request(req) => {
-                let prompt = req.prompt.trim().to_owned();
+                let prompt = hrn_edge_ipc::neutralize_image_markers(req.prompt.trim()).into_owned();
                 if prompt.is_empty() && req.attachments.is_empty() {
                     return Err(HrnError::Config("prompt cannot be empty".to_owned()));
                 }
@@ -2253,7 +2264,7 @@ impl MuxManager {
             match parts {
                 None => Locked::Changed(tab.snapshot_dto()),
                 Some(Err(queued)) => queued,
-                Some(Ok(parts)) => {
+                Some(Ok(parts)) => 'arm: {
                     let PromptParts {
                         prompt,
                         client_msg_id,
@@ -2261,8 +2272,15 @@ impl MuxManager {
                         attachments,
                         ..
                     } = parts;
-                    let images = crate::attachments::resolve(&self.data_dir, &tab_id, &attachments)
-                        .unwrap_or_default();
+                    let images =
+                        match crate::attachments::resolve(&self.data_dir, &tab_id, &attachments) {
+                            Ok(images) => images,
+                            Err(err) => {
+                                tab.dto.updated_at_ms = now_unix_ms();
+                                tab.dto.last_message = Some(format!("prompt not sent: {err}"));
+                                break 'arm Locked::Failed(tab.snapshot_dto(), err);
+                            }
+                        };
                     let marked = hrn_edge_ipc::prompt_with_image_markers(&prompt, &images);
                     tab.initial_prompt_pending = false;
                     tab.agy_waiting_background = false;
@@ -2332,6 +2350,23 @@ impl MuxManager {
                 self.emit(MuxEvent::TabUpdated { tab: snap });
                 self.tab_notify.notify_waiters();
                 return Ok(None);
+            }
+            Locked::Failed(snap, err) => {
+                let env = self.append_tab_event(
+                    &tab_id,
+                    EventMeta::default(),
+                    TabEvent::Diagnostic {
+                        severity: DiagnosticSeverity::Error,
+                        message: format!("prompt not sent: {err}"),
+                        artifact: None,
+                    },
+                );
+                if let Ok(rt) = self.structured_runtime_for_tab(&tab_id) {
+                    let _ = rt.live_tx.send(env);
+                }
+                self.emit(MuxEvent::TabUpdated { tab: snap });
+                self.tab_notify.notify_waiters();
+                return Err(err);
             }
         };
 
@@ -2498,9 +2533,7 @@ impl MuxManager {
             }
         }
         let _ = std::fs::remove_dir_all(&artifacts_dir);
-        if let Ok(dir) = crate::attachments::tab_dir(&self.data_dir, &tab_id) {
-            let _ = std::fs::remove_dir_all(dir);
-        }
+        crate::attachments::remove_tab_dir(&self.data_dir, &tab_id);
         self.forget_transcript_tab(&tab_id);
 
         self.emit(MuxEvent::TabClosed { tab_id });
@@ -3995,6 +4028,7 @@ impl MuxManager {
     }
 
     async fn deliver_orchestrator_wakeup(&self, delivery: ReadyWakeupDelivery) {
+        let prompt = hrn_edge_ipc::neutralize_image_markers(&delivery.prompt).into_owned();
         let (submit, still_alive) = match &delivery.target {
             ReadyWakeupTarget::Pty {
                 cwd,
@@ -4008,16 +4042,13 @@ impl MuxManager {
                     pane,
                     cli_session_id.as_deref(),
                     *use_codex_queue,
-                    &delivery.prompt,
+                    &prompt,
                 )
                 .await,
                 pane.is_alive(),
             ),
             ReadyWakeupTarget::Structured { pane, runtime } => (
-                runtime
-                    .session
-                    .send_prompt(delivery.prompt.clone(), None)
-                    .await,
+                runtime.session.send_prompt(prompt.clone(), None).await,
                 pane.is_alive(),
             ),
         };
