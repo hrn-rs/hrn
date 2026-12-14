@@ -306,3 +306,139 @@ fn install_sh_stages_binaries_with_mktemp() {
     assert!(script.contains(r#"staged="$(mktemp "$install_dir/.$bin.XXXXXX")""#));
     assert!(script.contains(r#"mv -f "$staged" "$install_dir/$bin""#));
 }
+
+#[test]
+fn non_semver_versions_are_never_newer() {
+    for remote in [
+        "0.9.9/../../x",
+        "v0.9.9/../../x",
+        "latest",
+        "v1.2.3.4",
+        "1.2",
+        "1.2.3-",
+        "1.2.3+",
+        "1.2.3-rc..1",
+        "vv1.2.3",
+        " 1.2.3",
+        "1.2.3\n",
+        "+1.2.3",
+        "",
+    ] {
+        assert!(!is_newer_version("0.1.4", remote), "{remote:?}");
+        assert_eq!(release_version(remote), None, "{remote:?}");
+    }
+    assert!(!is_newer_version("garbage", "9.9.9"));
+    assert!(is_newer_version("0.1.4", "v0.1.5"));
+    assert!(is_newer_version("0.1.5-rc.1", "0.1.5"));
+    assert_eq!(release_version("v0.1.5").as_deref(), Some("0.1.5"));
+    assert_eq!(
+        release_version("v1.0.0-canary.3+build.7").as_deref(),
+        Some("1.0.0-canary.3+build.7")
+    );
+    assert_eq!(release_version(&format!("1.2.3-{}", "a".repeat(64))), None);
+}
+
+#[test]
+fn sums_parser_wants_one_exact_line_per_asset() {
+    let asset = "hrn-x86_64-pc-windows-msvc.zip";
+    let a = "a".repeat(64);
+    let b = "b".repeat(64);
+
+    let bare = format!("{a}\n");
+    assert!(parse_sha256_for_asset(&bare, asset).is_err(), "bare digest");
+    let bare_with_comment = format!("# sums\n{a}\n");
+    assert!(parse_sha256_for_asset(&bare_with_comment, asset).is_err());
+
+    let conflict = format!("{a}  {asset}\n{b}  {asset}\n");
+    let err = parse_sha256_for_asset(&conflict, asset).expect_err("conflict");
+    assert!(err.to_string().contains("conflicting"), "{err}");
+    let conflict_star = format!("{a}  {asset}\n{b} *./{asset}\n");
+    assert!(parse_sha256_for_asset(&conflict_star, asset).is_err());
+
+    let same_twice = format!("{a}  {asset}\n{}  {asset}\n", a.to_ascii_uppercase());
+    assert_eq!(parse_sha256_for_asset(&same_twice, asset).expect("dup"), a);
+
+    let binary_mode = format!("{b} *{asset}\n");
+    assert_eq!(parse_sha256_for_asset(&binary_mode, asset).expect("bin"), b);
+
+    let malformed = format!("{}  {asset}\n{a}  {asset}\n", "z".repeat(64));
+    assert!(parse_sha256_for_asset(&malformed, asset).is_err());
+
+    for near in [
+        format!("{a}  {asset}.sig"),
+        format!("{a}  x{asset}"),
+        format!("{a}  {asset} extra"),
+        format!("{a}  dir/{asset}"),
+        format!("{a}  {}", asset.to_ascii_uppercase()),
+    ] {
+        assert!(parse_sha256_for_asset(&near, asset).is_err(), "{near}");
+    }
+}
+
+#[test]
+fn hrn_update_refuses_the_exe_a_live_daemon_runs_from() {
+    let dir = temp_dir("live-daemon");
+    let target = dir.join(hrn_exe_name());
+    let other = dir.join("other").join(hrn_exe_name());
+    fs::create_dir_all(other.parent().expect("parent")).expect("mkdir");
+    fs::write(&target, b"RUNNING").expect("exe");
+    fs::write(&other, b"OTHER").expect("other");
+    let run_path = dir.join("run.json");
+    let write = |pid: u32, exe: Option<&Path>| {
+        hrn_edge_ipc::write_run_file(
+            &run_path,
+            &hrn_edge_ipc::RunFile {
+                pid,
+                addr: "127.0.0.1:1".to_owned(),
+                token: "t".to_owned(),
+                host_key: "SHA256:x".to_owned(),
+                started_at_ms: 1,
+                protocol_version: hrn_edge_ipc::IPC_PROTOCOL_VERSION,
+                capabilities: Vec::new(),
+                exe: exe.map(|p| p.to_string_lossy().into_owned()),
+            },
+        )
+        .expect("run.json");
+    };
+    let live = std::process::id();
+
+    assert!(
+        refuse_if_daemon_runs_from(&run_path, &target).is_ok(),
+        "no run.json"
+    );
+
+    write(live, Some(&target));
+    let err = refuse_if_daemon_runs_from(&run_path, &target).expect_err("live daemon");
+    let msg = err.to_string();
+    assert!(matches!(err, HrnError::InvalidState(_)), "{msg}");
+    assert!(msg.contains("/v1/update/stage"), "{msg}");
+    assert!(msg.contains(".new"), "{msg}");
+
+    let dotted = dir.join(".").join(hrn_exe_name());
+    write(live, Some(&dotted));
+    assert!(
+        refuse_if_daemon_runs_from(&run_path, &target).is_err(),
+        "same file, other spelling"
+    );
+
+    write(live, None);
+    assert!(
+        refuse_if_daemon_runs_from(&run_path, &target).is_err(),
+        "legacy run.json"
+    );
+
+    write(live, Some(&other));
+    assert!(
+        refuse_if_daemon_runs_from(&run_path, &target).is_ok(),
+        "other exe"
+    );
+
+    write(u32::MAX, Some(&target));
+    assert!(
+        refuse_if_daemon_runs_from(&run_path, &target).is_ok(),
+        "dead pid"
+    );
+
+    assert_eq!(fs::read(&target).expect("exe"), b"RUNNING");
+    let _ = fs::remove_dir_all(&dir);
+}

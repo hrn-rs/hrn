@@ -44,6 +44,9 @@ pub struct RunFile {
     /// Additive feature flags (see [`crate::DAEMON_CAPABILITIES`]); empty for legacy run files.
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Executable the daemon was started from; absent in run files from older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe: Option<String>,
 }
 
 impl RunFile {
@@ -309,6 +312,7 @@ mod tests {
             started_at_ms: 123,
             protocol_version: crate::IPC_PROTOCOL_VERSION,
             capabilities: crate::daemon_capabilities(),
+            exe: None,
         };
         write_run_file(&run_path, &rf).expect("write");
         assert_eq!(read_run_file(&run_path).expect("read"), rf);
@@ -380,6 +384,7 @@ mod tests {
             started_at_ms: u64::from(n),
             protocol_version: crate::IPC_PROTOCOL_VERSION,
             capabilities: crate::daemon_capabilities(),
+            exe: None,
         }
     }
 

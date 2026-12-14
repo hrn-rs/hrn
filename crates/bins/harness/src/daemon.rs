@@ -306,6 +306,9 @@ fn write_daemon_run_file(
             started_at_ms: now_unix_ms(),
             protocol_version: hrn_edge_ipc::IPC_PROTOCOL_VERSION,
             capabilities: hrn_edge_ipc::daemon_capabilities(),
+            exe: std::env::current_exe()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned()),
         },
     )
 }

@@ -10,13 +10,17 @@ use hrn_edge_ipc::{StageError, UpdateBackend, UpdateStatusDto};
 use hrn_kernel::{BoxFuture, HrnError, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, watch};
 
 /// Wait after daemon start before the first background check.
 const FIRST_CHECK_DELAY: Duration = Duration::from_mins(2);
 /// Shortest pause between background attempts, failed ones included.
 const MIN_RETRY: Duration = Duration::from_hours(1);
+/// A manual check within this many seconds of the last one is answered from the cache.
+const CHECK_MIN_INTERVAL_SECS: i64 = 60;
+/// Shortest pause between two stage downloads.
+const STAGE_MIN_INTERVAL: Duration = Duration::from_secs(30);
 
 pub(crate) fn unix_now() -> i64 {
     std::time::SystemTime::now()
@@ -35,7 +39,10 @@ pub(crate) struct UpdateService {
     current: String,
     client: HttpClient,
     endpoints: Endpoints,
-    busy: Mutex<()>,
+    check_min_interval_secs: i64,
+    stage_min_interval: Duration,
+    /// Held across every network round trip; the value is the start of the last stage download.
+    busy: Mutex<Option<Instant>>,
 }
 
 impl UpdateService {
@@ -58,7 +65,9 @@ impl UpdateService {
             current: env!("CARGO_PKG_VERSION").to_owned(),
             client: HttpClient::new()?,
             endpoints: Endpoints::github(),
-            busy: Mutex::new(()),
+            check_min_interval_secs: CHECK_MIN_INTERVAL_SECS,
+            stage_min_interval: STAGE_MIN_INTERVAL,
+            busy: Mutex::new(None),
         })
     }
 
@@ -67,6 +76,17 @@ impl UpdateService {
         self.endpoints = endpoints;
         current.clone_into(&mut self.current);
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_throttle(mut self, check_secs: i64, stage: Duration) -> Self {
+        self.check_min_interval_secs = check_secs;
+        self.stage_min_interval = stage;
+        self
+    }
+
+    fn source(&self) -> String {
+        format!("{}@{}", self.repo, self.channel.label())
     }
 
     /// Daemon wiring: reads `HRN_NO_UPDATE_CHECK` and the running executable.
@@ -94,13 +114,21 @@ impl UpdateService {
     pub(crate) async fn check_now(&self) -> Result<UpdateStatusDto> {
         let _guard = self.busy.lock().await;
         let mut cache = UpdateCache::load(&self.cache_path);
+        let now = unix_now();
+        let fresh = cache.source.as_deref() == Some(self.source().as_str())
+            && cache.checked_at.is_some_and(|at| {
+                (0..self.check_min_interval_secs).contains(&now.saturating_sub(at))
+            });
+        if fresh {
+            return Ok(self.snapshot());
+        }
         check::refresh_cache(
             &self.client,
             &self.endpoints,
             &self.repo,
             self.channel,
             &mut cache,
-            unix_now(),
+            now,
         )
         .await?;
         cache.save(&self.cache_path)?;
@@ -117,7 +145,23 @@ impl UpdateService {
             .exe
             .as_deref()
             .ok_or_else(|| HrnError::Tool("cannot locate the running hrn executable".to_owned()))?;
-        let _guard = self.busy.lock().await;
+        let mut last_stage = self.busy.lock().await;
+        let current = self.snapshot();
+        if let Some(staged) = &current.staged
+            && current.latest.as_deref() == Some(staged.version.as_str())
+        {
+            return Ok(current);
+        }
+        if let Some(at) = *last_stage
+            && at.elapsed() < self.stage_min_interval
+        {
+            return Err(HrnError::InvalidState(format!(
+                "an update download started {}s ago; try again shortly",
+                at.elapsed().as_secs()
+            ))
+            .into());
+        }
+        *last_stage = Some(Instant::now());
         let (version, _path) = check::stage_latest(
             &self.client,
             &self.endpoints,

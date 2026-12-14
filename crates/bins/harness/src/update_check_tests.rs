@@ -446,7 +446,12 @@ async fn check_caches_the_etag_and_a_304_keeps_the_answer() {
     }))
     .await;
     let data = temp_dir("etag");
-    let svc = service(&fake, &data, None);
+    let svc = Arc::new(
+        UpdateService::new(&UpdateConfig::default(), &data, None, None)
+            .expect("service")
+            .with_endpoints(fake.endpoints(), "0.1.4")
+            .with_throttle(0, Duration::ZERO),
+    );
     let api = UpdateApi(Arc::clone(&svc));
 
     let empty = api.status().await.expect("status");
@@ -507,8 +512,8 @@ async fn rate_limit_falls_back_to_the_releases_latest_redirect() {
             .expect("check");
         assert_eq!(st.latest.as_deref(), Some("0.1.6"), "HTTP {limited}");
         assert_eq!(
-            st.release_url,
-            Some(format!("{}/hrn-rs/hrn/releases/tag/v0.1.6", fake.base))
+            st.release_url.as_deref(),
+            Some("https://github.com/hrn-rs/hrn/releases/tag/v0.1.6")
         );
         let methods: Vec<String> = fake.seen().into_iter().map(|s| s.method).collect();
         assert_eq!(methods, ["GET", "HEAD"]);
@@ -774,7 +779,7 @@ fn cache_ignores_corrupt_files_and_resets_on_repo_change() {
         checked_at: Some(5),
         etag: Some("e".to_owned()),
         latest_version: Some("0.1.5".to_owned()),
-        release_url: Some("u".to_owned()),
+        release_url: Some("https://github.com/hrn-rs/hrn/releases/tag/v0.1.5".to_owned()),
         dismissed_version: Some("0.1.5".to_owned()),
         staged_version: None,
         source: Some("hrn-rs/hrn@stable".to_owned()),
@@ -815,4 +820,197 @@ fn check_report_names_the_install_method_and_the_managed_command() {
     assert!(current.starts_with(
         "hrn v0.1.5 is up to date (stable, latest: v0.1.5).\nInstall method: cargo\n"
     ));
+}
+
+#[tokio::test]
+async fn check_refuses_unsafe_tags_and_replaces_foreign_release_urls() {
+    let body = Arc::new(Mutex::new(String::new()));
+    let b = Arc::clone(&body);
+    let fake = FakeGitHub::start(Box::new(move |_| Reply::ok(b.lock().expect("b").clone()))).await;
+    let data = temp_dir("tags");
+    let svc = Arc::new(
+        UpdateService::new(&UpdateConfig::default(), &data, None, None)
+            .expect("service")
+            .with_endpoints(fake.endpoints(), "0.1.4")
+            .with_throttle(0, Duration::ZERO),
+    );
+    let set = |tag: &str, url: &str| {
+        *body.lock().expect("body") =
+            serde_json::json!({"tag_name": tag, "html_url": url, "assets": []}).to_string();
+    };
+
+    for tag in [
+        "v0.9.9/../../x",
+        "latest",
+        "v1.2.3.4",
+        "v1.2",
+        "v1.2.3-",
+        "v1.2.3 ",
+    ] {
+        set(tag, "https://github.com/hrn-rs/hrn/releases/tag/v0.9.9");
+        assert!(svc.check_now().await.is_err(), "{tag:?} must be refused");
+        let cache = UpdateCache::load(&data.join(CACHE_FILE));
+        assert_eq!(cache.latest_version, None, "{tag:?}");
+        assert_eq!(cache.release_url, None, "{tag:?}");
+    }
+
+    for url in [
+        "file:///C:/Windows/System32/calc.exe",
+        r"\\203.0.113.9\share\notes.exe",
+        "http://github.com/hrn-rs/hrn/releases/tag/v0.1.5",
+        "https://evil.example.com/hrn-rs/hrn/releases/tag/v0.1.5",
+        "https://objects.githubusercontent.com/hrn-rs/hrn/releases/tag/v0.1.5",
+        "https://github.com/other/repo/releases/tag/v0.1.5",
+        "https://github.com/hrn-rs/hrn/releases/tag/v0.1.6",
+        "https://github.com/hrn-rs/hrn/releases/tag/v0.1.5?x=1",
+        "",
+    ] {
+        set("v0.1.5", url);
+        let st = svc.check_now().await.expect("check");
+        assert_eq!(st.latest.as_deref(), Some("0.1.5"), "{url}");
+        assert!(st.update_available, "{url}");
+        assert_eq!(
+            st.release_url.as_deref(),
+            Some("https://github.com/hrn-rs/hrn/releases/tag/v0.1.5"),
+            "{url}"
+        );
+    }
+    let _ = fs::remove_dir_all(&data);
+}
+
+#[test]
+fn cache_load_drops_tampered_versions_and_release_urls() {
+    let dir = temp_dir("tamper");
+    let path = dir.join(CACHE_FILE);
+    let good = UpdateCache {
+        checked_at: Some(5),
+        etag: Some("W/\"e\"".to_owned()),
+        latest_version: Some("0.1.5".to_owned()),
+        release_url: Some("https://github.com/hrn-rs/hrn/releases/tag/v0.1.5".to_owned()),
+        dismissed_version: Some("0.1.3".to_owned()),
+        staged_version: Some("0.1.5".to_owned()),
+        source: Some("hrn-rs/hrn@stable".to_owned()),
+    };
+    good.save(&path).expect("save");
+    assert_eq!(UpdateCache::load(&path), good);
+
+    let bad_version = UpdateCache {
+        latest_version: Some("0.9.9/../../x".to_owned()),
+        release_url: Some("https://github.com/hrn-rs/hrn/releases/tag/v0.9.9/../../x".to_owned()),
+        dismissed_version: Some("v0.1.3".to_owned()),
+        staged_version: Some("..\\hrn".to_owned()),
+        ..good.clone()
+    };
+    bad_version.save(&path).expect("save");
+    let loaded = UpdateCache::load(&path);
+    assert_eq!(loaded.latest_version, None);
+    assert_eq!(loaded.etag, None);
+    assert_eq!(loaded.release_url, None);
+    assert_eq!(loaded.dismissed_version, None);
+    assert_eq!(loaded.staged_version, None);
+    assert_eq!(loaded.checked_at, Some(5));
+    let st = status_dto(&loaded, "0.1.4", InstallMethod::Standalone, true, None);
+    assert!(!st.update_available);
+    assert_eq!(st.latest, None);
+
+    for url in [
+        "file:///C:/Windows/System32/calc.exe",
+        "ms-msdt:/id PCWDiagnostic",
+        "https://evil.example.com/hrn-rs/hrn/releases/tag/v0.1.5",
+        "https://github.com/hrn-rs/hrn/releases/tag/v0.1.6",
+        "https://github.com/other/repo/releases/tag/v0.1.5",
+        "https://github.com/hrn-rs/hrn/releases/tag/v0.1.5#x",
+    ] {
+        let tampered = UpdateCache {
+            release_url: Some(url.to_owned()),
+            ..good.clone()
+        };
+        tampered.save(&path).expect("save");
+        let loaded = UpdateCache::load(&path);
+        assert_eq!(loaded.release_url, None, "{url}");
+        assert_eq!(loaded.latest_version.as_deref(), Some("0.1.5"), "{url}");
+    }
+
+    let no_source = UpdateCache {
+        source: None,
+        ..good.clone()
+    };
+    no_source.save(&path).expect("save");
+    assert_eq!(UpdateCache::load(&path).release_url, None);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn checks_within_a_minute_are_served_from_the_cache() {
+    let fake = FakeGitHub::start(Box::new(|_| {
+        Reply::ok(
+            r#"{"tag_name":"v0.1.5","html_url":"https://github.com/hrn-rs/hrn/releases/tag/v0.1.5","assets":[]}"#,
+        )
+    }))
+    .await;
+    let data = temp_dir("throttle");
+    let api = UpdateApi(service(&fake, &data, None));
+    let (a, b, c) = tokio::join!(api.check(), api.check(), api.check());
+    for st in [a, b, c] {
+        assert_eq!(st.expect("check").latest.as_deref(), Some("0.1.5"));
+    }
+    assert_eq!(fake.seen().len(), 1);
+
+    let mut cache = UpdateCache::load(&data.join(CACHE_FILE));
+    cache.checked_at = cache.checked_at.map(|t| t - 61);
+    cache.save(&data.join(CACHE_FILE)).expect("save");
+    api.check().await.expect("check");
+    assert_eq!(fake.seen().len(), 2);
+
+    let mut cache = UpdateCache::load(&data.join(CACHE_FILE));
+    cache.checked_at = Some(i64::MAX);
+    cache.save(&data.join(CACHE_FILE)).expect("save");
+    api.check().await.expect("check");
+    assert_eq!(
+        fake.seen().len(),
+        3,
+        "a future checked_at must not pin the cache"
+    );
+    let _ = fs::remove_dir_all(&data);
+}
+
+#[tokio::test]
+async fn stage_reuses_a_staged_latest_and_spaces_out_downloads() {
+    let fake = fixture_server(None).await;
+    let root = temp_dir("stage-throttle");
+    let exe = root.join(hrn_exe_name());
+    fs::write(&exe, b"RUNNING 0.1.4").expect("exe");
+    let svc = service(&fake, &root, Some(exe.clone()));
+    let api = UpdateApi(Arc::clone(&svc));
+    let downloads = |fake: &FakeGitHub| {
+        fake.seen()
+            .iter()
+            .filter(|s| s.path.contains("/releases/download/"))
+            .count()
+    };
+
+    let first = api.stage().await.expect("stage");
+    assert_eq!(first.staged.map(|s| s.version).as_deref(), Some("0.1.5"));
+    assert_eq!(downloads(&fake), 2, "sums + archive once");
+
+    let mut cache = UpdateCache::load(&root.join(CACHE_FILE));
+    cache.latest_version = Some("0.1.5".to_owned());
+    cache.save(&root.join(CACHE_FILE)).expect("save");
+    let (a, b) = tokio::join!(api.stage(), api.stage());
+    for st in [a, b] {
+        let st = st.expect("stage again");
+        assert_eq!(st.staged.map(|s| s.version).as_deref(), Some("0.1.5"));
+    }
+    assert_eq!(downloads(&fake), 2);
+
+    fs::remove_file(staged_path(&exe)).expect("rm new");
+    match svc.stage_now().await {
+        Err(StageError::Failed(HrnError::InvalidState(msg))) => {
+            assert!(msg.contains("try again"), "{msg}");
+        }
+        other => panic!("expected a throttled stage, got {other:?}"),
+    }
+    assert_eq!(downloads(&fake), 2);
+    assert!(!staged_path(&exe).exists());
+    let _ = fs::remove_dir_all(&root);
 }
