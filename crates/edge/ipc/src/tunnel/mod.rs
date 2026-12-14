@@ -4,6 +4,7 @@
 pub mod direct;
 pub mod flow;
 pub mod pipe;
+pub mod relay_client;
 pub mod routes;
 pub mod server;
 
@@ -109,7 +110,14 @@ impl TunnelHost {
             devices,
             pairings,
             info,
-            pwa: crate::auth::sha256_hex(crate::mobile_web::MOBILE_PWA_HTML.as_bytes()),
+            pwa: relay_client::pwa_bundle()
+                .sha256
+                .iter()
+                .fold(String::new(), |mut acc, b| {
+                    use std::fmt::Write as _;
+                    let _ = write!(acc, "{b:02x}");
+                    acc
+                }),
             routes: watch::channel(RouteBook::default()).0,
             tags: Mutex::new(TagCache::default()),
             slots: Arc::new(Mutex::new(SlotTable::default())),

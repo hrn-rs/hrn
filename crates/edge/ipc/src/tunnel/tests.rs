@@ -31,7 +31,7 @@ const BIG: usize = 5 * 1024 * 1024;
 // ---------------------------------------------------------------------------------------------
 // Mock mux backend
 
-struct TestMux {
+pub(super) struct TestMux {
     events: Mutex<Vec<TabEventEnvelope>>,
     live: broadcast::Sender<TabEventEnvelope>,
     prompts: Mutex<Vec<SendPromptRequest>>,
@@ -40,7 +40,7 @@ struct TestMux {
 }
 
 impl TestMux {
-    fn new() -> Arc<Self> {
+    pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
             events: Mutex::new(Vec::new()),
             live: broadcast::channel(64).0,
@@ -50,7 +50,7 @@ impl TestMux {
         })
     }
 
-    fn push_event(&self, seq: u64) {
+    pub(super) fn push_event(&self, seq: u64) {
         let env = TabEventEnvelope {
             tab_id: "t1".to_owned(),
             seq,
@@ -220,7 +220,7 @@ impl MuxBackend for TestMux {
     }
 }
 
-struct Backend(Arc<TestMux>);
+pub(super) struct Backend(pub(super) Arc<TestMux>);
 
 impl MobileWebBackend for Backend {
     fn host_info(&self) -> MobileHostInfo {
@@ -362,7 +362,7 @@ async fn next_frame(rd: &mut Rd) -> std::result::Result<Vec<u8>, Option<u16>> {
     }
 }
 
-fn crand() -> ClientRand {
+pub(super) fn crand() -> ClientRand {
     let mut seed = [0u8; 96];
     getrandom::getrandom(&mut seed).expect("rng");
     ClientRand::from_seed(&seed)
@@ -1130,7 +1130,7 @@ async fn revoke_all_closes_every_session() {
     let mut ca = paired_session(&d, &a).await;
     let mut cb = paired_session(&d, &b).await;
     assert_eq!(d.ctrl.status().await.devices_active, 2);
-    assert_eq!(d.ctrl.revoke_all().expect("all"), 2);
+    assert_eq!(d.ctrl.revoke_all().await.expect("all"), 2);
     for c in [&mut ca, &mut cb] {
         assert_eq!(c.rec().await.kind, kind::REVOKED);
         assert_eq!(c.closed().await, Some(close::GONE));
