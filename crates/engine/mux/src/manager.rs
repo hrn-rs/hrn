@@ -18,9 +18,10 @@ use crate::notify::{
     register_tab_watch, should_disarm_watchers_on_human_input, tab_matches_wait_mode,
 };
 use crate::session_store::{
-    PersistedMuxState, PersistedTabRecord, extract_session_id_from_transcript, find_last_director,
-    find_last_subdirector, find_saved_director, find_saved_subdirector,
-    is_valid_session_id_for_driver, load_persisted_sessions, push_recent_closed,
+    OrchestratorDefaults, PersistedMuxState, PersistedTabRecord,
+    extract_session_id_from_transcript, find_last_director, find_last_subdirector,
+    find_saved_director, find_saved_subdirector, is_valid_session_id_for_driver,
+    load_persisted_sessions, plan_orchestrator_restore, push_recent_closed,
     record_matches_workspace, resolve_session_id, save_persisted_state, upsert_subdirector_history,
     validate_resume_id,
 };
@@ -691,69 +692,29 @@ impl MuxManager {
     ) {
         let saved_live = find_saved_director(saved);
         let saved_hist = find_last_director(saved);
-        if !cfg.director.auto_start && saved_live.is_none() {
+        let Some(plan) = plan_orchestrator_restore(
+            OrchestratorDefaults {
+                auto_start: cfg.director.auto_start,
+                override_driver: None,
+                override_model: None,
+                global_driver: cfg.director.driver,
+                global_model: cfg.director.model.as_deref(),
+            },
+            saved_live,
+            saved_hist,
+        ) else {
             return;
-        }
-        let (driver, transport, model, cwd, title, cols, rows, resume_session_id, transcript_path) =
-            if cfg.director.auto_start {
-                let driver = cfg.director.driver;
-                let matching = saved_hist.filter(|r| r.driver == driver);
-                let model = cfg
-                    .director
-                    .model
-                    .clone()
-                    .or_else(|| matching.and_then(|r| r.model.clone()));
-                let cwd = matching
-                    .map(|r| PathBuf::from(&r.cwd))
-                    .filter(|p| p.is_dir())
-                    .unwrap_or_else(|| default_cwd.to_path_buf());
-                let title = matching.map_or_else(|| "Director".to_owned(), |r| r.title.clone());
-                let resume = matching.and_then(|r| {
-                    validate_resume_id(
-                        driver,
-                        r.cli_session_id.as_deref(),
-                        r.transcript_path.as_deref(),
-                    )
-                });
-                let tp = matching.and_then(|r| r.transcript_path.clone());
-                let transport = matching.and_then(|r| restored_transport_for_record(&r.transport));
-                (
-                    driver,
-                    transport,
-                    model,
-                    cwd,
-                    title,
-                    matching.map(|r| r.cols),
-                    matching.map(|r| r.rows),
-                    resume,
-                    tp,
-                )
-            } else if let Some(r) = saved_live {
-                let cwd = PathBuf::from(&r.cwd);
-                let cwd = if cwd.is_dir() {
-                    cwd
-                } else {
-                    default_cwd.to_path_buf()
-                };
-                let resume = validate_resume_id(
-                    r.driver,
-                    r.cli_session_id.as_deref(),
-                    r.transcript_path.as_deref(),
-                );
-                (
-                    r.driver,
-                    restored_transport_for_record(&r.transport),
-                    r.model.clone(),
-                    cwd,
-                    r.title.clone(),
-                    Some(r.cols),
-                    Some(r.rows),
-                    resume,
-                    r.transcript_path.clone(),
-                )
-            } else {
-                return;
-            };
+        };
+        let record = plan.record;
+        let cwd = record
+            .map(|r| PathBuf::from(&r.cwd))
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| default_cwd.to_path_buf());
+        let title = record.map_or_else(|| "Director".to_owned(), |r| r.title.clone());
+        let transport = record.and_then(|r| restored_transport_for_record(&r.transport));
+        let (driver, model, resume_session_id) = (plan.driver, plan.model, plan.resume_session_id);
+        let (cols, rows) = (record.map(|r| r.cols), record.map(|r| r.rows));
+        let transcript_path = record.and_then(|r| r.transcript_path.clone());
 
         let resumed = resume_session_id.is_some();
         if let Ok(tab) = Arc::clone(self)
@@ -801,57 +762,26 @@ impl MuxManager {
                         .iter()
                         .find(|s| normalize_cwd_key(Path::new(&s.cwd)) == ws_key)
                 });
-            let (driver, transport, model, title, cols, rows, resume_session_id, transcript_path) =
-                if cfg.subdirector.auto_start {
-                    let driver = ws_cfg
-                        .and_then(|s| s.subdirector_driver)
-                        .unwrap_or(cfg.subdirector.driver);
-                    let matching = saved_hist.filter(|r| r.driver == driver);
-                    let model = ws_cfg
-                        .and_then(|s| s.subdirector_model.clone())
-                        .or_else(|| cfg.subdirector.model.clone())
-                        .or_else(|| matching.and_then(|r| r.model.clone()));
-                    let title =
-                        matching.map_or_else(|| "Sub-director".to_owned(), |r| r.title.clone());
-                    let resume = matching.and_then(|r| {
-                        validate_resume_id(
-                            driver,
-                            r.cli_session_id.as_deref(),
-                            r.transcript_path.as_deref(),
-                        )
-                    });
-                    let tp = matching.and_then(|r| r.transcript_path.clone());
-                    let transport =
-                        matching.and_then(|r| restored_transport_for_record(&r.transport));
-                    (
-                        driver,
-                        transport,
-                        model,
-                        title,
-                        matching.map(|r| r.cols),
-                        matching.map(|r| r.rows),
-                        resume,
-                        tp,
-                    )
-                } else if let Some(r) = saved_live {
-                    let resume = validate_resume_id(
-                        r.driver,
-                        r.cli_session_id.as_deref(),
-                        r.transcript_path.as_deref(),
-                    );
-                    (
-                        r.driver,
-                        restored_transport_for_record(&r.transport),
-                        r.model.clone(),
-                        r.title.clone(),
-                        Some(r.cols),
-                        Some(r.rows),
-                        resume,
-                        r.transcript_path.clone(),
-                    )
-                } else {
-                    continue;
-                };
+            let Some(plan) = plan_orchestrator_restore(
+                OrchestratorDefaults {
+                    auto_start: cfg.subdirector.auto_start,
+                    override_driver: ws_cfg.and_then(|s| s.subdirector_driver),
+                    override_model: ws_cfg.and_then(|s| s.subdirector_model.as_deref()),
+                    global_driver: cfg.subdirector.driver,
+                    global_model: cfg.subdirector.model.as_deref(),
+                },
+                saved_live,
+                saved_hist,
+            ) else {
+                continue;
+            };
+            let record = plan.record;
+            let title = record.map_or_else(|| "Sub-director".to_owned(), |r| r.title.clone());
+            let transport = record.and_then(|r| restored_transport_for_record(&r.transport));
+            let (driver, model, resume_session_id) =
+                (plan.driver, plan.model, plan.resume_session_id);
+            let (cols, rows) = (record.map(|r| r.cols), record.map(|r| r.rows));
+            let transcript_path = record.and_then(|r| r.transcript_path.clone());
 
             let resumed = resume_session_id.is_some();
             if let Ok(tab) = Arc::clone(self)
