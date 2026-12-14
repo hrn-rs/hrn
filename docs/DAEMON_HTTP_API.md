@@ -387,14 +387,14 @@ Notes on specific fields:
 
 ## Attachments
 
-`POST /v1/mux/tabs/{id}/attachments` takes the image itself as the body (any `Content-Type`). The daemon checks the magic bytes (PNG, JPEG, GIF or WebP, else `415`), caps the body at 10 MiB (`413`) and stores it as `<data dir>/mux-attachments/<tab_id>/att_<32 hex>.<ext>`; the client's file name is never used. A tab holds at most 64 attachments and 256 MiB (`409` past that). The directory goes away when the tab closes.
+`POST /v1/mux/tabs/{id}/attachments` takes the image itself as the body (any `Content-Type`). The daemon checks the magic bytes (PNG, JPEG, GIF or WebP, else `415`), caps the body at 10 MiB (`413`) and stores it as `<data dir>/mux-attachments/<tab_id>/att_<32 hex>.<ext>`; the client's file name is never used. A tab holds at most 64 attachments and 256 MiB, and all tabs together 1 GiB (`409` past either). An unknown tab is `404` before the body is read. The directory goes away when the tab closes; a new tab never inherits one, and directories of tabs that are not live are removed when the daemon starts.
 
-`attachments` on `POST /tabs/{id}/prompt` lists up to 8 ids of that tab (`400` for a malformed id or more than 8, `404` for an unknown one). `prompt` may be empty when there is at least one attachment. Delivery depends on the backing:
+`attachments` on `POST /tabs/{id}/prompt` lists up to 8 ids of that tab (`400` for a malformed id or more than 8, `404` for an unknown one). A queued prompt resolves its ids again when it is sent; if one is gone by then the prompt is dropped, with an error `diagnostic` event and the tab's `last_message` saying why. `prompt` may be empty when there is at least one attachment. Delivery depends on the backing:
 
 - PTY tabs and external ACP tabs get the prompt text followed by one `[image: <absolute path>]` line per image; the agent opens the file with its own tools.
-- Structured `claude` sends base64 `image` blocks (files over about 3.7 MB go as a path line), structured `codex` sends `localImage` items, structured `agy` and `hrn` send ACP `image` blocks when the agent advertises `promptCapabilities.image` and path lines otherwise.
+- Structured `claude` sends base64 `image` blocks. A file goes as a path line instead when it is over about 3.7 MB, does not end where its format says (truncated), or has a side over 8000 px; structured `codex` sends `localImage` items, structured `agy` and `hrn` send ACP `image` blocks (same checks, 8 MiB) when the agent advertises `promptCapabilities.image` and path lines otherwise.
 
-The `turn_start.user_text` a structured tab emits carries the same `[image: ...]` lines, so every client sees one format.
+The `turn_start.user_text` a structured tab emits carries the same `[image: ...]` lines, so every client sees one format. Only the daemon writes such lines: in prompt text from any route (and in orchestrator wakeups) a line starting with `[image: ` (any case, after any indentation) gets a leading U+200B. Clients should still preview only paths that are `att_<32 hex>.<ext>` files directly in that tab's `mux-attachments` directory.
 
 The route and the field exist only on the loopback admin API. The phone listener, the tunnel and the workspace-token routes answer `400` to a prompt with `attachments` and have no upload route.
 

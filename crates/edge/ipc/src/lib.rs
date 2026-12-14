@@ -67,9 +67,10 @@ pub use mux_protocol::{
     WaitTabsRequest, WaitTabsResponse, WorkspaceDto,
 };
 pub use mux_protocol::{
-    AttachmentDto, MAX_ARTIFACT_ID_LEN, MAX_ATTACHMENT_BYTES, MAX_PROMPT_ATTACHMENTS, PromptImage,
-    TabArtifact, is_valid_artifact_id, is_valid_attachment_id, prompt_with_image_markers,
-    sniff_image,
+    AttachmentDto, IMAGE_MARKER_PREFIX, MAX_ARTIFACT_ID_LEN, MAX_ATTACHMENT_BYTES,
+    MAX_INLINE_IMAGE_SIDE, MAX_PROMPT_ATTACHMENTS, PromptImage, TabArtifact, image_dimensions,
+    is_valid_artifact_id, is_valid_attachment_id, neutralize_image_markers,
+    prompt_with_image_markers, sniff_image, test_images,
 };
 pub use mux_protocol::{ToolStatus, diff_line_counts};
 pub use native_msg::{
