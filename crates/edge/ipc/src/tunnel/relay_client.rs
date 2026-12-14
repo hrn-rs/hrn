@@ -5,13 +5,14 @@
 use super::TunnelHost;
 use super::pipe::{PipeSink, PipeSource, RecordPipe, close};
 use hrn_edge_e2ee::b64;
-use hrn_edge_e2ee::relay_id::{CONN_ID_LEN, conn_id_b64, hid_b64};
+use hrn_edge_e2ee::relay_id::{CONN_ID_LEN, PEER_LEN, conn_id_b64, hid_b64};
 use hrn_edge_e2ee::relay_wire::{ControlFrame, MAX_CONTROL_FRAME, MAX_PIPE_FRAME, RejectReason};
 use hrn_edge_http::{CLOSE_ABNORMAL, WsClient, WsClientReader, WsClientWriter, WsMsg};
 use hrn_kernel::{HrnError, Result};
+use std::collections::HashMap;
 use std::sync::{Arc, PoisonError, Weak};
 use std::time::Duration;
-use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, Interval};
 use zeroize::Zeroizing;
@@ -32,6 +33,14 @@ const CLOSE_AUTH: u16 = 4401;
 /// Relay close code for a newer control socket of the same room.
 const CLOSE_REPLACED: u16 = 4409;
 const GOING_AWAY: u16 = 1001;
+/// INCOMING phones whose handshake has not sent SH yet; more are rejected `Busy`.
+pub const MAX_PENDING: usize = 16;
+/// INCOMING burst per relay peer id.
+const PEER_BURST: f64 = 10.0;
+/// INCOMING per relay peer id per minute, sustained.
+const PEER_PER_MIN: f64 = 20.0;
+/// Peer ids tracked; the stalest is evicted.
+const MAX_PEERS: usize = 1024;
 
 /// The daemon PWA as the relay serves it (9.2): the gzip the daemon serves, its hash and CSP.
 pub struct PwaBundle {
@@ -96,7 +105,39 @@ impl RelayTarget {
             auth: format!("Bearer {}", self.op_token),
             key: b64::encode(self.relay_key.as_slice()),
             pipes: std::sync::Mutex::new(Vec::new()),
+            pending: Arc::new(Semaphore::new(MAX_PENDING)),
+            peers: std::sync::Mutex::new(PeerLimiter::default()),
         }
+    }
+}
+
+/// Token bucket per relay peer id (the relay's keyed hash of the phone IP).
+#[derive(Default)]
+struct PeerLimiter {
+    peers: HashMap<[u8; PEER_LEN], (f64, Instant)>,
+}
+
+impl PeerLimiter {
+    fn admit(&mut self, peer: [u8; PEER_LEN], now: Instant) -> bool {
+        if !self.peers.contains_key(&peer) && self.peers.len() >= MAX_PEERS {
+            let stalest = self
+                .peers
+                .iter()
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(k, _)| *k);
+            if let Some(k) = stalest {
+                self.peers.remove(&k);
+            }
+        }
+        let (tokens, at) = self.peers.entry(peer).or_insert((PEER_BURST, now));
+        let refill = now.saturating_duration_since(*at).as_secs_f64() * PEER_PER_MIN / 60.0;
+        *tokens = (*tokens + refill).min(PEER_BURST);
+        *at = now;
+        if *tokens < 1.0 {
+            return false;
+        }
+        *tokens -= 1.0;
+        true
     }
 }
 
@@ -106,9 +147,24 @@ struct Dialer {
     auth: String,
     key: String,
     pipes: std::sync::Mutex<Vec<Weak<Mutex<WsClientWriter>>>>,
+    pending: Arc<Semaphore>,
+    peers: std::sync::Mutex<PeerLimiter>,
 }
 
 impl Dialer {
+    /// A pending-handshake slot for an INCOMING from `peer`, or `None` to reject it `Busy`.
+    fn admit(&self, peer: [u8; PEER_LEN]) -> Option<OwnedSemaphorePermit> {
+        let ok = self
+            .peers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .admit(peer, Instant::now());
+        if !ok {
+            return None;
+        }
+        Arc::clone(&self.pending).try_acquire_owned().ok()
+    }
+
     fn track(&self, writer: &Writer) {
         let mut pipes = self.pipes.lock().unwrap_or_else(PoisonError::into_inner);
         pipes.retain(|w| w.strong_count() > 0);
@@ -382,12 +438,20 @@ async fn control(
             }
             msg = inbound.recv() => match msg.unwrap_or(WsMsg::Close(CLOSE_ABNORMAL)) {
                 WsMsg::Binary(b) => match ControlFrame::decode(&b) {
-                    Ok(ControlFrame::Incoming { conn_id, ch, .. }) => {
+                    Ok(ControlFrame::Incoming { conn_id, peer, ch }) => {
+                        let Some(slot) = dialer.admit(peer) else {
+                            let busy = ControlFrame::Reject { conn_id, reason: RejectReason::Busy };
+                            if send_frame(&mut writer, &busy).await.is_err() {
+                                return lost(true, "relay_lost");
+                            }
+                            continue;
+                        };
                         let pipe = RelayPipe {
                             ch: ch.to_vec(),
                             conn_id,
                             dialer: Arc::clone(dialer),
                             reject: reject_tx.clone(),
+                            slot: Some(slot),
                         };
                         let host = Arc::clone(host);
                         sessions.spawn(async move { host.serve(pipe, super::routes::KIND_RELAY).await });
@@ -514,6 +578,7 @@ struct RelayPipe {
     conn_id: [u8; CONN_ID_LEN],
     dialer: Arc<Dialer>,
     reject: mpsc::Sender<ControlFrame>,
+    slot: Option<OwnedSemaphorePermit>,
 }
 
 type Writer = Arc<Mutex<WsClientWriter>>;
@@ -534,6 +599,7 @@ impl RecordPipe for RelayPipe {
                 conn_id: self.conn_id,
                 dialer: self.dialer,
                 reject: self.reject,
+                slot: self.slot,
                 opened: Some(opened_tx),
                 writer: None,
                 closed: false,
@@ -596,6 +662,8 @@ struct RelaySink {
     conn_id: [u8; CONN_ID_LEN],
     dialer: Arc<Dialer>,
     reject: mpsc::Sender<ControlFrame>,
+    /// Held until SH is sent or the session closes.
+    slot: Option<OwnedSemaphorePermit>,
     opened: Option<oneshot::Sender<(mpsc::Receiver<WsMsg>, Writer)>>,
     writer: Option<Writer>,
     closed: bool,
@@ -646,6 +714,7 @@ impl PipeSink for RelaySink {
                 let _ = opened.send((spawn_msg_reader(reader), Arc::clone(&writer)));
             }
             self.writer = Some(writer);
+            self.slot = None;
         }
         match self.writer.as_ref() {
             Some(w) => w.lock().await.send_binary(&frame).await,
@@ -658,6 +727,7 @@ impl PipeSink for RelaySink {
             return;
         }
         self.closed = true;
+        self.slot = None;
         match self.writer.as_ref() {
             Some(w) => {
                 let _ = w.lock().await.close(code).await;

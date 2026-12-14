@@ -534,3 +534,115 @@ fn backoff_stays_within_the_jittered_schedule() {
     }
     assert!(backoff(99) <= Duration::from_secs(36));
 }
+
+fn test_dialer() -> Dialer {
+    RelayTarget {
+        origin: "http://127.0.0.1:9".to_owned(),
+        op_token: TOKEN.to_owned(),
+        relay_key: Zeroizing::new([3; 32]),
+    }
+    .dialer()
+}
+
+#[test]
+fn peer_limiter_bursts_refills_and_stays_bounded() {
+    let mut l = PeerLimiter::default();
+    let now = Instant::now();
+    for _ in 0..10 {
+        assert!(l.admit([1; 8], now));
+    }
+    assert!(!l.admit([1; 8], now), "burst spent");
+    assert!(l.admit([2; 8], now), "other peers unaffected");
+    assert!(
+        l.admit([1; 8], now + Duration::from_secs(3)),
+        "one refilled"
+    );
+    assert!(!l.admit([1; 8], now + Duration::from_secs(3)));
+    for i in 0..u32::try_from(MAX_PEERS + 50).expect("small") {
+        let mut p = [0u8; 8];
+        p[..4].copy_from_slice(&i.to_be_bytes());
+        p[7] = 9;
+        l.admit(p, now + Duration::from_secs(10));
+    }
+    assert_eq!(l.peers.len(), MAX_PEERS);
+}
+
+#[tokio::test]
+async fn pending_handshakes_are_capped_and_freed_on_close() {
+    let dialer = Arc::new(test_dialer());
+    let mut slots: Vec<_> = (0..MAX_PENDING)
+        .map(|i| {
+            let peer = [u8::try_from(i).expect("small"); 8];
+            dialer.admit(peer).expect("slot")
+        })
+        .collect();
+    assert!(dialer.admit([0xee; 8]).is_none(), "all slots taken");
+
+    let (reject, mut rejected) = mpsc::channel(4);
+    let pipe = RelayPipe {
+        ch: vec![1],
+        conn_id: [5; CONN_ID_LEN],
+        dialer: Arc::clone(&dialer),
+        reject,
+        slot: slots.pop(),
+    };
+    let (_source, mut sink) = pipe.split();
+    assert!(dialer.admit([0xee; 8]).is_none());
+    sink.close(close::REJECTED).await;
+    assert!(matches!(
+        rejected.recv().await,
+        Some(ControlFrame::Reject {
+            conn_id: [5, ..],
+            reason: RejectReason::UnknownKey
+        })
+    ));
+    assert!(dialer.admit([0xee; 8]).is_some(), "closing frees the slot");
+}
+
+#[tokio::test]
+async fn incoming_flood_from_one_peer_is_rejected_busy() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let relay = crate::relay::serve(
+        listener,
+        RelayConfig {
+            v2: RelayV2Config {
+                op_token: Some(Arc::from(TOKEN)),
+                ip: crate::relay::v2::IpLimits {
+                    upgrades_per_min: 600,
+                    upgrade_burst: 100,
+                    sockets_per_ip: 100,
+                    rejects_per_min: 100,
+                    ..crate::relay::v2::IpLimits::default()
+                },
+                ..RelayV2Config::default()
+            },
+            ..RelayConfig::default()
+        },
+    )
+    .await
+    .expect("relay");
+    let scratch = Scratch::new();
+    let d = daemon(&scratch.store(), config(&relay.base_url(), Some(TOKEN))).await;
+    relay_state(&d, "connected").await;
+    let p = d
+        .create_pairing(&CreatePairingRequest::default())
+        .await
+        .expect("pairing");
+    let url = phone_url(&p.url);
+    let busy = RejectReason::Busy.close_code();
+    let mut codes = Vec::new();
+    for _ in 0..12 {
+        codes.push(
+            connect(&url, Mode::Paired, &[9; 32])
+                .await
+                .err()
+                .expect("refused"),
+        );
+    }
+    assert!(codes[..10].iter().all(|c| *c == 4403), "{codes:?}");
+    assert!(codes[10..].iter().all(|c| *c == busy), "{codes:?}");
+    d.shutdown().await;
+    relay.shutdown().await;
+}

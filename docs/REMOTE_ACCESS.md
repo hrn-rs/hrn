@@ -84,7 +84,9 @@ relay.example.net {
 }
 ```
 
-`--trust-proxy` makes the relay take phone IPs from `X-Forwarded-For`; without it every phone would share Caddy's IP and its rate limits. Check it with `curl https://relay.example.net/healthz`.
+`--trust-proxy` makes the relay take phone IPs from `X-Forwarded-For` sent by a loopback peer; without it every phone would share Caddy's IP and its rate limits. A proxy on another machine needs `--trusted-proxy-cidr 10.0.0.0/24` (repeatable); headers from any other peer are ignored. IPv6 phones are limited per /64. Check it with `curl https://relay.example.net/healthz`.
+
+With a token the old unauthenticated share and room routes (`/s`, `/r/`) answer 404. `--enable-v1-public` keeps them, capped at a quarter of `--max-connections` so they cannot crowd out phones.
 
 Then in hrn-desk: **Settings -> Remote -> Anywhere -> Use my server**, paste `https://relay.example.net` and the token from `~/relay.token`, **Save**. The status line turns to **connected**.
 

@@ -6,7 +6,7 @@ mod limits;
 mod pwa;
 mod room;
 
-pub use limits::{IpLimits, IpTable, Refusal, client_ip};
+pub use limits::{Cidr, IpLimits, IpTable, ProxyTrust, Refusal, client_ip, ip_key};
 
 use bytes::Bytes;
 use hrn_edge_e2ee::relay_id::{parse_conn_id, relay_key_matches, verify_hid};
@@ -38,8 +38,11 @@ pub const DEFAULT_BRIDGE_BUFFER_BYTES: usize = 4 * 1024 * 1024 + 128 * 1024;
 pub struct RelayV2Config {
     /// Operator token (43-char base64url); `None` disables v2.
     pub op_token: Option<Arc<str>>,
-    /// Take the phone IP from `X-Forwarded-For` (behind Caddy or nginx).
+    /// Take the phone IP from `X-Forwarded-For` when the TCP peer is loopback (Caddy or nginx
+    /// on the same machine).
     pub trust_proxy: bool,
+    /// Proxies on other machines whose `X-Forwarded-For` is taken as well.
+    pub trusted_proxy_cidrs: Vec<Cidr>,
     /// Per-IP phone limits.
     pub ip: IpLimits,
     /// Phone first frame and host HELLO deadline.
@@ -61,6 +64,7 @@ impl Default for RelayV2Config {
         Self {
             op_token: None,
             trust_proxy: false,
+            trusted_proxy_cidrs: Vec::new(),
             ip: IpLimits::default(),
             first_frame_timeout: Duration::from_secs(5),
             idle_timeout: Duration::from_mins(10),
@@ -120,7 +124,7 @@ pub(crate) fn route(req: Request<Incoming>, path: &str, peer: IpAddr, hub: &Arc<
             let Some(key) = ws_key(req.headers()) else {
                 return text(StatusCode::BAD_REQUEST, "expected WebSocket upgrade");
             };
-            let ip = client_ip(peer, req.headers(), hub.cfg.trust_proxy);
+            let ip = client_ip(peer, req.headers(), hub.proxy_trust());
             if hub.ip_table().admit(ip, Instant::now()).is_err() {
                 return text(StatusCode::TOO_MANY_REQUESTS, "rate limited");
             }
@@ -216,6 +220,14 @@ async fn write_loop(mut w: UpgradedWsWriter, mut link: LinkRx) {
         };
         let counted = match &out {
             Out::Bin(b, true) => b.len(),
+            Out::Pong(_) => {
+                link.pong_queued.store(false, Ordering::Release);
+                0
+            }
+            Out::Text(_) => {
+                link.text_queued.store(false, Ordering::Release);
+                0
+            }
             _ => 0,
         };
         let (res, killed_with) = {
@@ -344,14 +356,25 @@ impl Sock {
         }
         if let Exit::Relay(_) = exit {
             // Dropping a socket with unread input resets it on Windows and the peer loses the
-            // close frame, so read until the peer answers or goes away.
+            // close frame, so read until the peer answers or goes away. Frame errors consume
+            // input; a failed read repeats at once and would spin.
             let mut reader = self.reader;
             let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                while !matches!(reader.next().await, Ok(WsMsg::Close(_))) {}
+                loop {
+                    match reader.next().await {
+                        Ok(WsMsg::Close(_)) => break,
+                        Err(e) if is_read_failure(&e) => break,
+                        Ok(_) | Err(_) => {}
+                    }
+                }
             })
             .await;
         }
     }
+}
+
+fn is_read_failure(e: &hrn_kernel::HrnError) -> bool {
+    matches!(e, hrn_kernel::HrnError::Tool(m) if m.starts_with("ws read failed"))
 }
 
 async fn sleep_until(deadline: Option<Instant>) {
