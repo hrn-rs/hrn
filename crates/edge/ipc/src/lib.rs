@@ -21,6 +21,7 @@ pub mod relay;
 pub mod relay_ws;
 pub mod remote;
 pub mod remote_admin;
+pub mod remote_e2ee;
 pub mod server;
 pub mod tool_cli;
 

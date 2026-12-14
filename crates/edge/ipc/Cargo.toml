@@ -11,6 +11,7 @@ bytes.workspace = true
 getrandom.workspace = true
 hrn-edge-http.workspace = true
 hrn-edge-proc.workspace = true
+hrn-edge-seal.workspace = true
 hrn-kernel.workspace = true
 http.workspace = true
 http-body.workspace = true
@@ -22,6 +23,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
+zeroize.workspace = true
 
 [lints]
 workspace = true

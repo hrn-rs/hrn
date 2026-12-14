@@ -136,12 +136,18 @@ pub fn now_unix_ms() -> u64 {
 }
 
 pub(crate) fn write_secret_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    write_secret_bytes(path, &serde_json::to_vec_pretty(value)?)
+}
+
+/// Write `data` to a private temp file next to `path`, fsync it, then rename it over `path`.
+/// `std::fs::rename` replaces atomically on Windows too (`MOVEFILE_REPLACE_EXISTING`), so a
+/// reader or a crash sees either the old file or the new one.
+pub(crate) fn write_secret_bytes(path: &Path, data: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
-    let data = serde_json::to_vec_pretty(value)?;
     let seq = SECRET_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
         "{}.{}.{seq}.tmp",
@@ -151,13 +157,9 @@ pub(crate) fn write_secret_json<T: Serialize>(path: &Path, value: &T) -> Result<
         std::process::id()
     );
     let tmp_path = path.with_file_name(tmp_name);
-    if let Err(err) = write_private_temp_file(&tmp_path, &data) {
+    if let Err(err) = write_private_temp_file(&tmp_path, data) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err.into());
-    }
-    #[cfg(not(unix))]
-    if path.exists() {
-        let _ = fs::remove_file(path);
     }
     if let Err(err) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
@@ -205,6 +207,55 @@ pub fn sha256_hex(data: &[u8]) -> String {
 /// Compute FIPS 180-4 SHA-256 digest of `data` using the workspace `sha2` crate.
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
+}
+
+/// Test helper: re-run the calling test as a child process (with `child_env` set to `path`) that
+/// rewrites `path` in a loop, kill it at varying points, and run `check` on the survivor.
+#[cfg(test)]
+pub(crate) fn kill_mid_write_loop(
+    test_name: &str,
+    child_env: &str,
+    path: &Path,
+    check: impl Fn(&Path),
+) {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let exe = std::env::current_exe().expect("test exe");
+    for round in 0..40u64 {
+        let mut cmd = Command::new(&exe);
+        cmd.args([test_name, "--exact", "--test-threads=1", "--nocapture"])
+            .env(child_env, path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        for (key, _) in std::env::vars_os() {
+            let key_str = key.to_string_lossy();
+            if key_str.starts_with("HRN_") || key_str.starts_with("CLAUDE") {
+                cmd.env_remove(&key);
+            }
+        }
+        let child = KillOnDrop(cmd.spawn().expect("spawn writer"));
+        let before = fs::metadata(path).and_then(|m| m.modified()).ok();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while fs::metadata(path).and_then(|m| m.modified()).ok() == before {
+            assert!(Instant::now() < deadline, "writer never wrote");
+            check(path);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let until = Instant::now() + Duration::from_millis(3 + (round * 7) % 40);
+        while Instant::now() < until {
+            check(path);
+        }
+        drop(child);
+        check(path);
+    }
 }
 
 #[cfg(test)]
@@ -316,5 +367,49 @@ mod tests {
         let parsed: RunFile = serde_json::from_str(legacy).expect("parse legacy run file");
         assert_eq!(parsed.protocol_version, crate::IPC_PROTOCOL_VERSION);
         assert!(parsed.capabilities.is_empty(), "{:?}", parsed.capabilities);
+    }
+
+    const RUN_JSON_CHILD_ENV: &str = "IPC_TEST_RUN_JSON_WRITER";
+
+    fn numbered_run_file(n: u32) -> RunFile {
+        RunFile {
+            pid: n,
+            addr: "127.0.0.1:9999".to_owned(),
+            token: format!("{n:064}"),
+            host_key: "SHA256:00".to_owned(),
+            started_at_ms: u64::from(n),
+            protocol_version: crate::IPC_PROTOCOL_VERSION,
+            capabilities: crate::daemon_capabilities(),
+        }
+    }
+
+    #[test]
+    fn run_json_survives_kill_mid_write_loop() {
+        if let Some(path) = std::env::var_os(RUN_JSON_CHILD_ENV) {
+            let path = std::path::PathBuf::from(path);
+            let mut n = 0;
+            loop {
+                write_run_file(&path, &numbered_run_file(n)).expect("child write");
+                n += 1;
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "hrn_ipc_run_kill_{}_{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("run.json");
+        write_run_file(&path, &numbered_run_file(0)).expect("seed");
+        kill_mid_write_loop(
+            "auth::tests::run_json_survives_kill_mid_write_loop",
+            RUN_JSON_CHILD_ENV,
+            &path,
+            |p| {
+                let rf = read_run_file(p).expect("run.json readable after kill");
+                assert_eq!(rf, numbered_run_file(rf.pid));
+            },
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
