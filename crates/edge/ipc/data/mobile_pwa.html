@@ -3854,7 +3854,17 @@ pairSubmitBtn.addEventListener("click", async () => {
   const e2Secret = pairSecretOf(hashAt >= 0 ? raw.slice(hashAt + 1) : raw);
   if (e2Secret) {
     const route = hashAt > 0 ? raw.slice(0, hashAt) : "";
-    if (route && route !== location.origin + BASE) { location.href = raw; return; }
+    if (route && route !== location.origin + BASE) {
+      let link = null;
+      try { link = E2.parsePairUrl(raw); } catch (_) {}
+      if (!link) {
+        pairErr.textContent = "Not a pairing link";
+        pairErr.classList.remove("hidden");
+        return;
+      }
+      location.href = link.route + raw.slice(hashAt);
+      return;
+    }
     pairInput.value = "";
     runPairing(e2Secret);
     return;

@@ -97,6 +97,7 @@ pub struct TunnelHost {
     slots: Arc<Mutex<SlotTable>>,
     server: Mutex<Weak<ServerState>>,
     timeouts: Mutex<Timeouts>,
+    direct_gate: direct::Gate,
 }
 
 impl TunnelHost {
@@ -116,6 +117,7 @@ impl TunnelHost {
             slots: Arc::new(Mutex::new(SlotTable::default())),
             server: Mutex::new(Weak::new()),
             timeouts: Mutex::new(Timeouts::default()),
+            direct_gate: direct::Gate::default(),
         })
     }
 
@@ -127,6 +129,10 @@ impl TunnelHost {
     /// Replace the deadlines (tests, slow links).
     pub fn set_timeouts(&self, timeouts: Timeouts) {
         *lock(&self.timeouts) = timeouts;
+    }
+
+    pub(crate) fn direct_gate(&self) -> &direct::Gate {
+        &self.direct_gate
     }
 
     /// Host identity.

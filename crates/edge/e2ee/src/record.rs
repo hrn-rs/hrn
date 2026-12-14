@@ -4,6 +4,7 @@ use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 
 use crate::error::{Error, Result};
+use zeroize::Zeroizing;
 
 /// Largest record payload.
 pub const MAX_PAYLOAD: usize = 65_531;
@@ -160,6 +161,14 @@ fn counter_ok(ctr: u64, kind: u8) -> Result<()> {
     }
 }
 
+fn plaintext(kind: u8, stream: u32, payload: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut pt = Zeroizing::new(Vec::with_capacity(HEADER_LEN + payload.len()));
+    pt.push(kind);
+    pt.extend_from_slice(&stream.to_be_bytes());
+    pt.extend_from_slice(payload);
+    pt
+}
+
 fn seal_with(
     aead: &Aes256Gcm,
     dir: Dir,
@@ -172,10 +181,7 @@ fn seal_with(
         return Err(Error::TooLarge);
     }
     counter_ok(ctr, kind)?;
-    let mut pt = Vec::with_capacity(HEADER_LEN + payload.len());
-    pt.push(kind);
-    pt.extend_from_slice(&stream.to_be_bytes());
-    pt.extend_from_slice(payload);
+    let pt = plaintext(kind, stream, payload);
     aead.encrypt(
         Nonce::from_slice(&nonce(dir, ctr)),
         Payload { msg: &pt, aad: b"" },
@@ -193,15 +199,16 @@ fn open_with(aead: &Aes256Gcm, dir: Dir, ctr: u64, frame: &[u8]) -> Result<Recor
     if ctr > CTR_LIMIT {
         return Err(Error::Exhausted);
     }
-    let pt = aead
-        .decrypt(
+    let pt = Zeroizing::new(
+        aead.decrypt(
             Nonce::from_slice(&nonce(dir, ctr)),
             Payload {
                 msg: frame,
                 aad: b"",
             },
         )
-        .map_err(|_| Error::RecAuth)?;
+        .map_err(|_| Error::RecAuth)?,
+    );
     let (head, payload) = pt.split_first_chunk::<HEADER_LEN>().ok_or(Error::RecAuth)?;
     let [kind, s0, s1, s2, s3] = *head;
     let stream = u32::from_be_bytes([s0, s1, s2, s3]);
@@ -304,6 +311,19 @@ mod tests {
     use super::*;
 
     const K: [u8; 32] = [7; 32];
+
+    #[test]
+    fn plaintext_buffers_wipe_on_drop() {
+        let pt: Zeroizing<Vec<u8>> = plaintext(kind::REQ, 7, b"secret");
+        assert_eq!(pt.as_slice(), b"\x10\0\0\0\x07secret".as_slice());
+        let manifest = include_str!("../../../../Cargo.toml");
+        assert!(
+            manifest
+                .lines()
+                .any(|l| l.starts_with("aes-gcm =") && l.contains("\"zeroize\"")),
+            "aes-gcm must keep its zeroize feature"
+        );
+    }
 
     #[test]
     fn nonce_layout() {

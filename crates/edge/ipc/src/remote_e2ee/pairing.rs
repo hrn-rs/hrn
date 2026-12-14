@@ -441,6 +441,22 @@ impl PairingBook {
         true
     }
 
+    /// [`Self::cancel`] every pairing; returns how many were still live.
+    pub fn cancel_all(&self) -> usize {
+        let mut map = self.lock();
+        let mut live = 0;
+        for e in map.values_mut() {
+            if let Some(kick) = e.kick.take() {
+                let _ = kick.send(DenyReason::Denied);
+            }
+            if !e.phase.is_final() {
+                e.burn(Phase::Expired);
+                live += 1;
+            }
+        }
+        live
+    }
+
     /// Current status.
     pub fn status(&self, id: &str) -> Option<PairingStatusDto> {
         let mut map = self.lock();
@@ -611,6 +627,26 @@ mod tests {
         assert!(book.cancel(&q.id));
         assert_eq!(t2.kick.await.expect("kick"), DenyReason::Denied);
         assert_eq!(book.status(&q.id).expect("st").state, "expired");
+    }
+
+    #[tokio::test]
+    async fn cancel_all_kicks_sessions_and_burns_every_qr() {
+        let book = PairingBook::new();
+        let idle = book.create(MobileRole::View, DEFAULT_TTL).expect("create");
+        let busy = book
+            .create(MobileRole::Control, DEFAULT_TTL)
+            .expect("create");
+        let t = session(&book, &busy.id);
+        let rx = book.await_decision(&t, "x", "android", 7).expect("await");
+        assert_eq!(book.cancel_all(), 2);
+        assert_eq!(t.kick.await.expect("kick"), DenyReason::Denied);
+        assert!(rx.await.is_err(), "decision channel must be dropped");
+        assert!(book.candidates().is_empty());
+        for id in [&idle.id, &busy.id] {
+            assert_eq!(book.status(id).expect("st").state, "expired");
+            assert!(matches!(book.begin(id), Begin::Gone));
+        }
+        assert_eq!(book.cancel_all(), 0);
     }
 
     #[test]

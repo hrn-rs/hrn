@@ -233,16 +233,16 @@ var HrnE2ee = (() => {
       if (!this.dk) fail('ARG', 'finished');
       const eh = sh.subarray(1, 33);
       const ct = sh.subarray(33, 33 + CT_LEN);
-      const ssK = ml_kem768.decapsulate(ct, this.dk);
-      let ssX;
+      let ssK, ssX, mid;
       try {
+        ssK = ml_kem768.decapsulate(ct, this.dk);
         ssX = x25519Shared(this.ec, eh);
+        mid = middle(this.mode, this.prk0, ssK, ssX, this.ch, sh.subarray(0, SH_TH1_LEN));
       } finally {
         this.wipe();
+        ssK?.fill(0);
+        ssX?.fill(0);
       }
-      const mid = middle(this.mode, this.prk0, ssK, ssX, this.ch, sh.subarray(0, SH_TH1_LEN));
-      ssK.fill(0);
-      ssX.fill(0);
       if (!ctEqual(mid.finH, sh.subarray(SH_TH1_LEN))) fail('HS_AUTH');
       const finC = hmac(mid.kFinC(), mid.th2);
       return { cf: concat(new Uint8Array([TYPE_CF]), finC), keys: mid.finish(finC) };
@@ -251,7 +251,9 @@ var HrnE2ee = (() => {
     wipe() {
       if (this.dk) this.dk.fill(0);
       this.ec.fill(0);
+      this.prk0?.fill(0);
       this.dk = null;
+      this.prk0 = null;
     }
   }
 
@@ -408,9 +410,14 @@ var HrnE2ee = (() => {
       return this.ctr >= CTR_LIMIT;
     }
     seal(kind, stream, payload = new Uint8Array(0)) {
+      if (!this.key) fail('CLOSED');
       const f = sealAt(this.key, this.dir, this.ctr, kind, stream, payload);
       this.ctr++;
       return f;
+    }
+    wipe() {
+      this.key?.fill(0);
+      this.key = null;
     }
   }
 
@@ -421,9 +428,14 @@ var HrnE2ee = (() => {
       this.ctr = 0;
     }
     open(frame) {
+      if (!this.key) fail('CLOSED');
       const r = openAt(this.key, this.dir, this.ctr, frame);
       this.ctr++;
       return r;
+    }
+    wipe() {
+      this.key?.fill(0);
+      this.key = null;
     }
   }
 
@@ -914,6 +926,9 @@ var HrnE2ee = (() => {
       for (const d of this.pings.values()) d.reject(err);
       this.pings.clear();
       for (const w of this.controlWaiters.splice(0)) w.d.reject(err);
+      this.sealer.wipe();
+      this.opener.wipe();
+      for (const k of ['kC2h', 'kH2c', 'kSas']) this.keys[k]?.fill(0);
       this.opts.onClose?.(info);
     }
 

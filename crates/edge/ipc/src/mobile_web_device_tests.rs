@@ -368,6 +368,11 @@ fn pwa_keeps_one_inline_style_and_script_and_builds_dom_by_hand() {
     assert!(html.contains("indexedDB.open(\"hrn\", 1)"));
     assert!(html.contains("navigator.storage.persist()"));
     assert!(html.contains("BASE + \"ws/c\""));
+    assert!(
+        !html.contains("location.href = raw"),
+        "pasted links go through parsePairUrl"
+    );
+    assert!(html.contains("link = E2.parsePairUrl(raw)"));
     assert!(html.contains("BASE + \"sw.js\""));
     assert!(
         !html.contains("href=\"/"),

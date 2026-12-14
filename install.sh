@@ -48,7 +48,8 @@ main() {
     asset="hrn-$target.tar.gz"
 
     tmp="$(mktemp -d)"
-    trap 'rm -rf "$tmp"' EXIT
+    staged=""
+    trap 'rm -rf "$tmp"; [ -z "$staged" ] || rm -f "$staged"' EXIT
     trap 'exit 1' INT TERM
 
     say "downloading $asset ($version)"
@@ -68,9 +69,11 @@ main() {
     mkdir -p "$install_dir"
     for bin in hrn hrn-ast; do
         # Copy beside the target and rename, so a running binary is never half-written.
-        cp "$tmp/x/$bin" "$install_dir/.$bin.tmp.$$"
-        chmod 755 "$install_dir/.$bin.tmp.$$"
-        mv -f "$install_dir/.$bin.tmp.$$" "$install_dir/$bin"
+        staged="$(mktemp "$install_dir/.$bin.XXXXXX")" || die "cannot create a temp file in $install_dir"
+        cp "$tmp/x/$bin" "$staged"
+        chmod 755 "$staged"
+        mv -f "$staged" "$install_dir/$bin"
+        staged=""
     done
 
     say "installed to $install_dir"

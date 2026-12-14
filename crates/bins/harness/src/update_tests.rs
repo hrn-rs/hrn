@@ -298,3 +298,11 @@ fn update_archive_rejects_tar_overflow_and_oversized_entries() {
         .expect_err("must reject oversized non-target tar entry");
     assert!(err.to_string().contains("maximum size"), "{err}");
 }
+
+#[test]
+fn install_sh_stages_binaries_with_mktemp() {
+    let script = include_str!("../../../../install.sh");
+    assert!(!script.contains("$$"), "pid-named temp files are guessable");
+    assert!(script.contains(r#"staged="$(mktemp "$install_dir/.$bin.XXXXXX")""#));
+    assert!(script.contains(r#"mv -f "$staged" "$install_dir/$bin""#));
+}
