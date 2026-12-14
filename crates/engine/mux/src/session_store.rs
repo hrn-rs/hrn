@@ -346,6 +346,77 @@ pub(crate) fn find_last_director(saved: &PersistedMuxState) -> Option<&Persisted
     find_saved_director(saved).or(saved.last_director.as_ref())
 }
 
+/// Driver, model and saved record chosen for restoring a Director or Sub-director at boot.
+#[derive(Debug)]
+pub(crate) struct OrchestratorRestorePlan<'a> {
+    pub(crate) driver: AgentDriverKind,
+    pub(crate) model: Option<String>,
+    /// Saved record whose session, title, geometry and transport are reused, if any.
+    pub(crate) record: Option<&'a PersistedTabRecord>,
+    pub(crate) resume_session_id: Option<String>,
+}
+
+/// Configured driver/model for one orchestrator slot.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OrchestratorDefaults<'a> {
+    pub(crate) auto_start: bool,
+    /// Per-workspace `subdirector_driver` / `subdirector_model`; `None` for the Director.
+    pub(crate) override_driver: Option<AgentDriverKind>,
+    pub(crate) override_model: Option<&'a str>,
+    pub(crate) global_driver: AgentDriverKind,
+    pub(crate) global_model: Option<&'a str>,
+}
+
+/// Decide how to restore an orchestrator slot from config and the saved snapshot.
+///
+/// Driver: workspace override, then the live tab saved at shutdown, then the global default.
+/// Closed-tab history is reused only when its driver matches, so editing the global driver
+/// still takes effect once no live orchestrator is left.
+#[must_use]
+pub(crate) fn plan_orchestrator_restore<'a>(
+    defaults: OrchestratorDefaults<'_>,
+    saved_live: Option<&'a PersistedTabRecord>,
+    saved_hist: Option<&'a PersistedTabRecord>,
+) -> Option<OrchestratorRestorePlan<'a>> {
+    let (driver, model, record) = if defaults.auto_start {
+        let driver = defaults
+            .override_driver
+            .or_else(|| saved_live.map(|r| r.driver))
+            .unwrap_or(defaults.global_driver);
+        let record = saved_hist.filter(|r| r.driver == driver);
+        let live_model = saved_live
+            .filter(|r| r.driver == driver)
+            .and_then(|r| r.model.clone());
+        let global_model = defaults
+            .global_model
+            .filter(|_| driver == defaults.global_driver)
+            .map(str::to_owned);
+        let model = defaults
+            .override_model
+            .map(str::to_owned)
+            .or(live_model)
+            .or(global_model)
+            .or_else(|| record.and_then(|r| r.model.clone()));
+        (driver, model, record)
+    } else {
+        let r = saved_live?;
+        (r.driver, r.model.clone(), Some(r))
+    };
+    let resume_session_id = record.and_then(|r| {
+        validate_resume_id(
+            driver,
+            r.cli_session_id.as_deref(),
+            r.transcript_path.as_deref(),
+        )
+    });
+    Some(OrchestratorRestorePlan {
+        driver,
+        model,
+        record,
+        resume_session_id,
+    })
+}
+
 /// Return `true` when `record` matches a workspace by stable `workspace_id` first, falling back
 /// to normalized `workspace_cwd` / `cwd` for legacy records written before `workspace_id`.
 pub(crate) fn record_matches_workspace(
@@ -760,5 +831,145 @@ mod tests {
                 protocol: hrn_edge_ipc::StructuredProtocol::Unknown,
             }
         );
+    }
+
+    const AGY_SID: &str = "fe6404ca-ca03-418a-8a08-2c4f9e95c64a";
+
+    fn live_orchestrator(
+        role: TabRole,
+        driver: AgentDriverKind,
+        model: Option<&str>,
+    ) -> PersistedTabRecord {
+        let mut r = sample_history_record(
+            role,
+            (role == TabRole::Subdirector).then_some(("ws_setup", "C:/ws_setup")),
+            "orch",
+            driver,
+            "C:/ws_setup",
+            AGY_SID,
+        );
+        r.model = model.map(str::to_owned);
+        r
+    }
+
+    fn claude_defaults(
+        override_driver: Option<AgentDriverKind>,
+        override_model: Option<&str>,
+    ) -> OrchestratorDefaults<'_> {
+        OrchestratorDefaults {
+            auto_start: true,
+            override_driver,
+            override_model,
+            global_driver: AgentDriverKind::Claude,
+            global_model: Some("opus"),
+        }
+    }
+
+    #[test]
+    fn restore_keeps_live_subdirector_driver_and_session_over_global_default() {
+        let live = live_orchestrator(
+            TabRole::Subdirector,
+            AgentDriverKind::Agy,
+            Some("gemini-3-pro"),
+        );
+        let plan = plan_orchestrator_restore(claude_defaults(None, None), Some(&live), Some(&live))
+            .expect("plan");
+        assert_eq!(plan.driver, AgentDriverKind::Agy);
+        assert_eq!(plan.model.as_deref(), Some("gemini-3-pro"));
+        assert_eq!(plan.resume_session_id.as_deref(), Some(AGY_SID));
+        assert!(plan.record.is_some());
+
+        let live_no_model = live_orchestrator(TabRole::Subdirector, AgentDriverKind::Agy, None);
+        let plan = plan_orchestrator_restore(
+            claude_defaults(None, None),
+            Some(&live_no_model),
+            Some(&live_no_model),
+        )
+        .expect("plan");
+        assert_eq!(plan.driver, AgentDriverKind::Agy);
+        assert_eq!(
+            plan.model, None,
+            "global claude model must not leak onto agy"
+        );
+    }
+
+    #[test]
+    fn restore_workspace_override_beats_live_subdirector() {
+        let live = live_orchestrator(
+            TabRole::Subdirector,
+            AgentDriverKind::Agy,
+            Some("gemini-3-pro"),
+        );
+        let plan = plan_orchestrator_restore(
+            claude_defaults(Some(AgentDriverKind::Codex), Some("gpt-5")),
+            Some(&live),
+            Some(&live),
+        )
+        .expect("plan");
+        assert_eq!(plan.driver, AgentDriverKind::Codex);
+        assert_eq!(plan.model.as_deref(), Some("gpt-5"));
+        assert!(plan.record.is_none());
+        assert_eq!(plan.resume_session_id, None);
+
+        let plan = plan_orchestrator_restore(
+            claude_defaults(Some(AgentDriverKind::Codex), None),
+            Some(&live),
+            Some(&live),
+        )
+        .expect("plan");
+        assert_eq!(plan.model, None);
+    }
+
+    #[test]
+    fn restore_without_saved_record_uses_global_default() {
+        let plan =
+            plan_orchestrator_restore(claude_defaults(None, None), None, None).expect("plan");
+        assert_eq!(plan.driver, AgentDriverKind::Claude);
+        assert_eq!(plan.model.as_deref(), Some("opus"));
+        assert!(plan.record.is_none());
+        assert_eq!(plan.resume_session_id, None);
+
+        let off = OrchestratorDefaults {
+            auto_start: false,
+            ..claude_defaults(None, None)
+        };
+        assert!(plan_orchestrator_restore(off, None, None).is_none());
+    }
+
+    #[test]
+    fn restore_closed_history_follows_global_driver() {
+        let hist = live_orchestrator(TabRole::Subdirector, AgentDriverKind::Agy, None);
+        let plan = plan_orchestrator_restore(claude_defaults(None, None), None, Some(&hist))
+            .expect("plan");
+        assert_eq!(plan.driver, AgentDriverKind::Claude);
+        assert!(plan.record.is_none());
+
+        let hist = live_orchestrator(
+            TabRole::Subdirector,
+            AgentDriverKind::Claude,
+            Some("sonnet"),
+        );
+        let plan = plan_orchestrator_restore(claude_defaults(None, None), None, Some(&hist))
+            .expect("plan");
+        assert_eq!(plan.model.as_deref(), Some("opus"));
+        assert_eq!(plan.resume_session_id.as_deref(), Some(AGY_SID));
+    }
+
+    #[test]
+    fn restore_keeps_live_director_driver_and_session_over_global_default() {
+        let live = live_orchestrator(TabRole::Director, AgentDriverKind::Agy, None);
+        let plan = plan_orchestrator_restore(claude_defaults(None, None), Some(&live), Some(&live))
+            .expect("plan");
+        assert_eq!(plan.driver, AgentDriverKind::Agy);
+        assert_eq!(plan.model, None);
+        assert_eq!(plan.resume_session_id.as_deref(), Some(AGY_SID));
+
+        let off = OrchestratorDefaults {
+            auto_start: false,
+            ..claude_defaults(None, None)
+        };
+        let plan = plan_orchestrator_restore(off, Some(&live), Some(&live)).expect("plan");
+        assert_eq!(plan.driver, AgentDriverKind::Agy);
+        assert_eq!(plan.resume_session_id.as_deref(), Some(AGY_SID));
     }
 }
