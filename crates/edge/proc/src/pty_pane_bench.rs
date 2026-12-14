@@ -4,7 +4,7 @@
 //! Run with:
 //! `cargo test -p hrn-edge-proc --release pty_pane_bench -- --ignored --nocapture`
 
-use crate::pty_pane::{PtyPane, PtyPaneConfig, read_loop};
+use crate::pty_pane::{PaneOutput, PtyPane, PtyPaneConfig, read_loop};
 use std::io::{Cursor, Write};
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
@@ -33,13 +33,14 @@ fn make_ansi_payload(total_bytes: usize) -> Vec<u8> {
 fn bench_read_loop_case(name: &str, payload: &[u8], with_subscriber: bool) {
     let parser = Mutex::new(crate::vt::parser(40, 120, 1000));
     let writer: Mutex<Option<Box<dyn Write + Send>>> = Mutex::new(Some(Box::new(std::io::sink())));
-    let (broadcast_tx, mut rx) = broadcast::channel::<Vec<u8>>(256);
+    let output = PaneOutput::new(256);
+    let mut rx = output.bytes.subscribe();
     if !with_subscriber {
         drop(rx);
         let reply_queries = AtomicBool::new(true);
         let reader = Box::new(Cursor::new(payload.to_vec()));
         let t0 = Instant::now();
-        read_loop(reader, &parser, &writer, &broadcast_tx, &reply_queries);
+        read_loop(reader, &parser, &writer, &output, &reply_queries);
         report_throughput(name, payload.len(), t0.elapsed());
         return;
     }
@@ -59,9 +60,9 @@ fn bench_read_loop_case(name: &str, payload: &[u8], with_subscriber: bool) {
     let reply_queries = AtomicBool::new(true);
     let reader = Box::new(Cursor::new(payload.to_vec()));
     let t0 = Instant::now();
-    read_loop(reader, &parser, &writer, &broadcast_tx, &reply_queries);
+    read_loop(reader, &parser, &writer, &output, &reply_queries);
     let elapsed = t0.elapsed();
-    drop(broadcast_tx);
+    drop(output);
     let _ = drain.join();
     report_throughput(name, payload.len(), elapsed);
 }

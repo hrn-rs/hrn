@@ -93,7 +93,7 @@ pub struct PtyPane {
     master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
     writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     parser: Arc<Mutex<vt100::Parser>>,
-    broadcast_tx: broadcast::Sender<Vec<u8>>,
+    output: Arc<PaneOutput>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     owned_job: Mutex<Option<ProcessJob>>,
     /// Retains a reference to a caller-supplied shared job for the pane's lifetime without
@@ -165,7 +165,7 @@ impl PtyPane {
             cols,
             config.scrollback_len,
         )));
-        let (broadcast_tx, _) = broadcast::channel(config.broadcast_capacity.max(16));
+        let output = Arc::new(PaneOutput::new(config.broadcast_capacity));
         let (exit_tx, exit_rx) = watch::channel(None);
         let terminated = Arc::new(AtomicBool::new(false));
         let reply_queries = Arc::new(AtomicBool::new(config.reply_queries));
@@ -173,9 +173,9 @@ impl PtyPane {
         let reader_thread = spawn_thread("hrn-pty-pane-read", {
             let parser = Arc::clone(&parser);
             let writer = Arc::clone(&writer);
-            let broadcast_tx = broadcast_tx.clone();
+            let output = Arc::clone(&output);
             let reply_queries = Arc::clone(&reply_queries);
-            move || read_loop(reader, &parser, &writer, &broadcast_tx, &reply_queries)
+            move || read_loop(reader, &parser, &writer, &output, &reply_queries)
         })?;
 
         spawn_thread("hrn-pty-pane-wait", {
@@ -204,7 +204,7 @@ impl PtyPane {
             master,
             writer,
             parser,
-            broadcast_tx,
+            output,
             killer: Mutex::new(killer),
             owned_job: Mutex::new(owned_job),
             _shared_job: shared_job,
@@ -222,7 +222,13 @@ impl PtyPane {
 
     /// Subscribe to the raw unmodified PTY output byte stream (ideal for `xterm.js` or relays).
     pub fn subscribe(&self) -> broadcast::Receiver<Vec<u8>> {
-        self.broadcast_tx.subscribe()
+        self.output.bytes.subscribe()
+    }
+
+    /// Output counter, bumped once per PTY read. Unlike [`Self::subscribe`], holding it does not
+    /// make the reader copy every chunk.
+    pub fn output_activity(&self) -> watch::Receiver<u64> {
+        self.output.activity.subscribe()
     }
 
     /// Write raw input bytes to the PTY and flush immediately.
@@ -630,11 +636,26 @@ fn contain_child(
 /// Read buffer size for the PTY reader thread (32 KiB cuts syscall overhead on burst output).
 const PTY_READ_BUF_BYTES: usize = 32 * 1024;
 
+/// What the reader thread publishes to: raw bytes for viewers, a read counter for watchers.
+pub(crate) struct PaneOutput {
+    pub(crate) bytes: broadcast::Sender<Vec<u8>>,
+    pub(crate) activity: watch::Sender<u64>,
+}
+
+impl PaneOutput {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            bytes: broadcast::channel(capacity.max(16)).0,
+            activity: watch::Sender::new(0),
+        }
+    }
+}
+
 pub(crate) fn read_loop(
     mut reader: Box<dyn Read + Send>,
     parser: &Mutex<vt100::Parser>,
     writer: &Mutex<Option<Box<dyn Write + Send>>>,
-    broadcast_tx: &broadcast::Sender<Vec<u8>>,
+    output: &PaneOutput,
     reply_queries: &AtomicBool,
 ) {
     let mut scanner = TerminalQueryScanner::new();
@@ -686,9 +707,10 @@ pub(crate) fn read_loop(
                 {
                     let _ = input.write_all(&replies).and_then(|()| input.flush());
                 }
-                if broadcast_tx.receiver_count() > 0 {
-                    let _ = broadcast_tx.send(fed.clone());
+                if output.bytes.receiver_count() > 0 {
+                    let _ = output.bytes.send(fed.clone());
                 }
+                output.activity.send_modify(|n| *n = n.wrapping_add(1));
             }
             // The PTY closing mid-read surfaces as BrokenPipe on Windows and EIO (5) on Linux.
             Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => break,
@@ -741,6 +763,22 @@ mod tests {
             c
         };
         cfg
+    }
+
+    #[tokio::test]
+    async fn output_activity_advances_without_byte_subscribers() {
+        let pane = PtyPane::spawn(sleeper_config("PTY_ACTIVITY_OK")).expect("spawn pane");
+        let mut activity = pane.output_activity();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !pane.screen_text().contains("PTY_ACTIVITY_OK") {
+                activity.changed().await.expect("activity sender alive");
+            }
+        })
+        .await
+        .expect("output should arrive");
+        assert!(*activity.borrow() > 0);
+        assert_eq!(pane.output.bytes.receiver_count(), 0);
+        pane.kill().expect("kill sleeper");
     }
 
     #[tokio::test]
