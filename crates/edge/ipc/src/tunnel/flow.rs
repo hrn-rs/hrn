@@ -418,13 +418,13 @@ mod tests {
     async fn trickled_bytes_coalesce_for_fifty_ms() {
         let out = Outbox::new();
         out.open(1, false);
+        let first = Instant::now();
         out.data(1, Bytes::from_static(b"a")).await;
         tokio::time::sleep(Duration::from_millis(10)).await;
         out.data(1, Bytes::from_static(b"b")).await;
-        let start = Instant::now();
         let rec = out.next().await.expect("rec");
         assert_eq!(rec.payload, b"ab");
-        assert!(start.elapsed() >= Duration::from_millis(39));
+        assert!(first.elapsed() >= Duration::from_millis(49));
     }
 
     #[tokio::test]

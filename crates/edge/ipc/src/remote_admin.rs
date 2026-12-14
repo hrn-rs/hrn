@@ -10,6 +10,7 @@ use crate::qr::{EcLevel, QrMatrix};
 use crate::remote_e2ee::devices::{DeviceRegistry, parse_role};
 use crate::remote_e2ee::pairing::{PairingBook, PairingStatusDto};
 use crate::remote_e2ee::store::RelayRecord;
+use crate::tunnel::relay_client::{RelayClient, RelayReport, RelayState, RelayTarget};
 use crate::tunnel::routes::{self, KIND_LAN, KIND_RELAY, RouteToggles};
 use crate::tunnel::{HostInfo, TunnelHost};
 use base64::Engine as _;
@@ -294,6 +295,7 @@ struct Inner {
     config: RemoteConfigDto,
     handle: Option<MobileWebHandle>,
     error: Option<String>,
+    relay: Option<RelayClient>,
 }
 
 /// Owns the phone listener inside the daemon.
@@ -303,7 +305,8 @@ pub struct RemoteController {
     tunnel: Arc<TunnelHost>,
     host_key: String,
     save: RemoteConfigSink,
-    relay: std::sync::Mutex<Option<RelayStatusDto>>,
+    relay: Arc<std::sync::Mutex<Option<RelayStatusDto>>>,
+    boot_id: [u8; 16],
     inner: tokio::sync::Mutex<Inner>,
 }
 
@@ -346,11 +349,13 @@ impl RemoteController {
             tunnel,
             host_key,
             save,
-            relay: std::sync::Mutex::new(None),
+            relay: Arc::new(std::sync::Mutex::new(None)),
+            boot_id: crate::tunnel::relay_client::new_boot_id(),
             inner: tokio::sync::Mutex::new(Inner {
                 config,
                 handle: None,
                 error: None,
+                relay: None,
             }),
         })
     }
@@ -376,6 +381,7 @@ impl RemoteController {
         if let Err(err) = self.rebind(&mut inner, &config).await {
             inner.error = Some(err.to_string());
         }
+        self.sync_relay(&mut inner).await;
         self.status_of(&inner)
     }
 
@@ -442,6 +448,7 @@ impl RemoteController {
         inner.config = config;
         inner.error = None;
         self.refresh_routes(&inner);
+        self.sync_relay(&mut inner).await;
         Ok(self.status_of(&inner))
     }
 
@@ -576,17 +583,92 @@ impl RemoteController {
         Ok(self.store.revoke_device(id))
     }
 
-    /// Revoke every device and outstanding code, and rotate `relay_secret`.
-    pub fn revoke_all(&self) -> Result<usize> {
+    /// Revoke every device and outstanding code, and rotate `relay_secret`; the relay client
+    /// moves to the new hid.
+    pub async fn revoke_all(&self) -> Result<usize> {
         let e2ee = self.tunnel.devices.revoke_all()?;
+        let mut inner = self.inner.lock().await;
+        self.refresh_routes(&inner);
+        self.sync_relay(&mut inner).await;
         Ok(e2ee + self.store.revoke_all())
     }
 
-    /// Stop the listener (daemon shutdown).
+    /// Stop the listener and the relay client (daemon shutdown).
     pub async fn shutdown(&self) {
-        if let Some(h) = self.inner.lock().await.handle.take() {
+        let mut inner = self.inner.lock().await;
+        if let Some(client) = inner.relay.take() {
+            client.shutdown().await;
+        }
+        if let Some(h) = inner.handle.take() {
             h.shutdown().await;
         }
+    }
+
+    /// The relay the client should serve: listener up, relay route on, token stored.
+    fn relay_target(&self, inner: &Inner) -> Option<RelayTarget> {
+        inner.handle.as_ref()?;
+        if !inner.config.route_toggles().relay {
+            return None;
+        }
+        let origin = inner.config.relay_origin()?;
+        let relay = self.tunnel.devices.relay()?;
+        let secret = self.tunnel.devices.relay_secret().ok()?;
+        Some(RelayTarget {
+            origin: origin.to_owned(),
+            op_token: relay.op_token,
+            relay_key: zeroize::Zeroizing::new(relay_id::relay_key(&secret, origin)),
+        })
+    }
+
+    /// Start, restart or stop the relay client to match the config.
+    async fn sync_relay(&self, inner: &mut Inner) {
+        let target = self.relay_target(inner);
+        if target.is_some() && inner.relay.as_ref().map(RelayClient::target) == target.as_ref() {
+            return;
+        }
+        if let Some(old) = inner.relay.take() {
+            old.shutdown().await;
+        }
+        let slot = Arc::clone(&self.relay);
+        let Some(target) = target else {
+            *slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                inner.config.relay_origin().map(|origin| RelayStatusDto {
+                    url: Some(origin.to_owned()),
+                    state: "off".to_owned(),
+                    error: None,
+                });
+            return;
+        };
+        let url = target.origin.clone();
+        *slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(RelayStatusDto {
+            url: Some(url.clone()),
+            state: "connecting".to_owned(),
+            error: None,
+        });
+        let report: RelayReport = Arc::new(move |state: RelayState| {
+            let (state, error) = match state {
+                RelayState::Connecting => ("connecting", None),
+                RelayState::Connected => ("connected", None),
+                RelayState::Error(e) => ("error", Some(e)),
+            };
+            *slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(RelayStatusDto {
+                url: Some(url.clone()),
+                state: state.to_owned(),
+                error,
+            });
+        });
+        inner.relay = Some(RelayClient::spawn(
+            self.tunnel(),
+            target,
+            self.boot_id,
+            report,
+        ));
     }
 
     async fn rebind(&self, inner: &mut Inner, config: &RemoteConfigDto) -> Result<()> {
@@ -916,7 +998,8 @@ pub(crate) async fn handle_remote_admin_request(
         (&Method::GET, ["v1", "remote", "devices"]) => {
             json_ok(PROFILE, StatusCode::OK, &ctrl.devices())
         }
-        (&Method::POST, ["v1", "remote", "devices", "revoke-all"]) => match ctrl.revoke_all() {
+        (&Method::POST, ["v1", "remote", "devices", "revoke-all"]) => match ctrl.revoke_all().await
+        {
             Ok(revoked) => json_ok(PROFILE, StatusCode::OK, &RevokeAllResponse { revoked }),
             Err(err) => err_to_response(PROFILE, &err),
         },
