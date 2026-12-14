@@ -83,6 +83,7 @@ const INITIAL_PROMPT_SETTLE_MAX: Duration = Duration::from_secs(8);
 const STARTUP_READY_WATCH_TIMEOUT: Duration = Duration::from_secs(15);
 const STARTUP_READY_POLL_FALLBACK: Duration = Duration::from_millis(50);
 const STATUS_WATCH_IDLE_POLL: Duration = Duration::from_millis(500);
+const STATUS_WATCH_OUTPUT_COALESCE: Duration = Duration::from_millis(100);
 const WORKING_IDLE_QUIET_SETTLE: Duration = Duration::from_millis(2500);
 const WORKING_IDLE_MIN_AGE_MS: u64 = 2500;
 const AGY_HOOK_IDLE_FALLBACK_SETTLE: Duration = Duration::from_secs(12);
@@ -7594,7 +7595,7 @@ fn spawn_tab_status_watcher(
     pane: Arc<PtyPane>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut output_rx = pane.subscribe();
+        let mut activity = pane.output_activity();
         let started_at = Instant::now();
         let mut last_output_at = Instant::now();
         let mut last_working_stamp: Option<u64> = None;
@@ -7681,11 +7682,12 @@ fn spawn_tab_status_watcher(
                 }
             };
 
-            match tokio::time::timeout(wait, output_rx.recv()).await {
-                Ok(Err(broadcast::error::RecvError::Closed)) => return,
-                Ok(Ok(_) | Err(broadcast::error::RecvError::Lagged(_))) => {
-                    while output_rx.try_recv().is_ok() {}
+            match tokio::time::timeout(wait, activity.changed()).await {
+                Ok(Err(_)) => return,
+                Ok(Ok(())) => {
                     last_output_at = Instant::now();
+                    // A streaming pane would otherwise wake this task once per PTY read.
+                    tokio::time::sleep(STATUS_WATCH_OUTPUT_COALESCE).await;
                 }
                 Err(_) => {}
             }
