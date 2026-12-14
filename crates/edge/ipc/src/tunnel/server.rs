@@ -455,6 +455,9 @@ fn decode_b64<const N: usize>(s: &str) -> Option<[u8; N]> {
     })
 }
 
+/// Streams tracked at once, refused ones included; one more closes the session.
+pub const MAX_TRACKED_STREAMS: usize = MAX_STREAMS * 2;
+
 /// REQ head.
 #[derive(Deserialize)]
 struct ReqHead {
@@ -684,10 +687,11 @@ impl Mux {
             return Some(self.protocol());
         }
         let Ok(head) = serde_json::from_slice::<ReqHead>(payload) else {
-            self.out.reject(id, res_err("bad_request", "malformed REQ"));
-            self.streams.insert(id, InStream::Discard);
-            return None;
+            return Some(self.protocol());
         };
+        if self.streams.len() >= MAX_TRACKED_STREAMS {
+            return Some(self.protocol());
+        }
         if self.streams.len() >= MAX_STREAMS {
             self.out.reject(
                 id,

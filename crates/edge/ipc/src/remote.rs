@@ -58,17 +58,7 @@ impl HostTrustStore {
 
     /// Persist the trust store atomically to `path`.
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let data = serde_json::to_vec_pretty(self)?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, data)?;
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
-        fs::rename(&tmp, path)?;
-        Ok(())
+        crate::auth::write_secret_json(path, self)
     }
 
     /// Pin `host_key` for `host`.
@@ -537,6 +527,40 @@ mod tests {
         let mut store2 = reloaded;
         assert!(store2.forget("workbox:2222").expect("forget"));
         assert!(store2.get("workbox:2222").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trust_store_save_ignores_a_planted_temp_file_and_is_private() {
+        let fp = format!("SHA256:{}", "b".repeat(64));
+        let dir = std::env::temp_dir().join(format!("hrn_trust_tmp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("remote-hosts.json");
+        let planted = dir.join("remote-hosts.json.tmp");
+        fs::write(&planted, b"planted").expect("plant");
+        let mut store = HostTrustStore::default();
+        store.trust("box", &fp).expect("trust");
+        store.save(&path).expect("save");
+        store.save(&path).expect("overwrite");
+        assert_eq!(fs::read(&planted).expect("planted"), b"planted");
+        assert!(
+            HostTrustStore::load(&path)
+                .expect("load")
+                .get("box")
+                .is_some()
+        );
+        let names: Vec<_> = fs::read_dir(&dir)
+            .expect("ls")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).expect("meta").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

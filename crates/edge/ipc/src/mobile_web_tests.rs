@@ -15,6 +15,7 @@ use hyper::client::conn::http1 as client_http1;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Mutex;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
 #[derive(Default)]
@@ -575,6 +576,34 @@ async fn sse_streams_daemon_events_over_authenticated_fetch() {
     );
 
     handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn http1_server_drops_a_client_that_never_finishes_its_head() {
+    assert_eq!(HEADER_READ_TIMEOUT, Duration::from_secs(15));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        serve_http1_with_timeout(stream, Duration::from_millis(300), |_req| async {
+            json_error(HeaderProfile::Web, StatusCode::NOT_FOUND, "not found")
+        })
+        .await;
+    });
+
+    let mut tcp = TcpStream::connect(addr).await.expect("connect");
+    tcp.write_all(b"GET / HTTP/1.1\r\nHost: x\r\nX-Slow: ")
+        .await
+        .expect("write");
+    let mut buf = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(5), tcp.read_to_end(&mut buf))
+        .await
+        .expect("server kept a half-sent head open");
+    assert!(read.is_ok() || buf.is_empty());
+    assert!(
+        !String::from_utf8_lossy(&buf).contains("404"),
+        "partial head was routed"
+    );
 }
 
 #[tokio::test]

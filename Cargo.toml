@@ -44,7 +44,7 @@ repository = "https://github.com/hrn-rs/hrn"
 publish = false
 
 [workspace.dependencies]
-aes-gcm = "0.10.3"
+aes-gcm = { version = "0.10.3", features = ["zeroize"] }
 ast-grep-core = { version = "0.51.3", default-features = false, features = ["tree-sitter"] }
 arboard = { version = "3.4", default-features = false, features = ["image-data"] }
 base64 = "0.22"

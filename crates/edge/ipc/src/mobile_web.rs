@@ -28,7 +28,7 @@ use http_body_util::combinators::UnsyncBoxBody;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
 use std::future::Future;
@@ -53,6 +53,8 @@ const BUILD_MARKER: &str = "@PWA_BUILD@";
 const PROFILE: HeaderProfile = HeaderProfile::Web;
 const MAX_CONCURRENT_CONNS: usize = 128;
 const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+/// A client must finish each request head within this window.
+pub(crate) const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 const MOBILE_SW_TEMPLATE: &str = include_str!("../data/mobile_sw.js");
 
@@ -516,12 +518,26 @@ where
     F: Fn(Request<Incoming>) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Response<RespBody>> + Send + 'static,
 {
+    serve_http1_with_timeout(stream, HEADER_READ_TIMEOUT, handler).await;
+}
+
+pub(crate) async fn serve_http1_with_timeout<S, F, Fut>(
+    stream: S,
+    header_read_timeout: Duration,
+    handler: F,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    F: Fn(Request<Incoming>) -> Fut + Clone + Send + 'static,
+    Fut: Future<Output = Response<RespBody>> + Send + 'static,
+{
     let io = TokioIo::new(stream);
     let svc = service_fn(move |req| {
         let handler = handler.clone();
         async move { Ok::<_, Infallible>(handler(req).await) }
     });
     let _ = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(header_read_timeout)
         .serve_connection(io, svc)
         .with_upgrades()
         .await;

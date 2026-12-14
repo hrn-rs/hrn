@@ -593,6 +593,7 @@ impl RemoteController {
     /// Revoke every device and outstanding code, and rotate `relay_secret`; the relay client
     /// moves to the new hid.
     pub async fn revoke_all(&self) -> Result<usize> {
+        self.tunnel.pairings.cancel_all();
         let e2ee = self.tunnel.devices.revoke_all()?;
         let mut inner = self.inner.lock().await;
         self.refresh_routes(&inner);
@@ -822,6 +823,23 @@ impl RemoteController {
     }
 }
 
+/// `host[:port]` naming this machine: `localhost` or a loopback IP literal.
+fn is_loopback_authority(authority: &str) -> bool {
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => match v6.split_once(']') {
+            Some((ip, rest)) if rest.is_empty() || rest.starts_with(':') => ip,
+            _ => return false,
+        },
+        None => match authority.split_once(':') {
+            Some((h, port)) if !port.contains(':') => h,
+            Some(_) => return false,
+            None => authority,
+        },
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 fn validate(config: &RemoteConfigDto) -> Result<()> {
     let url = config.public_url.trim();
     if !url.is_empty() && !url.starts_with("https://") && !url.starts_with("http://") {
@@ -840,14 +858,24 @@ fn validate(config: &RemoteConfigDto) -> Result<()> {
         .map(str::trim)
         .filter(|u| !u.is_empty())
     {
-        let rest = relay
-            .strip_prefix("https://")
-            .or_else(|| relay.strip_prefix("http://"))
-            .ok_or_else(|| HrnError::Config("relay_url must start with https://".to_owned()))?;
+        let (rest, plain) = match relay.strip_prefix("https://") {
+            Some(rest) => (rest, false),
+            None => (
+                relay.strip_prefix("http://").ok_or_else(|| {
+                    HrnError::Config("relay_url must start with https://".to_owned())
+                })?,
+                true,
+            ),
+        };
         let host = rest.trim_end_matches('/');
         if host.is_empty() || host.contains(['/', '?', '#', '@', ' ']) {
             return Err(HrnError::Config(
                 "relay_url must be an origin like https://relay.example.net".to_owned(),
+            ));
+        }
+        if plain && !is_loopback_authority(host) {
+            return Err(HrnError::Config(
+                "relay_url may use http:// only for a loopback relay".to_owned(),
             ));
         }
     }

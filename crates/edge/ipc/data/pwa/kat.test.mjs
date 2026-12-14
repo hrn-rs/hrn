@@ -498,6 +498,30 @@ test('tunnel: pairing denied and revoke', async () => {
   await assert.rejects(pending, (e) => e.code === 'REVOKED');
 });
 
+test('key material is wiped after the handshake and when the tunnel ends', async () => {
+  const psk = E.randomBytes(32);
+  const hs = new E.ClientHs(E.MODE_PAIRED, psk);
+  const prk0 = hs.prk0;
+  const r = E.hostRespond(E.parseCh(hs.ch), E.hostKey(E.MODE_PAIRED, psk), {
+    e_h: E.randomBytes(32),
+    m: E.randomBytes(32),
+  });
+  hs.finish(r.sh);
+  assert.equal(hs.prk0, null);
+  assert.ok(prk0.every((b) => b === 0));
+
+  const [phone, host] = pipePair();
+  fakeHost(host, { psk });
+  const t = await E.connect(phone, E.MODE_PAIRED, psk);
+  await t.ping(2000);
+  const { kC2h, kH2c } = t.keys;
+  t.close();
+  assert.equal(t.sealer.key, null);
+  assert.equal(t.opener.key, null);
+  assert.ok([...kC2h, ...kH2c].every((b) => b === 0));
+  assert.equal(code(() => t.sealer.seal(E.K.PING, 0)), 'CLOSED');
+});
+
 test('tunnel: unknown key, tampered SH, tampered record', async () => {
   const [phone, host] = pipePair();
   fakeHost(host, { psk: E.randomBytes(32) });

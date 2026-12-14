@@ -853,6 +853,52 @@ async fn hello_timeout_closes_and_returns_the_qr() {
 // ---------------------------------------------------------------------------------------------
 // Handshake admission
 
+async fn ws_status(addr: SocketAddr) -> (TcpStream, Vec<u8>) {
+    let mut tcp = TcpStream::connect(addr).await.expect("connect");
+    let req = format!(
+        "GET /ws/c HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    tcp.write_all(req.as_bytes()).await.expect("write");
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        tcp.read_exact(&mut byte).await.expect("read head");
+        head.push(byte[0]);
+    }
+    (tcp, head)
+}
+
+#[tokio::test]
+async fn direct_upgrades_are_capped_per_address() {
+    let d = daemon().await;
+    let mut sockets = Vec::new();
+    for _ in 0..direct::MAX_SOCKETS_PER_IP {
+        let (tcp, head) = ws_status(d.addr).await;
+        assert!(head.starts_with(b"HTTP/1.1 101"));
+        sockets.push(tcp);
+    }
+    let (_, head) = ws_status(d.addr).await;
+    assert!(
+        head.starts_with(b"HTTP/1.1 503"),
+        "{}",
+        String::from_utf8_lossy(&head)
+    );
+    drop(sockets.pop());
+    let deadline = tokio::time::Instant::now() + T;
+    loop {
+        let (tcp, head) = ws_status(d.addr).await;
+        if head.starts_with(b"HTTP/1.1 101") {
+            drop(tcp);
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "slot never freed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(sockets);
+    d.ctrl.shutdown().await;
+}
+
 #[tokio::test]
 async fn handshake_rejects_garbage_version_unknown_and_replayed_ch() {
     let d = daemon().await;
@@ -948,6 +994,28 @@ async fn big_body_does_not_hold_back_a_small_request() {
     }
     let snap: Value = serde_json::from_slice(&body).expect("snapshot json");
     assert_eq!(snap["screen_text"].as_str().expect("text").len(), BIG);
+    d.ctrl.shutdown().await;
+}
+
+#[tokio::test]
+async fn refused_streams_are_bounded_and_overflow_closes_the_session() {
+    let d = daemon().await;
+    let dev = pair_ok(&d, MobileRole::Control).await;
+    let mut c = paired_session(&d, &dev).await;
+    let head = json!({"m":"POST","p":"/api/mux/tabs/t1/prompt"}).to_string();
+    let mut id = 1u32;
+    for _ in 0..server::MAX_TRACKED_STREAMS {
+        c.send(kind::REQ, id, head.as_bytes()).await;
+        id += 2;
+    }
+    let refused = c.on_data(id - 2).await;
+    assert_eq!(refused.kind, kind::RES_ERR);
+    c.send(kind::REQ, id, head.as_bytes()).await;
+    assert_eq!(c.closed().await, Some(close::PROTOCOL));
+
+    let mut c = paired_session(&d, &dev).await;
+    c.send(kind::REQ, 1, b"{not json").await;
+    assert_eq!(c.closed().await, Some(close::PROTOCOL));
     d.ctrl.shutdown().await;
 }
 
@@ -1130,7 +1198,15 @@ async fn revoke_all_closes_every_session() {
     let mut ca = paired_session(&d, &a).await;
     let mut cb = paired_session(&d, &b).await;
     assert_eq!(d.ctrl.status().await.devices_active, 2);
+    let open = d.pairing(MobileRole::Control).await;
+    let mut contender = phone_to_confirm(d.addr, &open, "late").await;
     assert_eq!(d.ctrl.revoke_all().await.expect("all"), 2);
+    let st = d.ctrl.pairing_status(&open.id, T, None).await.expect("st");
+    assert_eq!(st.state, "expired");
+    assert_eq!(
+        contender.client.json(kind::DENIED).await,
+        json!({"reason":"denied"})
+    );
     for c in [&mut ca, &mut cb] {
         assert_eq!(c.rec().await.kind, kind::REVOKED);
         assert_eq!(c.closed().await, Some(close::GONE));

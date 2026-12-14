@@ -203,6 +203,10 @@ async fn public_url_wins_and_bad_values_are_rejected_without_saving() {
         "relay.example.net",
         "https://relay.example.net/h/x",
         "https://u@r",
+        "http://relay.example.net",
+        "http://192.168.1.5:8787",
+        "http://127.0.0.1.evil.net",
+        "http://[::1]x",
     ] {
         let err = ctrl
             .update(RemoteConfigDto {
@@ -214,6 +218,16 @@ async fn public_url_wins_and_bad_values_are_rejected_without_saving() {
         assert!(matches!(err, HrnError::Config(_)), "{bad}: {err}");
     }
     assert_eq!(saved.lock().expect("lock").len(), save_count);
+    for ok in [
+        "http://127.0.0.1:8787",
+        "http://localhost",
+        "http://[::1]:9/",
+    ] {
+        assert!(
+            is_loopback_authority(ok.trim_start_matches("http://").trim_end_matches('/')),
+            "{ok}"
+        );
+    }
     assert!(ctrl.status().await.bound.is_some(), "old listener stays up");
     ctrl.shutdown().await;
 }
