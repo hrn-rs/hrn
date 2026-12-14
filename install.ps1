@@ -2,7 +2,7 @@
 #
 #   irm https://raw.githubusercontent.com/hrn-rs/hrn/main/install.ps1 | iex
 #
-# Env: HRN_VERSION (tag such as v0.1.5, default latest), HRN_INSTALL_DIR (default
+# Env: HRN_VERSION (tag such as v0.1.6, default latest), HRN_INSTALL_DIR (default
 # $env:LOCALAPPDATA\hrn\bin), HRN_NO_MODIFY_PATH=1 to leave the User PATH alone.
 # Works on Windows PowerShell 5.1 and PowerShell 7+.
 
