@@ -43,6 +43,14 @@ pub const CAP_PROMPT_QUEUE: &str = "prompt_queue";
 /// devices.
 pub const CAP_REMOTE_PAIRING: &str = "remote_pairing";
 
+/// Capability: phones reach the remote listener through the `pq-e2ee-v1` tunnel on `/ws/c`,
+/// paired through `POST /v1/remote/pairings` and the long-poll confirm.
+pub const CAP_REMOTE_E2EE_V1: &str = "remote_e2ee_v1";
+
+/// Capability: the daemon dials a relay v2 (`hrn-relay` or the Cloudflare Worker) configured
+/// with `relay_url` and `relay_token` in `PUT /v1/remote/config`.
+pub const CAP_REMOTE_RELAY_V2: &str = "remote_relay_v2";
+
 /// Additive feature flags advertised by this daemon build on `/v1/health` and `run.json`.
 pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAP_FILE_DIFF,
@@ -56,6 +64,8 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAP_TYPED_ERRORS,
     CAP_PROMPT_QUEUE,
     CAP_REMOTE_PAIRING,
+    CAP_REMOTE_E2EE_V1,
+    CAP_REMOTE_RELAY_V2,
 ];
 
 /// Owned copy of [`DAEMON_CAPABILITIES`] for wire payloads.

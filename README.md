@@ -28,7 +28,7 @@ Clients: the terminal UI (`hrn`, `hrn mux ...`), [hrn-desk](https://github.com/h
   </tr>
 </table>
 
-On the phone, the daemon's opt-in `[remote]` listener serves a PWA (dark and light, installable from Safari or Chrome). [hrn-mobile](https://github.com/hrn-rs/hrn-mobile) is the native Flutter client for Android and iPhone: it scans the same QR and talks to the same `/api/*` endpoints.
+On the phone, the daemon's opt-in `[remote]` listener serves a PWA (dark and light, installable from Safari or Chrome). [hrn-mobile](https://github.com/hrn-rs/hrn-mobile) is the native Flutter client for Android and iPhone: it scans the same QR. Both reach the computer over the same Wi-Fi, Tailscale, or a relay you run yourself, through one encrypted channel, see [Phone access](#phone-access).
 
 <table>
   <tr>
@@ -174,6 +174,38 @@ hrn tool check --command "cargo test -p hrn-kernel"
 | `[mux.director]`, `[mux.subdirector]` | driver `hrn` | `driver`, `model`, `auto_start` for the orchestrator roles. |
 
 Environment overrides: `HRN_CLAUDE_BIN`, `HRN_CODEX_BIN`, `HRN_AGY_BIN`, `HRN_SHELL_BIN` (driver binaries), `HRN_NO_STATUSLINE=1`, `HRN_APPROVAL_TIMEOUT_SECS` (auto-deny for structured approvals with no client attached, default 900). See [`hrn.example.toml`](hrn.example.toml).
+
+## Phone access
+
+Pair a phone by QR from hrn-desk (**Settings -> Remote**) or with `hrn remote pair`, then confirm it on the computer: both screens show the same 6-digit code. Every connection runs a post-quantum hybrid encrypted channel between the phone and the daemon (X25519 + ML-KEM-768, AES-256-GCM), whichever way it travels:
+
+- **Same Wi-Fi**: the phone connects to the computer directly.
+- **Tailscale**: the same, over your tailnet, from anywhere.
+- **Anywhere**: through a relay you run, either [`hrn-relay`](crates/bins/relay) behind Caddy or the [Cloudflare Worker](relay-worker) on your own account. The relay passes encrypted bytes along and cannot read them. There is no default public relay.
+
+<table>
+  <tr>
+    <td><img src="docs/assets/hrn_remote_desk_confirm.png" alt="hrn-desk asking to allow a phone, with the code to compare"></td>
+    <td><img src="docs/assets/hrn_remote_desk_devices.png" alt="hrn-desk list of paired phones with the route each one used"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Allow a phone after comparing the code</sub></td>
+    <td align="center"><sub>Paired phones, Remove, older-app toggle</sub></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><img src="docs/assets/hrn_remote_desk_relay.png" width="560" alt="hrn-desk relay setup with the hrn-relay commands"><br><sub>Anywhere: point the desk at your relay</sub></td>
+  </tr>
+</table>
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/assets/hrn_remote_pwa_code.png" width="180" alt="Phone PWA showing the pairing code"><br><sub>PWA, pairing code</sub></td>
+    <td align="center"><a href="https://github.com/hrn-rs/hrn-mobile"><img src="docs/assets/hrn_remote_mobile_code.png" width="180" alt="hrn-mobile showing the pairing code"></a><br><sub>hrn-mobile, pairing code</sub></td>
+    <td align="center"><a href="https://github.com/hrn-rs/hrn-mobile"><img src="docs/assets/hrn_remote_mobile_connected.png" width="180" alt="hrn-mobile connected via home Wi-Fi"></a><br><sub>hrn-mobile, via home Wi-Fi</sub></td>
+  </tr>
+</table>
+
+The hrn app is end-to-end through the relay. A PWA loaded from a relay is only as trustworthy as that relay, because the relay serves the page. Phone apps from before this channel are refused on non-loopback listeners unless you allow them. Setup commands for each route and the full security model: [docs/REMOTE_ACCESS.md](docs/REMOTE_ACCESS.md). The API: [docs/DAEMON_HTTP_API.md](docs/DAEMON_HTTP_API.md#phone-remote-admin-token).
 
 ## Standalone harness (`hrn chat`, `hrn exec`)
 

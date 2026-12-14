@@ -431,3 +431,28 @@ async fn daemon_routes_remote_admin_behind_the_admin_token() {
     ctrl.shutdown().await;
     daemon.shutdown().await;
 }
+
+#[test]
+fn legacy_bearer_defaults_on_only_for_loopback_binds() {
+    let with = |bind: &str, legacy: Option<bool>| RemoteConfigDto {
+        bind: bind.to_owned(),
+        legacy_bearer: legacy,
+        ..RemoteConfigDto::default()
+    };
+    for bind in ["loopback", "", "127.0.0.1", "::1"] {
+        assert!(with(bind, None).legacy_bearer_enabled(), "{bind}");
+    }
+    for bind in ["tailscale", "lan", "all", "192.168.1.20", "0.0.0.0"] {
+        assert!(!with(bind, None).legacy_bearer_enabled(), "{bind}");
+    }
+    assert!(with("lan", Some(true)).legacy_bearer_enabled());
+    assert!(!with("loopback", Some(false)).legacy_bearer_enabled());
+}
+
+#[test]
+fn daemon_advertises_e2ee_and_relay_v2() {
+    let caps = crate::protocol::daemon_capabilities();
+    for cap in ["remote_pairing", "remote_e2ee_v1", "remote_relay_v2"] {
+        assert!(caps.iter().any(|c| c == cap), "{cap}");
+    }
+}

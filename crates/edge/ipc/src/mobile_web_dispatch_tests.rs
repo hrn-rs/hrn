@@ -311,6 +311,7 @@ async fn dispatch_serves_a_request_without_a_hyper_request() {
         limiter: PairLimiter::default(),
         shutdown_rx,
         tunnel: None,
+        legacy_bearer: AtomicBool::new(true),
     };
     let control = AuthedDevice {
         device_id: "dev_1".to_owned(),
@@ -408,4 +409,95 @@ async fn bridge_pty_moves_output_and_input_over_channels() {
         None,
         "the bridge drops its sender"
     );
+}
+
+/// Serves `handle`'s routes on a fresh loopback port, but with every request seen as coming
+/// from `peer`.
+async fn front_as_peer(handle: &MobileWebHandle, peer: IpAddr) -> SocketAddr {
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .expect("bind front");
+    let addr = listener.local_addr().expect("addr");
+    let state = Arc::clone(&handle.state);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let st = Arc::clone(&state);
+            tokio::spawn(serve_http1_with_upgrades(stream, move |req| {
+                handle_request(Arc::clone(&st), Some(peer), req)
+            }));
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn legacy_bearer_off_answers_404_to_non_loopback_peers_only() {
+    let mux = RetryMux::new();
+    let handle = MobileWebServer::bind_with_tunnel(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        Arc::new(MuxOnly(Arc::clone(&mux))),
+        Arc::new(PairingStore::new()),
+        None,
+        false,
+    )
+    .await
+    .expect("bind");
+    let code = handle
+        .create_pairing(MobileRole::Control, Duration::from_mins(1))
+        .expect("code");
+    let (status, body) = post(
+        handle.addr(),
+        "/api/pair",
+        None,
+        &format!(r#"{{"code":"{code}"}}"#),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "loopback pairing stays open: {body}"
+    );
+    let token = serde_json::from_str::<PairResponse>(&body)
+        .expect("pair")
+        .token;
+    let tok = Some(token.as_str());
+    let cancel = r#"{"turn_id":"turn-0"}"#;
+
+    let lan = front_as_peer(&handle, IpAddr::from([192, 168, 1, 7])).await;
+    let lan_code = handle
+        .create_pairing(MobileRole::Control, Duration::from_mins(1))
+        .expect("code");
+    let pair_body = format!(r#"{{"code":"{lan_code}"}}"#);
+    assert_eq!(
+        post(lan, "/api/pair", None, &pair_body).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        post(lan, "/api/mux/tabs/t1/cancel", tok, cancel).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        post(lan, "/api/sessions/s1/interrupt", tok, "{}").await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        post(lan, "/api/proxy-session", None, "{}").await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        post(handle.addr(), "/api/mux/tabs/t1/cancel", tok, cancel)
+            .await
+            .0,
+        StatusCode::OK,
+        "loopback bearer stays open"
+    );
+
+    handle.set_legacy_bearer(true);
+    assert_eq!(
+        post(lan, "/api/mux/tabs/t1/cancel", tok, cancel).await.0,
+        StatusCode::OK
+    );
+    let (status, body) = post(lan, "/api/pair", None, &pair_body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    handle.shutdown().await;
 }
