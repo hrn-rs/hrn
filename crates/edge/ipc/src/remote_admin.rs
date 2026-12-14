@@ -100,9 +100,14 @@ impl RemoteConfigDto {
         self.routes.unwrap_or_default()
     }
 
-    /// Whether older bearer apps are allowed.
+    /// Whether older bearer apps are allowed from non-loopback peers. Unset, this is on only for
+    /// a loopback bind.
     pub fn legacy_bearer_enabled(&self) -> bool {
-        self.legacy_bearer.unwrap_or(true)
+        self.legacy_bearer
+            .unwrap_or_else(|| match self.bind.trim() {
+                "loopback" | "" => true,
+                literal => literal.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()),
+            })
     }
 
     fn relay_origin(&self) -> Option<&str> {
@@ -429,6 +434,7 @@ impl RemoteController {
                     Arc::clone(&self.backend),
                     Arc::clone(&self.store),
                     Some(Arc::clone(&self.tunnel)),
+                    config.legacy_bearer_enabled(),
                 )
                 .await
                 .map_err(|e| {
@@ -440,6 +446,7 @@ impl RemoteController {
             }
             if let Some(h) = inner.handle.as_ref() {
                 config.port = h.addr().port();
+                h.set_legacy_bearer(config.legacy_bearer_enabled());
             }
         } else if let Some(old) = inner.handle.take() {
             old.shutdown().await;
@@ -684,6 +691,7 @@ impl RemoteController {
             Arc::clone(&self.backend),
             Arc::clone(&self.store),
             Some(Arc::clone(&self.tunnel)),
+            config.legacy_bearer_enabled(),
         )
         .await?;
         if config.port == 0 {

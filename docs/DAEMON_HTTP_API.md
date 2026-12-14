@@ -67,7 +67,7 @@ Tab and hook tokens are rotated when a tab restarts or switches transport; reque
   "host_key": "SHA256:<hex>",
   "sessions": 0,
   "protocol_version": 1,
-  "capabilities": ["file_diff", "tool_duration", "tool_status", "pty_jsonl_transcript", "artifacts", "tab_events_sse", "context_window", "mux_events_replay", "typed_errors", "prompt_queue"]
+  "capabilities": ["file_diff", "tool_duration", "tool_status", "pty_jsonl_transcript", "artifacts", "tab_events_sse", "context_window", "mux_events_replay", "typed_errors", "prompt_queue", "remote_pairing", "remote_e2ee_v1", "remote_relay_v2"]
 }
 ```
 
@@ -82,10 +82,12 @@ Tab and hook tokens are rotated when a tab restarts or switches transport; reque
 | `pty_jsonl_transcript` | Interactive Claude and AGY PTY tabs also get a `TabEvent` stream, tailed from the CLI's JSONL transcript. |
 | `artifacts` | Large payloads are spilled and served at `GET /v1/mux/tabs/{id}/artifacts/{artifact_id}`. |
 | `context_window` | `llm_call` and `turn_done` carry `context_window` (and `context_used`) when known. |
-
 | `mux_events_replay` | `GET /v1/mux/events` resumes from `after_seq` / `Last-Event-ID` and reports gaps as `event: resync`. |
 | `typed_errors` | Error bodies carry `code`, and statuses follow the table in [Errors](#errors). |
 | `prompt_queue` | A prompt to a busy structured tab waits in `queued_prompts` and can be cancelled or steered, see [Prompt queue](#prompt-queue). |
+| `remote_pairing` | `/v1/remote/*` manages the phone listener, pairing codes and paired devices, see [Phone remote](#phone-remote-admin-token). |
+| `remote_e2ee_v1` | Phones connect through the encrypted tunnel on `/ws/c` and pair with a code confirmed on the computer: `POST /v1/remote/pairings` plus the long-poll and `decide` routes. |
+| `remote_relay_v2` | `PUT /v1/remote/config` accepts `relay_url` and `relay_token`, the daemon keeps a connection to that relay, and `GET /v1/remote` reports it in `relay`. |
 
 `POST /v1/shutdown` (admin) stops the daemon. `hrn mux stop` uses it.
 
@@ -403,12 +405,131 @@ Hook ingestion (hook token), used by `hrn hook-sink`:
 
 ## Phone remote (admin token)
 
-The daemon can bind a second, opt-in listener for the phone PWA (`[remote]` in `config.toml`). These loopback routes manage it; the phone listener itself never serves `/v1/*`.
+The daemon can bind a second, opt-in listener for phones (`[remote]` in `config.toml`). The loopback routes below manage it. The phone listener itself never serves `/v1/*`. How to set it up for each network: [REMOTE_ACCESS.md](REMOTE_ACCESS.md).
 
-- `GET /v1/remote`: status (`config`, `bound`, `candidates`, `devices_active`, `warning`, `error`).
-- `PUT /v1/remote/config` with `{"enabled", "bind", "port", "public_url", "pair_ttl_secs", "default_role"}`: apply and persist; `bind` is `loopback`, `tailscale`, `lan`, `all` or an IP.
-- `POST /v1/remote/pairings` with optional `{"role", "ttl_secs"}`: mint a single-use code; `201` with `url`, `alt_urls`, `deep_link`, `expires_ms`, `role`, `qr`.
-- `GET /v1/remote/devices`, `POST /v1/remote/devices/revoke-all`, `POST /v1/remote/devices/{id}/revoke`.
+### Status and config
+
+`GET /v1/remote`:
+
+```json
+{
+  "config": {
+    "enabled": true, "bind": "tailscale", "port": 48787, "public_url": "",
+    "pair_ttl_secs": 300, "default_role": "control",
+    "routes": {"lan": true, "tailscale": true, "relay": true},
+    "relay_url": "https://relay.example.net"
+  },
+  "bound": "100.101.2.3:48787",
+  "candidates": [{"kind": "loopback", "ip": "127.0.0.1"}, {"kind": "tailscale", "ip": "100.101.2.3"}],
+  "devices_active": 1,
+  "relay": {"url": "https://relay.example.net", "state": "connected"},
+  "legacy_bearer": false
+}
+```
+
+- `relay.state` is `off`, `connecting`, `connected` or `error` (with `relay.error`).
+- `warning` is `phones_need_repair` when the sealed device store could not be read and was set aside (every phone has to pair again), or `plain_http_lan` / `plain_http_public_url` for an unencrypted older-app path.
+- `legacy_bearer` is the value in effect, see [Older phone apps](#older-phone-apps).
+
+`PUT /v1/remote/config` takes the `config` object, applies it (rebinding the listener if needed) and persists it. It answers with the new status.
+
+| Field | Meaning |
+| --- | --- |
+| `enabled` | Bind the listener at all. |
+| `bind` | `loopback`, `tailscale`, `lan`, `all` or a literal IP. |
+| `port` | `0` picks a port on first start, which is then kept. |
+| `public_url` | Optional `https://` base for the older app's QR (Tailscale Serve, a tunnel). |
+| `pair_ttl_secs` | Pairing code lifetime, clamped to 30..3600 s. |
+| `default_role` | `control` or `view`. |
+| `routes` | `{lan, tailscale, relay}` booleans: which routes phones are told about. Omitted keeps the saved value. |
+| `relay_url` | Relay origin, `https://host[:port]` with no path. `""` removes the relay; omitted keeps it. |
+| `relay_token` | Relay operator token. Write-only: stored in the sealed store, never echoed. Omitted keeps it. |
+| `legacy_bearer` | Allow older bearer apps from non-loopback peers. Omitted keeps the saved value. |
+
+### Pairing
+
+`POST /v1/remote/pairings` with optional `{"role": "view|control", "ttl_secs": 300}` (`ttl_s` is accepted too). `201`:
+
+```json
+{
+  "id": "pr_...",
+  "url": "https://relay.example.net/h/<hid>/#<secret>",
+  "alt_urls": ["http://192.168.1.20:48787/#<secret>"],
+  "deep_link": "",
+  "route": "relay",
+  "expires_ms": 1765600300000,
+  "role": "control",
+  "qr": {"size": 41, "modules_b64": "..."}
+}
+```
+
+- `url` is the pair link the QR encodes: the bootstrap route (the first enabled of relay, Tailscale, LAN) plus a fragment holding the single-use secret. The fragment never reaches a server. Treat the whole response as a secret and never log it.
+- `alt_urls` is the same pairing over the other enabled routes, for "Copy link".
+- `qr` is the module grid of `url`, error correction level M, row-major, one bit per module, MSB first.
+- `deep_link` is an `hrn://pair?...` link for older app builds, and is empty unless older apps are allowed.
+- At most 4 pairings are live at once. `409` when the listener is off or no route is enabled.
+
+`GET /v1/remote/pairings/{id}?wait_ms=25000[&seen=<state>]` is a long-poll. It answers as soon as the state differs from `seen` (without `seen`: from the state this route last reported) or the pairing has finished, and after `wait_ms` (at most 60 000) otherwise:
+
+```json
+{"state": "confirm", "request": {"req_id": "rq_...", "label": "iPhone - Safari", "platform": "ios-pwa", "code": "482913"}}
+```
+
+| `state` | Meaning |
+| --- | --- |
+| `waiting` | Nobody has used the code yet. |
+| `confirm` | A phone completed the handshake and shows `request.code`. Show label, role and code, and ask the user to compare. |
+| `granted` | Allowed; `device_id` is the new device. Terminal. |
+| `denied` | Denied on the computer, or no answer within 120 s. Terminal. |
+| `expired` | The code's lifetime ran out. Terminal. |
+| `contested` | A second phone tried the same code while the first was pairing; both are refused and the code is burned. Terminal. |
+| `interrupted` | The phone dropped mid-pairing. The code stays usable until it expires. |
+
+`POST /v1/remote/pairings/{id}/decide` with `{"req_id": "...", "allow": true}` answers `{"state": "granted|denied"}`. A `req_id` that is not the current request gets `409`. There is no way to skip the decision: `hrn remote pair` prompts on its TTY and refuses without one.
+
+`DELETE /v1/remote/pairings/{id}` cancels a pairing and wipes its secret.
+
+### Devices
+
+`GET /v1/remote/devices` lists every paired phone:
+
+```json
+[{"id": "dev_9f2c...", "name": "iPhone", "role": "control", "created_ms": 0, "last_seen_ms": 0,
+  "kind": "e2ee", "state": "active", "last_route": "relay", "platform": "ios-pwa"}]
+```
+
+`kind` is `e2ee` or `legacy`. `state` (`pending|active`), `last_route` (`lan|tailscale|relay`) and `platform` are set for `e2ee` devices; `expires_ms` and `last_ip` for `legacy` ones. A device is `pending` from Allow until its first reconnect with the stored key, and is dropped if that does not happen within 120 s.
+
+- `POST /v1/remote/devices/{id}/revoke` deletes the device, sends `REVOKED` on its open tunnels and closes them. Every later connection attempt from it is refused.
+- `POST /v1/remote/devices/revoke-all` does that for every device and also rotates the relay identity, so old pair links and relay paths stop working. `{"revoked": <n>}`.
+
+### Older phone apps
+
+The listener still serves the older bearer API (`POST /api/pair`, `Authorization: Bearer` on `/api/*` and `/ws/pty/*`, `/api/sessions/*`, `/api/proxy-session`) for app builds without the tunnel. `config.legacy_bearer` decides whether non-loopback peers may use it:
+
+- unset: on for a loopback bind (`loopback` or a `127.0.0.0/8` / `::1` address), off for every other bind;
+- `false`: those routes answer `404` to every non-loopback peer, so there is no bearer token left to sniff on the network;
+- `true`: older apps keep working, at the older plane's security level.
+
+Loopback peers (a local reverse proxy, `tailscale serve`, tests) always get the older API. The PWA shell, `manifest.json`, `sw.js`, icons and `/ws/c` are served either way.
+
+### Tunnel (`/ws/c`)
+
+Phones running the current app or PWA talk only to `GET /ws/c`, a WebSocket on the phone listener (and the same bytes through a relay, below). All protocol frames are binary; the text frames `"ping"` and `"pong"` are keepalives, answered by the listener itself.
+
+1. **Handshake** (`pq-e2ee-v1`, one round trip): ClientHello (1235 B) -> ServerHello (1153 B) -> ClientFinished (33 B). X25519 and ML-KEM-768 ephemeral keys, authenticated by the device key (paired) or by the QR secret (pairing), HKDF-SHA256 key schedule. A ClientHello whose tag matches no device is refused before any key work.
+2. **Records**: AES-256-GCM with implicit counters, each `kind(1) ‖ stream(u32) ‖ payload`, at most 64 KiB. A dropped, replayed or reordered record breaks the session and the phone reconnects.
+3. **Pairing mode** runs `SESSION`, `HELLO`, `PAIR_NONCE`, `PAIR_REVEAL`, `PAIR_STATE` on stream 0. Phone and computer then show the same 6-digit code, derived after the phone committed to its nonce, so a man in the middle cannot choose it. Allow sends `GRANT` with a fresh 32-byte device key; the phone reconnects in paired mode to prove it stored the key.
+4. **Paired mode**: the host sends `SESSION` (`host_uuid`, `host_name`, `dev_id`, `role`, `build`, `api`, `pwa`, `max_streams` 16, `window` 262144) and `ROUTES` (the route book: LAN, Tailscale and relay WebSocket URLs). Then every phone API call travels as a stream: `REQ` `{"m":"POST","p":"/api/mux/tabs/t3/prompt","h":{...}}`, `REQ_BODY`, `REQ_END` -> `RES_HEAD` `{"s":202,"h":{...}}`, `RES_DATA`, `RES_END`. Requests reach the same router as the HTTP listener, so routes, bodies and statuses are those of the phone API. A PTY is `REQ {"m":"GET","p":"/ws/pty/<pane>","up":"pty"}` followed by `op ‖ data` records.
+5. **Limits**: 16 concurrent streams, 256 KiB of credit per stream and direction (`WINDOW` records return it), 8 MiB request bodies. Streaming responses are batched to at most 20 records per second per stream. Over the tunnel, `prompt` must carry `client_msg_id` and `cancel` must carry `turn_id`, because the client retries them after a reconnect.
+
+`RES_ERR` codes: `bad_request`, `forbidden` (view role), `not_found`, `too_large`, `too_many_streams`, `cancelled`, `internal`. `CLOSE` codes: `SHUTDOWN`, `ROTATE`, `PROTOCOL`, `REC_AUTH`, `IDLE`, `REVOKED`, `PAIR_FAIL`.
+
+The wire format lives in [`crates/edge/e2ee`](../crates/edge/e2ee) (test vectors in `tests/vectors/pq-e2ee-v1.json`), the server in [`crates/edge/ipc/src/tunnel`](../crates/edge/ipc/src/tunnel).
+
+### Relay
+
+With `relay_url` and `relay_token` set, the daemon keeps one control WebSocket to `<relay>/h/<hid>/ws/host`. `hid` is derived from a per-daemon secret and the relay origin, and carries a MAC under the operator token, so the relay can refuse random paths without keeping any state. When a phone connects to `<relay>/h/<hid>/ws/c`, the relay hands its ClientHello to the daemon, the daemon either refuses it or dials a dedicated pipe socket, and from then on the relay forwards bytes 1:1. It never holds keys and never parses records. The relay also serves the daemon's own PWA at `/h/<hid>/`, uploaded by hash. Both relays (`hrn-relay` and [`relay-worker/`](../relay-worker)) speak the same protocol.
 
 ## Native sessions
 

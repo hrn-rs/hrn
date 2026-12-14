@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -384,6 +385,7 @@ pub(crate) struct ServerState {
     limiter: PairLimiter,
     shutdown_rx: watch::Receiver<bool>,
     tunnel: Option<Arc<TunnelHost>>,
+    legacy_bearer: AtomicBool,
 }
 
 impl ServerState {
@@ -394,6 +396,12 @@ impl ServerState {
 
     pub(crate) fn backend_mux(&self) -> Option<Arc<dyn MuxBackend>> {
         self.backend.mux_backend()
+    }
+
+    /// The legacy bearer plane is closed to this peer: `legacy_bearer` is off and the peer is not
+    /// loopback (a Unix socket peer counts as local).
+    fn legacy_closed(&self, peer: Option<IpAddr>) -> bool {
+        !self.legacy_bearer.load(Ordering::Relaxed) && peer.is_some_and(|ip| !ip.is_loopback())
     }
 
     fn e2ee_device(&self, device_id: &str) -> Option<crate::remote_e2ee::store::DeviceRecord> {
@@ -469,6 +477,12 @@ impl MobileWebHandle {
         self.state.store.rename_device(id, name)
     }
 
+    /// Open (`true`) or close the legacy bearer plane (`/api/pair`, bearer routes) to
+    /// non-loopback peers. Loopback peers always keep it.
+    pub fn set_legacy_bearer(&self, on: bool) {
+        self.state.legacy_bearer.store(on, Ordering::Relaxed);
+    }
+
     /// Trigger graceful shutdown and wait for the accept loop to exit.
     pub async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
@@ -512,15 +526,17 @@ impl MobileWebServer {
         backend: Arc<dyn MobileWebBackend>,
         store: Arc<PairingStore>,
     ) -> Result<MobileWebHandle> {
-        Self::bind_with_tunnel(listen_addr, backend, store, None).await
+        Self::bind_with_tunnel(listen_addr, backend, store, None, true).await
     }
 
     /// Like [`Self::bind_with_store`], also serving the `pq-e2ee-v1` tunnel on `/ws/c`.
+    /// `legacy_bearer` is the initial [`MobileWebHandle::set_legacy_bearer`].
     pub async fn bind_with_tunnel(
         listen_addr: SocketAddr,
         backend: Arc<dyn MobileWebBackend>,
         store: Arc<PairingStore>,
         tunnel: Option<Arc<TunnelHost>>,
+        legacy_bearer: bool,
     ) -> Result<MobileWebHandle> {
         let listener = TcpListener::bind(listen_addr).await?;
         let addr = listener.local_addr()?;
@@ -530,6 +546,7 @@ impl MobileWebServer {
             backend,
             (store, tunnel),
             None,
+            legacy_bearer,
         ))
     }
 
@@ -561,6 +578,7 @@ impl MobileWebServer {
             backend,
             (store, None),
             proxy_user,
+            true,
         ))
     }
 
@@ -570,6 +588,7 @@ impl MobileWebServer {
         backend: Arc<dyn MobileWebBackend>,
         (store, tunnel): (Arc<PairingStore>, Option<Arc<TunnelHost>>),
         proxy_user: Option<TrustedProxyUser>,
+        legacy_bearer: bool,
     ) -> MobileWebHandle {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let state = Arc::new(ServerState {
@@ -579,6 +598,7 @@ impl MobileWebServer {
             limiter: PairLimiter::default(),
             shutdown_rx: shutdown_rx.clone(),
             tunnel,
+            legacy_bearer: AtomicBool::new(legacy_bearer),
         });
         if let Some(t) = &state.tunnel {
             t.attach_server(&state);
@@ -682,6 +702,7 @@ async fn handle_request(
             Some(t) => crate::tunnel::direct::upgrade(Arc::clone(t), peer, req),
             None => json_error(PROFILE, StatusCode::NOT_FOUND, "not found"),
         },
+        _ if state.legacy_closed(peer) => json_error(PROFILE, StatusCode::NOT_FOUND, "not found"),
         (&Method::POST, ["api", "pair"]) => handle_pair(&state, peer, req).await,
         (&Method::POST, ["api", "proxy-session"]) => handle_proxy_session(&state, &req),
         _ => route_authenticated(&state, peer, &method, segs.as_slice(), req).await,
