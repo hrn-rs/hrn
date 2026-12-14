@@ -140,3 +140,21 @@ jobs:
 
       - name: Worker tests (vitest-pool-workers)
         run: npx vitest run
+
+  pwa-kat:
+    name: PWA crypto KAT
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Node KAT (V1-V5, V7) and tunnel client tests
+        run: node --test crates/edge/ipc/data/pwa/kat.test.mjs

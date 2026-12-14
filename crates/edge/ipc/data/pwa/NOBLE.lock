@@ -1,0 +1,25 @@
+# Vendored noble build used by the phone PWA (pq-e2ee-v1). Checked by crates/edge/ipc/tests/noble_lock.rs.
+#
+# Rebuild (Node 22+, any OS; esbuild output is byte-identical across platforms):
+#   mkdir noble-build && cd noble-build
+#   npm init -y
+#   npm install --save-exact --ignore-scripts @noble/post-quantum@0.8.0 @noble/curves@2.5.0 @noble/hashes@2.5.0 @noble/ciphers@2.5.0 esbuild@0.28.2
+#   write entry.js with the five `entry` lines below, one per line
+#   npx esbuild entry.js --bundle --minify --format=iife --global-name=noble --target=es2020 --legal-comments=none --charset=ascii '--banner:js=/*! noble-post-quantum, noble-curves, noble-hashes, noble-ciphers - MIT License (c) Paul Miller (paulmillr.com) */' --outfile=noble.min.js
+#   sha256sum noble.min.js   # must equal `sha256` below
+
+file noble.min.js
+sha256 f09756ef39d7fa355a67260afb304eb7437bd7c5669ff85c887d9e5ee83d47c0
+bytes 75249
+
+package @noble/post-quantum 0.8.0 sha512-9ce7fJde2iItyW7zUS4GH3d3xhOshmLs9+a7Lv1nKyNELuLs0ylq9+wT6ASuERGjac0wH0MqaNlMcCAJRDYAtw==
+package @noble/curves 2.5.0 sha512-5PmvPl+TYtKIANX9oGbLxmwjRI2LDwO4jtu5KdHZxm+jVKpRcs8BGlBj3kZjIPkYnVMyEzEzdSXHtsuhcMuidQ==
+package @noble/hashes 2.5.0 sha512-SJV8dKyHXdSX3YveupF9LGoP5fzCZVsB0uC9m30zc0b3/K6yElQq4VKAaCnw06yr2/sznoE7FrBBFRVtiUi7nA==
+package @noble/ciphers 2.5.0 sha512-8GB6VZwFrAex77/Mu3UBHhoTKxod8lc0yXxoGyhhyp9uXDLBVE4LoIQCJyOcQInmU7s7GcT0jqa3Vm7aTu7Xww==
+package esbuild 0.28.2 sha512-HKVLS8dvII+xoKW9kmqxbRKrnWEXfJJr/FZhhJmiqIB0e053QNYFqOBouTMO/k5sID4MvCiUCvv8b9M4h32wIA==
+
+entry export { ml_kem768 } from '@noble/post-quantum/ml-kem.js';
+entry export { x25519 } from '@noble/curves/ed25519.js';
+entry export { sha256 } from '@noble/hashes/sha2.js';
+entry export { hmac } from '@noble/hashes/hmac.js';
+entry export { gcm } from '@noble/ciphers/aes.js';
