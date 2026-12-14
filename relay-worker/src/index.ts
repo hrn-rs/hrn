@@ -2,9 +2,10 @@
 
 import {
   CONN_ID_B64_LEN,
+  clientKey,
+  clientLabel,
   ctEqual,
   hex,
-  ipBytes,
   localKey,
   peerId,
   relayKeyMatches,
@@ -50,6 +51,72 @@ function text(status: number, body: string): Response {
 
 const notFound = () => text(404, "not found");
 
+const PWA_POINTER_TTL_S = 10;
+const PWA_BODY_TTL_S = 86_400;
+// Same origin as the request: the Cache API ignores keys outside the zone. No route answers these paths.
+const cacheUrl = (req: Request, hid: string, part: string) => `${new URL(req.url).origin}/h/${hid}/.pwa/${part}`;
+
+function clientIp(req: Request): string {
+  return req.headers.get("cf-connecting-ip") ?? "127.0.0.1";
+}
+
+async function limited(env: Env, key: string): Promise<boolean> {
+  if (!env.RL) return false;
+  const { success } = await env.RL.limit({ key });
+  return !success;
+}
+
+function pwaPage(req: Request, sha: string, csp: string, gz: ArrayBuffer): Response {
+  const etag = `"${sha}"`;
+  const fresh = req.headers.get("if-none-match") === etag;
+  const body = fresh || req.method === "HEAD" ? null : gz;
+  return new Response(body, {
+    status: fresh ? 304 : 200,
+    encodeBody: "manual",
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "content-encoding": "gzip",
+      "content-security-policy": csp,
+      vary: "Accept-Encoding",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      etag,
+    },
+  });
+}
+
+// caches.default is per colo: a pointer hid -> sha with a short TTL, and the immutable body under hid + sha.
+async function servePwa(req: Request, env: Env, hid: string, ctx?: ExecutionContext): Promise<Response> {
+  const cache = caches.default;
+  const ptr = await cache.match(cacheUrl(req, hid, "current"));
+  if (ptr) {
+    const hit = await cache.match(cacheUrl(req, hid, await ptr.text()));
+    if (hit) {
+      const sha = hit.headers.get("x-pwa-sha") ?? "";
+      return pwaPage(req, sha, hit.headers.get("x-pwa-csp") ?? "", await hit.arrayBuffer());
+    }
+  }
+  const res = await toRoom(env, hid, new Request(req.url), "/pwa");
+  const sha = res.headers.get("x-pwa-sha");
+  if (res.status !== 200 || !sha) return res;
+  const csp = res.headers.get("x-pwa-csp") ?? "";
+  const gz = await res.arrayBuffer();
+  const meta = { "x-pwa-sha": sha, "x-pwa-csp": csp, "content-type": "application/octet-stream" };
+  const store = Promise.all([
+    cache.put(
+      cacheUrl(req, hid, sha),
+      new Response(gz, { headers: { ...meta, "cache-control": `public, max-age=${PWA_BODY_TTL_S}` } }),
+    ),
+    cache.put(
+      cacheUrl(req, hid, "current"),
+      new Response(sha, { headers: { "cache-control": `public, max-age=${PWA_POINTER_TTL_S}` } }),
+    ),
+  ]);
+  if (ctx) ctx.waitUntil(store);
+  else await store;
+  return pwaPage(req, sha, csp, gz);
+}
+
 async function ownerAuth(req: Request, token: string, id: Uint8Array): Promise<boolean> {
   const auth = enc.encode(req.headers.get("authorization") ?? "");
   const tokenOk = ctEqual(auth, enc.encode(`Bearer ${token}`));
@@ -64,7 +131,7 @@ function toRoom(env: Env, hid: string, req: Request, path: string): Promise<Resp
 }
 
 export default {
-  async fetch(req: Request, env: Env): Promise<Response> {
+  async fetch(req: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(req.url);
     const token = env.HRN_RELAY_TOKEN;
     if (url.pathname === "/healthz") {
@@ -82,7 +149,10 @@ export default {
       return new Response(null, { status: 301, headers: { location: `/h/${hid}/` } });
     }
     const route = rest.join("/");
-    if (route === "" || route === "index.html") return toRoom(env, hid, req, "/pwa");
+    if (route === "" || route === "index.html") {
+      if (await limited(env, `pwa:${clientLabel(clientIp(req))}`)) return text(429, "rate limited");
+      return servePwa(req, env, hid, ctx);
+    }
     if (route === "manifest.json") {
       return new Response(MANIFEST_JSON, {
         headers: {
@@ -113,12 +183,9 @@ export default {
       return toRoom(env, hid, req, isHost ? "/host" : `/pipe/${rest[2]}`);
     }
 
-    const ip = req.headers.get("cf-connecting-ip") ?? "127.0.0.1";
-    if (env.RL) {
-      const { success } = await env.RL.limit({ key: ip });
-      if (!success) return text(429, "rate limited");
-    }
-    const peer = await peerId(await localKey(token), ipBytes(ip));
+    const ip = clientIp(req);
+    if (await limited(env, clientLabel(ip))) return text(429, "rate limited");
+    const peer = await peerId(await localKey(token), clientKey(ip));
     return toRoom(env, hid, req, `/phone/${hex(peer)}`);
   },
 } satisfies ExportedHandler<Env>;

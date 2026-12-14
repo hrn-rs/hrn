@@ -1,4 +1,4 @@
-import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
+import { env, evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import type { Env } from "../src/index";
 import { encodePwaPut, encodeReject, hex, ipBytes, localKey, peerId, sha256, unb64url } from "../src/proto";
@@ -16,6 +16,7 @@ import {
   phone,
   pipe,
   type RoomId,
+  type Sock,
   TOKEN,
   upgrade,
 } from "./helpers";
@@ -208,13 +209,23 @@ describe("limits", () => {
     expect(await late.closeCode()).toBe(4429);
   });
 
-  it("allows 8 concurrent phone sockets per IP, then HTTP 429", async () => {
+  it("allows 8 concurrent phone sockets per IPv6 /64, then HTTP 429", async () => {
     const room = await newRoom();
-    for (let i = 0; i < 8; i++) await phone(room, "2001:db8::7");
-    const res = await upgrade(`/h/${room.hid}/ws/c`, { "cf-connecting-ip": "2001:db8::7" });
-    expect(res.status).toBe(429);
-    await phone(room, "2001:db8::8");
+    for (let i = 0; i < 8; i++) await phone(room, `2001:db8::${i + 1}`);
+    for (const ip of ["2001:db8::7", "2001:db8::ffff:1", "2001:db8:0:0:8000::1"]) {
+      const res = await upgrade(`/h/${room.hid}/ws/c`, { "cf-connecting-ip": ip });
+      expect(res.status, ip).toBe(429);
+    }
+    await phone(room, "2001:db8:0:1::8");
   });
+
+  it("caps open phone sockets per room at bridged + pending + waiting + 16, then HTTP 429", async () => {
+    const room = await newRoom();
+    const total = 64 + 8 + 16 + 16;
+    for (let i = 0; i < total; i++) await phone(room, `10.1.${i >> 8}.${i & 255}`);
+    const res = await upgrade(`/h/${room.hid}/ws/c`, { "cf-connecting-ip": "10.2.0.1" });
+    expect(res.status).toBe(429);
+  }, 30_000);
 
   it("caps bridged pairs at 64", async () => {
     const room = await newRoom();
@@ -322,16 +333,18 @@ describe("PWA upload and serving", () => {
 });
 
 describe("hibernation safety", () => {
-  it("keeps no instance state, no alarm and no timers", async () => {
+  it("keeps no instance state but strikes, no alarm while idle and no timers", async () => {
     const room = await newRoom();
-    await phone(room);
+    const p = await phone(room);
+    p.send(CH);
+    expect(await p.nextBytes()).toEqual(Uint8Array.of(0xf1));
     await runInDurableObject(stub(room), async (instance: Room, state) => {
       const own = Object.getOwnPropertyNames(instance).filter((k) => !["ctx", "env"].includes(k));
-      expect(own).toEqual([]);
+      expect(own).toEqual(["strikes"]);
       expect(await state.storage.getAlarm()).toBeNull();
     });
     const src = (await import("../src/room.ts?raw")).default;
-    expect(src).not.toMatch(/setTimeout|setInterval|setAlarm|new Map|new Set|static /);
+    expect(src).not.toMatch(/setTimeout|setInterval|new Set|static /);
   });
 
   it("survives eviction between every step of admission and bridging", async () => {
@@ -367,4 +380,114 @@ describe("hibernation safety", () => {
     p.ws.close(1000);
     expect(await pp.closeCode()).toBe(1000);
   });
+});
+
+async function alarmAt(room: RoomId): Promise<number | null> {
+  return runInDurableObject(stub(room), (_r, state) => state.storage.getAlarm());
+}
+
+/** Moves every phone attachment's `ts` back by `ms`, as if that much time had passed. */
+async function age(room: RoomId, ms: number): Promise<void> {
+  await runInDurableObject(stub(room), (_r, state) => {
+    for (const ws of state.getWebSockets("c")) {
+      const a = ws.deserializeAttachment() as { ts: number };
+      ws.serializeAttachment({ ...a, ts: a.ts - ms });
+    }
+  });
+}
+
+describe("stale socket cleanup alarm", () => {
+  it("arms one alarm for an open phone and clears it once the phone is waiting", async () => {
+    const room = await newRoom();
+    const p = await phone(room);
+    const at = await alarmAt(room);
+    expect(at).not.toBeNull();
+    expect(at! - Date.now()).toBeLessThanOrEqual(5_000);
+    const q = await phone(room, "198.51.100.9");
+    expect(await alarmAt(room)).toBe(at);
+    p.send(CH);
+    expect(await p.nextBytes()).toEqual(Uint8Array.of(0xf1));
+    expect(await alarmAt(room)).not.toBeNull();
+    q.send(CH);
+    expect(await q.nextBytes()).toEqual(Uint8Array.of(0xf1));
+    expect(await alarmAt(room)).toBeNull();
+  });
+
+  it("closes open and pending phones past their deadline with 4408, then disarms", async () => {
+    const room = await newRoom();
+    const h = await host(room);
+    const bridged = await phone(room, "192.0.2.1");
+    const pp = await bridge(room, bridged, h.sock);
+    const silent = await phone(room, "192.0.2.2");
+    const pending = await phone(room, "192.0.2.3");
+    await admit(pending, h.sock);
+    expect(await alarmAt(room)).not.toBeNull();
+
+    await age(room, 60_000);
+    expect(await runDurableObjectAlarm(stub(room))).toBe(true);
+    expect(await silent.closeCode()).toBe(4408);
+    expect(await pending.closeCode()).toBe(4408);
+    expect(bridged.isClosed).toBe(false);
+    pp.send(Uint8Array.of(7));
+    expect(await bridged.nextBytes()).toEqual(Uint8Array.of(7));
+    expect(await alarmAt(room)).toBeNull();
+  });
+
+  it("leaves fresh phones alone and re-arms for them", async () => {
+    const room = await newRoom();
+    const p = await phone(room);
+    expect(await runDurableObjectAlarm(stub(room))).toBe(true);
+    expect(p.isClosed).toBe(false);
+    expect(await alarmAt(room)).not.toBeNull();
+  });
+
+  it("disarms once the last pending phone is bridged", async () => {
+    const room = await newRoom();
+    const h = await host(room);
+    await bridge(room, await phone(room), h.sock);
+    expect(await alarmAt(room)).toBeNull();
+  });
+});
+
+describe("reject strikes", () => {
+  async function rejectFrom(room: RoomId, h: Sock, ip: string, reason: number): Promise<void> {
+    const p = await phone(room, ip);
+    const { cid } = await admit(p, h);
+    h.send(encodeReject({ connId: unb64url(cid)!, reason }));
+    await p.closeCode();
+  }
+
+  it("bans a peer for 10 minutes after 5 rejected CHs in a minute", async () => {
+    const room = await newRoom();
+    const h = await host(room);
+    for (let i = 0; i < 4; i++) await rejectFrom(room, h.sock, "203.0.113.50", 1);
+    await phone(room, "203.0.113.50");
+    await rejectFrom(room, h.sock, "203.0.113.50", 2);
+    const res = await upgrade(`/h/${room.hid}/ws/c`, { "cf-connecting-ip": "203.0.113.50" });
+    expect(res.status).toBe(429);
+    await phone(room, "203.0.113.51");
+
+    await runInDurableObject(stub(room), (instance: Room) => {
+      const strikes = (instance as unknown as { strikes: Map<string, { until: number }> }).strikes;
+      const [s] = [...strikes.values()];
+      expect(s.until - Date.now()).toBeGreaterThan(590_000);
+      s.until = Date.now() - 1;
+    });
+    await phone(room, "203.0.113.50");
+  }, 20_000);
+
+  it("bans the whole IPv6 /64", async () => {
+    const room = await newRoom();
+    const h = await host(room);
+    for (let i = 0; i < 5; i++) await rejectFrom(room, h.sock, `2001:db8:5::${i + 1}`, 1);
+    const res = await upgrade(`/h/${room.hid}/ws/c`, { "cf-connecting-ip": "2001:db8:5::99" });
+    expect(res.status).toBe(429);
+  }, 20_000);
+
+  it("does not count BUSY or DUPLICATE", async () => {
+    const room = await newRoom();
+    const h = await host(room);
+    for (let i = 0; i < 6; i++) await rejectFrom(room, h.sock, "203.0.113.60", i % 2 ? 3 : 5);
+    await phone(room, "203.0.113.60");
+  }, 20_000);
 });

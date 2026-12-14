@@ -23,11 +23,13 @@ Check it with `curl https://hrn-relay.<account>.workers.dev/healthz`, which answ
 
 ### Optional: per-IP rate limit
 
-Uncomment the `[[ratelimits]]` block in `wrangler.toml` to cap phone connections at 20 per minute per IP. It needs Wrangler 4.36 or later, and Cloudflare does not say whether the Free plan includes it: if `npm run deploy` refuses the binding, leave it commented. The per-room limits below apply either way.
+Uncomment the `[[ratelimits]]` block in `wrangler.toml` to cap phone connections, and separately page loads, at 20 per minute per IP (IPv6 per /64). It needs Wrangler 4.36 or later, and Cloudflare does not say whether the Free plan includes it: if `npm run deploy` refuses the binding, leave it commented. The per-room limits below apply either way.
 
 ## What it costs
 
-Nothing runs while nobody uses it. The phone's text `"ping"` is answered by the platform's auto-response and the daemon uses protocol pings, so neither wakes the Durable Object. There are no alarms and no timers. An open phone with the computer off sits in `waiting` and costs nothing.
+Nothing runs while nobody uses it. The phone's text `"ping"` is answered by the platform's auto-response and the daemon uses protocol pings, so neither wakes the Durable Object. There are no timers, and an idle room has no alarm: one cleanup alarm exists only while a phone sits in `open` (5 s to send its CH) or `pending` (10 s for the computer to answer), and it is gone once none does. An open phone with the computer off sits in `waiting` and costs nothing.
+
+On a custom domain the page at `/h/<hid>/` is cached per data center (the body by its hash, the pointer to the current hash for 10 s), so repeated page loads do not reach the Durable Object. `workers.dev` has no cache, so there every page load is one Durable Object request.
 
 Streaming bills per message (20 incoming messages count as one request). The daemon batches response data into at most 20 records per second per stream, so 8 hours of continuous agent output use about 28 800 of the Free plan's 100 000 daily Durable Object requests.
 
@@ -46,7 +48,7 @@ One risk is not covered by any of this: Cloudflare bills Worker requests even wh
 
 A `<hid>` whose MAC does not verify against the token gets 404 from the Worker itself, so random paths never reach a Durable Object.
 
-Per room: 16 waiting phones, 8 pending (the oldest is closed with 4429), 64 bridged pairs, 8 sockets per IP, 65 600-byte frames on phone and pipe sockets, 512 KiB on the control socket.
+Per room: 16 waiting phones, 8 pending (the oldest is closed with 4429), 64 bridged pairs, 104 phone sockets in all, 8 sockets per IP (IPv6 per /64), a 10-minute ban after 5 rejected handshakes in a minute from one IP, 65 600-byte frames on phone and pipe sockets, 512 KiB on the control socket.
 
 ## Develop
 
