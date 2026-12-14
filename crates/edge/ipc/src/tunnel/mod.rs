@@ -4,6 +4,7 @@
 pub mod direct;
 pub mod flow;
 pub mod pipe;
+pub mod relay_client;
 pub mod routes;
 pub mod server;
 
