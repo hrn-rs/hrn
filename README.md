@@ -53,7 +53,7 @@ curl -fsSL https://raw.githubusercontent.com/hrn-rs/hrn/main/install.sh | sh
 irm https://raw.githubusercontent.com/hrn-rs/hrn/main/install.ps1 | iex
 ```
 
-The scripts install `hrn` and `hrn-ast` after checking the archive against the release's `SHA256SUMS.txt`: to `~/.local/bin` on Linux/macOS, and to `%LOCALAPPDATA%\hrn\bin` on Windows (added to the User PATH if missing). `HRN_VERSION=v0.1.3` pins a release, `HRN_INSTALL_DIR` changes the target, `HRN_NO_MODIFY_PATH=1` leaves the Windows PATH alone. Later, `hrn update` replaces both binaries in place from the latest release. Other platforms: [build from source](#install). Asset layout: [docs/RELEASES.md](docs/RELEASES.md).
+The scripts install `hrn` and `hrn-ast` after checking the archive against the release's `SHA256SUMS.txt`: to `~/.local/bin` on Linux/macOS, and to `%LOCALAPPDATA%\hrn\bin` on Windows (added to the User PATH if missing). `HRN_VERSION=v0.1.4` pins a release, `HRN_INSTALL_DIR` changes the target, `HRN_NO_MODIFY_PATH=1` leaves the Windows PATH alone. Later, `hrn update` replaces both binaries in place from the latest release. Other platforms: [build from source](#install). Asset layout: [docs/RELEASES.md](docs/RELEASES.md).
 
 Or through a package manager, [Homebrew](https://github.com/hrn-rs/homebrew-tap) on macOS/Linux and [Scoop](https://github.com/hrn-rs/scoop-bucket) on Windows:
 
@@ -238,7 +238,7 @@ From source. Needs Rust 1.97 or newer (edition 2024). Optional, depending on wha
 
 ```bash
 # From GitHub
-cargo install --git https://github.com/hrn-rs/hrn --tag v0.1.3 --locked hrn
+cargo install --git https://github.com/hrn-rs/hrn --tag v0.1.4 --locked hrn
 
 # From a clone
 git clone https://github.com/hrn-rs/hrn && cd hrn
