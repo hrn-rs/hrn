@@ -1,15 +1,20 @@
-//! Daemon-owned phone remote access: the opt-in `[remote]` listener lifecycle, pairing codes
-//! rendered as QR matrices, and the loopback `/v1/remote/*` admin routes hrn-desk drives.
+//! Daemon-owned phone remote access: the opt-in `[remote]` listener lifecycle, `pq-e2ee-v1`
+//! pairings with the desk confirm (3.4), and the loopback `/v1/remote/*` admin routes hrn-desk
+//! and `hrn remote pair` drive (4.6).
 
 use crate::http_util::{HeaderProfile, RespBody, err_to_response, json_error, json_ok, read_json};
 use crate::mobile_web::{MobileWebBackend, MobileWebHandle, MobileWebServer};
-use crate::mobile_web_auth::{
-    DeviceInfo, MobileRole, PairingStore, discover_lan_addrs, is_tailscale_ip,
-};
+use crate::mobile_web_auth::{MobileRole, PairingStore, discover_lan_addrs, is_tailscale_ip};
 use crate::protocol::OkResponse;
-use crate::qr::QrMatrix;
+use crate::qr::{EcLevel, QrMatrix};
+use crate::remote_e2ee::devices::{DeviceRegistry, parse_role};
+use crate::remote_e2ee::pairing::{PairingBook, PairingStatusDto};
+use crate::remote_e2ee::store::RelayRecord;
+use crate::tunnel::routes::{self, KIND_LAN, KIND_RELAY, RouteToggles};
+use crate::tunnel::{HostInfo, TunnelHost};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
+use hrn_edge_e2ee::{pairing as e2ee_pairing, relay_id};
 use hrn_kernel::{HrnError, Result};
 use http::{Method, Request, Response, StatusCode};
 use hyper::body::Incoming;
@@ -21,6 +26,8 @@ use std::time::Duration;
 
 const PROFILE: HeaderProfile = HeaderProfile::Loopback;
 const MAX_PAIR_TTL_SECS: u64 = 3600;
+const MAX_WAIT_MS: u64 = 60_000;
+const DECIDE_SETTLE: Duration = Duration::from_secs(5);
 
 /// `[remote]` configuration exchanged over `GET /v1/remote` and `PUT /v1/remote/config`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +50,18 @@ pub struct RemoteConfigDto {
     /// Role granted to newly paired phones.
     #[serde(default = "default_role")]
     pub default_role: MobileRole,
+    /// Route kinds offered to phones; `None` in a PUT keeps the saved value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routes: Option<RouteToggles>,
+    /// Relay origin (`https://relay.example.net`); empty clears it, `None` keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    /// Relay operator token. Write-only: stored sealed, never echoed.
+    #[serde(default, skip_serializing)]
+    pub relay_token: Option<String>,
+    /// Older bearer phone apps allowed; `None` keeps the saved value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_bearer: Option<bool>,
 }
 
 fn default_bind() -> String {
@@ -66,8 +85,40 @@ impl Default for RemoteConfigDto {
             public_url: String::new(),
             pair_ttl_secs: default_pair_ttl_secs(),
             default_role: default_role(),
+            routes: None,
+            relay_url: None,
+            relay_token: None,
+            legacy_bearer: None,
         }
     }
+}
+
+impl RemoteConfigDto {
+    /// Route toggles in effect.
+    pub fn route_toggles(&self) -> RouteToggles {
+        self.routes.unwrap_or_default()
+    }
+
+    /// Whether older bearer apps are allowed.
+    pub fn legacy_bearer_enabled(&self) -> bool {
+        self.legacy_bearer.unwrap_or(true)
+    }
+
+    fn relay_origin(&self) -> Option<&str> {
+        self.relay_url.as_deref().filter(|u| !u.is_empty())
+    }
+}
+
+/// `relay` in `GET /v1/remote`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayStatusDto {
+    /// Relay origin; `null` when no relay is configured.
+    pub url: Option<String>,
+    /// `off|connecting|connected|error`.
+    pub state: String,
+    /// Why the relay is not connected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// One address the listener could bind to.
@@ -97,6 +148,12 @@ pub struct RemoteStatusDto {
     /// Why the listener is not running although enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Relay state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayStatusDto>,
+    /// Whether older bearer phone apps are allowed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_bearer: Option<bool>,
 }
 
 /// Body of `POST /v1/remote/pairings`.
@@ -105,9 +162,57 @@ pub struct CreatePairingRequest {
     /// Role for the phone; defaults to `config.default_role`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<MobileRole>,
-    /// Code lifetime; defaults to `config.pair_ttl_secs`, capped at one hour.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// QR lifetime; defaults to `config.pair_ttl_secs`, clamped to 30 s..1 h.
+    #[serde(default, alias = "ttl_s", skip_serializing_if = "Option::is_none")]
     pub ttl_secs: Option<u64>,
+}
+
+/// Body of `POST /v1/remote/pairings/{id}/decide`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecidePairingRequest {
+    /// The request being decided (`request.req_id` from the long-poll).
+    pub req_id: String,
+    /// Allow (`true`) or Deny.
+    pub allow: bool,
+}
+
+/// Response of `POST /v1/remote/pairings/{id}/decide`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecidePairingResponse {
+    /// State after the decision.
+    pub state: String,
+}
+
+/// One paired phone in `GET /v1/remote/devices`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteDeviceDto {
+    /// Device id.
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    /// Role.
+    pub role: MobileRole,
+    /// Pairing time, Unix ms.
+    pub created_ms: u64,
+    /// Last use, Unix ms.
+    pub last_seen_ms: u64,
+    /// Legacy bearer devices only: when the session lapses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_ms: Option<u64>,
+    /// Legacy bearer devices only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ip: Option<String>,
+    /// `e2ee` or `legacy`.
+    pub kind: String,
+    /// `pending|active` (e2ee only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// `lan|tailscale|relay` (e2ee only, once seen).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_route: Option<String>,
+    /// Client platform (e2ee only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
 }
 
 /// QR module grid, row-major, one bit per module, MSB first, rows not padded.
@@ -156,17 +261,22 @@ impl QrDto {
 /// Response of `POST /v1/remote/pairings`. Holds a live secret: show it, never log it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingDto {
-    /// `<base>/#pair=<code>`, encoded in `qr`.
+    /// Handle for the long-poll, decide and cancel calls.
+    pub id: String,
+    /// Pair link (3.5): the bootstrap route plus `#<fragment>`, encoded in `qr`.
     pub url: String,
-    /// Same code on other detected addresses.
+    /// The same pairing over the other enabled routes.
     pub alt_urls: Vec<String>,
-    /// `hrn://pair?u=<base>&c=<code>&fp=<host key>` for the Android app.
+    /// `hrn://pair?u=<base>&c=<code>&fp=<host key>` for older app builds; empty unless
+    /// `legacy_bearer` is on.
     pub deep_link: String,
+    /// Kind of the bootstrap route: `relay|tailscale|lan`.
+    pub route: String,
     /// Unix milliseconds after which the code no longer redeems.
     pub expires_ms: u64,
     /// Role the phone will get.
     pub role: MobileRole,
-    /// QR of `url`.
+    /// QR of `url`, error correction level M.
     pub qr: QrDto,
 }
 
@@ -190,13 +300,16 @@ struct Inner {
 pub struct RemoteController {
     backend: Arc<dyn MobileWebBackend>,
     store: Arc<PairingStore>,
+    tunnel: Arc<TunnelHost>,
     host_key: String,
     save: RemoteConfigSink,
+    relay: std::sync::Mutex<Option<RelayStatusDto>>,
     inner: tokio::sync::Mutex<Inner>,
 }
 
 impl RemoteController {
-    /// Create a controller; nothing is bound until [`Self::start`].
+    /// Create a controller with an in-memory e2ee device registry; nothing is bound until
+    /// [`Self::start`].
     pub fn new(
         backend: Arc<dyn MobileWebBackend>,
         store: Arc<PairingStore>,
@@ -204,17 +317,55 @@ impl RemoteController {
         config: RemoteConfigDto,
         save: RemoteConfigSink,
     ) -> Arc<Self> {
+        Self::with_devices(
+            backend,
+            (store, Arc::new(DeviceRegistry::in_memory())),
+            host_key,
+            config,
+            save,
+        )
+    }
+
+    /// Create a controller over the legacy bearer store and the sealed e2ee device registry.
+    pub fn with_devices(
+        backend: Arc<dyn MobileWebBackend>,
+        (store, devices): (Arc<PairingStore>, Arc<DeviceRegistry>),
+        host_key: String,
+        config: RemoteConfigDto,
+        save: RemoteConfigSink,
+    ) -> Arc<Self> {
+        let info = HostInfo {
+            host_uuid: HostInfo::uuid_from_host_key(&host_key),
+            host_name: backend.host_info().host_name,
+            build: env!("CARGO_PKG_VERSION").to_owned(),
+        };
+        let tunnel = TunnelHost::new(devices, Arc::new(PairingBook::new()), info);
         Arc::new(Self {
             backend,
             store,
+            tunnel,
             host_key,
             save,
+            relay: std::sync::Mutex::new(None),
             inner: tokio::sync::Mutex::new(Inner {
                 config,
                 handle: None,
                 error: None,
             }),
         })
+    }
+
+    /// The tunnel host behind `/ws/c` (and the relay client).
+    pub fn tunnel(&self) -> Arc<TunnelHost> {
+        Arc::clone(&self.tunnel)
+    }
+
+    /// Report the relay client's state for `GET /v1/remote`.
+    pub fn set_relay_status(&self, status: RelayStatusDto) {
+        *self
+            .relay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(status);
     }
 
     /// Bind the listener when the saved config enables it. A bind failure is reported in the
@@ -238,16 +389,40 @@ impl RemoteController {
     pub async fn update(&self, mut config: RemoteConfigDto) -> Result<RemoteStatusDto> {
         validate(&config)?;
         let mut inner = self.inner.lock().await;
+        config.routes = config.routes.or(inner.config.routes);
+        config.legacy_bearer = config.legacy_bearer.or(inner.config.legacy_bearer);
+        if config.relay_url.is_none() {
+            config.relay_url.clone_from(&inner.config.relay_url);
+        }
+        if let Some(url) = config.relay_url.as_mut() {
+            *url = url.trim().trim_end_matches('/').to_owned();
+        }
+        let token = config.relay_token.take();
+        if config.relay_origin() != inner.config.relay_origin() || token.is_some() {
+            let record = match (config.relay_origin(), token) {
+                (None, _) => None,
+                (Some(origin), Some(op_token)) => Some(RelayRecord {
+                    origin: origin.to_owned(),
+                    op_token,
+                }),
+                (Some(origin), None) => self.tunnel.devices.relay().map(|r| RelayRecord {
+                    origin: origin.to_owned(),
+                    op_token: r.op_token,
+                }),
+            };
+            self.tunnel.devices.set_relay(record)?;
+        }
         if config.enabled {
             let ip = resolve_bind(&config.bind)?;
             let unchanged = inner.handle.as_ref().is_some_and(|h| {
                 h.addr().ip() == ip && (config.port == 0 || config.port == h.addr().port())
             });
             if !unchanged {
-                let handle = MobileWebServer::bind_with_store(
+                let handle = MobileWebServer::bind_with_tunnel(
                     SocketAddr::new(ip, config.port),
                     Arc::clone(&self.backend),
                     Arc::clone(&self.store),
+                    Some(Arc::clone(&self.tunnel)),
                 )
                 .await
                 .map_err(|e| {
@@ -266,10 +441,11 @@ impl RemoteController {
         (self.save)(&config)?;
         inner.config = config;
         inner.error = None;
+        self.refresh_routes(&inner);
         Ok(self.status_of(&inner))
     }
 
-    /// Mint a pairing code for the running listener.
+    /// Mint a pairing for the running listener: QR secret, pair link and QR (3.5).
     pub async fn create_pairing(&self, req: &CreatePairingRequest) -> Result<PairingDto> {
         let inner = self.inner.lock().await;
         let Some(handle) = inner.handle.as_ref() else {
@@ -282,39 +458,128 @@ impl RemoteController {
             .ttl_secs
             .unwrap_or(inner.config.pair_ttl_secs)
             .clamp(30, MAX_PAIR_TTL_SECS);
-        let code = self
-            .store
-            .create_pairing(role, Duration::from_secs(ttl_secs))?;
-        let (base, alts) = display_bases(handle.addr(), &inner.config.public_url);
-        let url = format!("{base}/#pair={code}");
-        let qr = QrDto::from_matrix(&QrMatrix::encode(&url)?);
-        Ok(PairingDto {
-            deep_link: format!(
+        let bases = self.bootstrap_bases(handle.addr(), &inner.config)?;
+        let Some((route, base)) = bases.first().cloned() else {
+            return Err(HrnError::InvalidState(
+                "no phone route is enabled; turn one on first".to_owned(),
+            ));
+        };
+        let pairing = self
+            .tunnel
+            .pairings
+            .create(role, Duration::from_secs(ttl_secs))?;
+        let url = e2ee_pairing::pair_url(&base, &pairing.secret);
+        let qr = QrDto::from_matrix(&QrMatrix::encode_with(&url, EcLevel::M)?);
+        let deep_link = if inner.config.legacy_bearer_enabled() {
+            let code = self
+                .store
+                .create_pairing(role, Duration::from_secs(ttl_secs))?;
+            let (legacy_base, _) = display_bases(handle.addr(), &inner.config.public_url);
+            format!(
                 "hrn://pair?u={}&c={code}&fp={}",
-                percent_encode(&base),
+                percent_encode(&legacy_base),
                 percent_encode(&self.host_key)
-            ),
-            alt_urls: alts.iter().map(|b| format!("{b}/#pair={code}")).collect(),
+            )
+        } else {
+            String::new()
+        };
+        Ok(PairingDto {
+            id: pairing.id,
+            alt_urls: bases
+                .iter()
+                .skip(1)
+                .map(|(_, b)| e2ee_pairing::pair_url(b, &pairing.secret))
+                .collect(),
             url,
-            expires_ms: crate::auth::now_unix_ms().saturating_add(ttl_secs * 1000),
+            deep_link,
+            route,
+            expires_ms: pairing.expires_ms,
             role,
             qr,
         })
     }
 
-    /// Paired devices, oldest first.
-    pub fn devices(&self) -> Vec<DeviceInfo> {
-        self.store.list_devices()
+    /// Long-poll a pairing (`wait` capped by the caller); `None` when unknown.
+    pub async fn pairing_status(
+        &self,
+        id: &str,
+        wait: Duration,
+        seen: Option<&str>,
+    ) -> Option<PairingStatusDto> {
+        self.tunnel.pairings.wait(id, seen, wait).await
     }
 
-    /// Revoke one device; `false` when unknown.
-    pub fn revoke(&self, id: &str) -> bool {
-        self.store.revoke_device(id)
+    /// Allow or deny a pairing request; returns the state once the session acted on it.
+    pub async fn decide_pairing(&self, id: &str, req: &DecidePairingRequest) -> Result<String> {
+        let state = self.tunnel.pairings.decide(id, &req.req_id, req.allow)?;
+        if state != "confirm" {
+            return Ok(state);
+        }
+        Ok(self
+            .tunnel
+            .pairings
+            .wait(id, Some("confirm"), DECIDE_SETTLE)
+            .await
+            .map_or(state, |s| s.state))
     }
 
-    /// Revoke every device and outstanding code.
-    pub fn revoke_all(&self) -> usize {
-        self.store.revoke_all()
+    /// Cancel a pairing and wipe its secret; `false` when unknown.
+    pub fn cancel_pairing(&self, id: &str) -> bool {
+        self.tunnel.pairings.cancel(id)
+    }
+
+    /// Paired devices: e2ee first, then older bearer apps, each oldest first.
+    pub fn devices(&self) -> Vec<RemoteDeviceDto> {
+        let e2ee = self
+            .tunnel
+            .devices
+            .list()
+            .into_iter()
+            .map(|d| RemoteDeviceDto {
+                role: parse_role(&d.role),
+                id: d.id,
+                name: d.name,
+                created_ms: d.created_ms,
+                last_seen_ms: d.last_seen_ms,
+                expires_ms: None,
+                last_ip: None,
+                kind: "e2ee".to_owned(),
+                state: Some(d.state),
+                last_route: (!d.last_route.is_empty()).then_some(d.last_route),
+                platform: (!d.platform.is_empty()).then_some(d.platform),
+            });
+        let legacy = self
+            .store
+            .list_devices()
+            .into_iter()
+            .map(|d| RemoteDeviceDto {
+                id: d.id,
+                name: d.name,
+                role: d.role,
+                created_ms: d.created_ms,
+                last_seen_ms: d.last_seen_ms,
+                expires_ms: Some(d.expires_ms),
+                last_ip: d.last_ip,
+                kind: "legacy".to_owned(),
+                state: None,
+                last_route: None,
+                platform: None,
+            });
+        e2ee.chain(legacy).collect()
+    }
+
+    /// Revoke one device (3.7): delete it, then end its sessions; `false` when unknown.
+    pub fn revoke(&self, id: &str) -> Result<bool> {
+        if self.tunnel.devices.revoke(id)? {
+            return Ok(true);
+        }
+        Ok(self.store.revoke_device(id))
+    }
+
+    /// Revoke every device and outstanding code, and rotate `relay_secret`.
+    pub fn revoke_all(&self) -> Result<usize> {
+        let e2ee = self.tunnel.devices.revoke_all()?;
+        Ok(e2ee + self.store.revoke_all())
     }
 
     /// Stop the listener (daemon shutdown).
@@ -332,10 +597,11 @@ impl RemoteController {
             return Ok(());
         }
         let ip = resolve_bind(&config.bind)?;
-        let handle = MobileWebServer::bind_with_store(
+        let handle = MobileWebServer::bind_with_tunnel(
             SocketAddr::new(ip, config.port),
             Arc::clone(&self.backend),
             Arc::clone(&self.store),
+            Some(Arc::clone(&self.tunnel)),
         )
         .await?;
         if config.port == 0 {
@@ -346,6 +612,7 @@ impl RemoteController {
         }
         inner.handle = Some(handle);
         inner.error = None;
+        self.refresh_routes(inner);
         Ok(())
     }
 
@@ -355,10 +622,113 @@ impl RemoteController {
             config: inner.config.clone(),
             bound: bound.map(|a| a.to_string()),
             candidates: candidates(),
-            devices_active: self.store.connected_count(),
-            warning: bound.and_then(|a| transport_warning(a.ip(), &inner.config.public_url)),
+            devices_active: self.store.connected_count() + self.tunnel.devices.live_count(),
+            warning: self
+                .tunnel
+                .devices
+                .warning()
+                .map(str::to_owned)
+                .or_else(|| {
+                    bound.and_then(|a| transport_warning(a.ip(), &inner.config.public_url))
+                }),
             error: inner.error.clone(),
+            relay: Some(self.relay_status(&inner.config)),
+            legacy_bearer: Some(inner.config.legacy_bearer_enabled()),
         }
+    }
+
+    fn relay_status(&self, config: &RemoteConfigDto) -> RelayStatusDto {
+        let Some(origin) = config.relay_origin() else {
+            return RelayStatusDto {
+                url: None,
+                state: "off".to_owned(),
+                error: None,
+            };
+        };
+        let reported = self
+            .relay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        reported
+            .filter(|r| r.url.as_deref() == Some(origin))
+            .unwrap_or_else(|| RelayStatusDto {
+                url: Some(origin.to_owned()),
+                state: "error".to_owned(),
+                error: Some("relay_unavailable".to_owned()),
+            })
+    }
+
+    /// `(pair link base, ROUTES url)` of the configured relay.
+    fn relay_urls(&self, config: &RemoteConfigDto) -> Result<Option<(String, String)>> {
+        let Some(origin) = config.relay_origin() else {
+            return Ok(None);
+        };
+        let Some(relay) = self.tunnel.devices.relay() else {
+            return Ok(None);
+        };
+        let secret = self.tunnel.devices.relay_secret()?;
+        let key = relay_id::relay_key(&secret, origin);
+        let hid = relay_id::hid_b64(relay.op_token.as_bytes(), &key);
+        let ws = origin
+            .strip_prefix("https://")
+            .map(|rest| format!("wss://{rest}"))
+            .or_else(|| origin.strip_prefix("http://").map(|r| format!("ws://{r}")))
+            .unwrap_or_else(|| origin.to_owned());
+        Ok(Some((
+            format!("{origin}/h/{hid}/"),
+            format!("{ws}/h/{hid}/ws/c"),
+        )))
+    }
+
+    /// Pair link bases in QR order (11): relay, Tailscale, then Same Wi-Fi.
+    fn bootstrap_bases(
+        &self,
+        bound: SocketAddr,
+        config: &RemoteConfigDto,
+    ) -> Result<Vec<(String, String)>> {
+        let toggles = config.route_toggles();
+        let mut out = Vec::new();
+        if toggles.relay
+            && let Some((base, _)) = self.relay_urls(config)?
+        {
+            out.push((KIND_RELAY.to_owned(), base));
+        }
+        let public = config.public_url.trim().trim_end_matches('/');
+        if public.is_empty() {
+            let mut direct = routes::direct_routes(bound, toggles);
+            direct.sort_by_key(|r| r.k == KIND_LAN);
+            for r in direct {
+                let base = r
+                    .url
+                    .strip_prefix("ws://")
+                    .and_then(|u| u.strip_suffix("ws/c"))
+                    .map(|u| format!("http://{u}"));
+                if let Some(base) = base {
+                    out.push((r.k, base));
+                }
+            }
+        } else {
+            let kind = routes::kind_of(bound.ip());
+            if toggles.allows(kind) {
+                out.push((kind.to_owned(), format!("{public}/")));
+            }
+        }
+        Ok(out)
+    }
+
+    fn refresh_routes(&self, inner: &Inner) {
+        let Some(bound) = inner.handle.as_ref().map(MobileWebHandle::addr) else {
+            self.tunnel.set_routes(routes::RouteBook::default());
+            return;
+        };
+        let toggles = inner.config.route_toggles();
+        let relay = self.relay_urls(&inner.config).ok().flatten();
+        self.tunnel.set_routes(routes::book(
+            routes::direct_routes(bound, toggles),
+            relay.as_ref().map(|(_, ws)| ws.as_str()),
+            toggles,
+        ));
     }
 }
 
@@ -373,6 +743,23 @@ fn validate(config: &RemoteConfigDto) -> Result<()> {
         return Err(HrnError::Config(
             "public_url must not carry a query or fragment".to_owned(),
         ));
+    }
+    if let Some(relay) = config
+        .relay_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    {
+        let rest = relay
+            .strip_prefix("https://")
+            .or_else(|| relay.strip_prefix("http://"))
+            .ok_or_else(|| HrnError::Config("relay_url must start with https://".to_owned()))?;
+        let host = rest.trim_end_matches('/');
+        if host.is_empty() || host.contains(['/', '?', '#', '@', ' ']) {
+            return Err(HrnError::Config(
+                "relay_url must be an origin like https://relay.example.net".to_owned(),
+            ));
+        }
     }
     if config.enabled {
         resolve_bind(&config.bind)?;
@@ -495,30 +882,125 @@ pub(crate) async fn handle_remote_admin_request(
                 Err(resp) => *resp,
             }
         }
+        (&Method::GET, ["v1", "remote", "pairings", id]) => {
+            let query = req.uri().query();
+            let wait_ms = query_param(query, "wait_ms")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0)
+                .min(MAX_WAIT_MS);
+            let seen = query_param(query, "seen");
+            match ctrl
+                .pairing_status(id, Duration::from_millis(wait_ms), seen.as_deref())
+                .await
+            {
+                Some(st) => json_ok(PROFILE, StatusCode::OK, &st),
+                None => pairing_not_found(id),
+            }
+        }
+        (&Method::POST, ["v1", "remote", "pairings", id, "decide"]) => {
+            match read_json::<DecidePairingRequest>(req, PROFILE).await {
+                Ok(body) => match ctrl.decide_pairing(id, &body).await {
+                    Ok(state) => json_ok(PROFILE, StatusCode::OK, &DecidePairingResponse { state }),
+                    Err(err) => err_to_response(PROFILE, &err),
+                },
+                Err(resp) => *resp,
+            }
+        }
+        (&Method::DELETE, ["v1", "remote", "pairings", id]) => {
+            if ctrl.cancel_pairing(id) {
+                json_ok(PROFILE, StatusCode::OK, &OkResponse { ok: true })
+            } else {
+                pairing_not_found(id)
+            }
+        }
         (&Method::GET, ["v1", "remote", "devices"]) => {
             json_ok(PROFILE, StatusCode::OK, &ctrl.devices())
         }
-        (&Method::POST, ["v1", "remote", "devices", "revoke-all"]) => json_ok(
-            PROFILE,
-            StatusCode::OK,
-            &RevokeAllResponse {
-                revoked: ctrl.revoke_all(),
-            },
-        ),
-        (&Method::POST, ["v1", "remote", "devices", id, "revoke"]) => {
-            if ctrl.revoke(id) {
-                json_ok(PROFILE, StatusCode::OK, &OkResponse { ok: true })
-            } else {
-                err_to_response(
-                    PROFILE,
-                    &HrnError::NotFound(format!("device `{id}` is not paired")),
-                )
-            }
-        }
+        (&Method::POST, ["v1", "remote", "devices", "revoke-all"]) => match ctrl.revoke_all() {
+            Ok(revoked) => json_ok(PROFILE, StatusCode::OK, &RevokeAllResponse { revoked }),
+            Err(err) => err_to_response(PROFILE, &err),
+        },
+        (&Method::POST, ["v1", "remote", "devices", id, "revoke"]) => match ctrl.revoke(id) {
+            Ok(true) => json_ok(PROFILE, StatusCode::OK, &OkResponse { ok: true }),
+            Ok(false) => err_to_response(
+                PROFILE,
+                &HrnError::NotFound(format!("device `{id}` is not paired")),
+            ),
+            Err(err) => err_to_response(PROFILE, &err),
+        },
         _ => json_error(PROFILE, StatusCode::NOT_FOUND, "unknown remote route"),
     }
+}
+
+fn pairing_not_found(id: &str) -> Response<RespBody> {
+    err_to_response(
+        PROFILE,
+        &HrnError::NotFound(format!("pairing `{id}` not found")),
+    )
+}
+
+fn query_param(query: Option<&str>, name: &str) -> Option<String> {
+    query?.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        (k == name).then(|| v.to_owned())
+    })
 }
 
 #[cfg(test)]
 #[path = "remote_admin_tests.rs"]
 mod tests;
+
+const LONG_POLL_SLACK: Duration = Duration::from_secs(10);
+
+impl crate::client::IpcClient {
+    /// `POST /v1/remote/pairings`.
+    pub async fn remote_create_pairing(&self, req: &CreatePairingRequest) -> Result<PairingDto> {
+        self.request_json(Method::POST, "/v1/remote/pairings", Some(req))
+            .await
+    }
+
+    /// `GET /v1/remote/pairings/{id}?wait_ms=` long-poll, holding while the state is `seen`.
+    pub async fn remote_pairing_status(
+        &self,
+        id: &str,
+        wait: Duration,
+        seen: Option<&str>,
+    ) -> Result<PairingStatusDto> {
+        let wait_ms = u64::try_from(wait.as_millis()).unwrap_or(MAX_WAIT_MS);
+        let seen = seen.map(|s| format!("&seen={s}")).unwrap_or_default();
+        self.request_json_with_timeout(
+            Method::GET,
+            &format!("/v1/remote/pairings/{id}?wait_ms={wait_ms}{seen}"),
+            Option::<&()>::None,
+            wait + LONG_POLL_SLACK,
+        )
+        .await
+    }
+
+    /// `POST /v1/remote/pairings/{id}/decide`.
+    pub async fn remote_decide_pairing(
+        &self,
+        id: &str,
+        req: &DecidePairingRequest,
+    ) -> Result<DecidePairingResponse> {
+        self.request_json_with_timeout(
+            Method::POST,
+            &format!("/v1/remote/pairings/{id}/decide"),
+            Some(req),
+            DECIDE_SETTLE + LONG_POLL_SLACK,
+        )
+        .await
+    }
+
+    /// `DELETE /v1/remote/pairings/{id}`.
+    pub async fn remote_cancel_pairing(&self, id: &str) -> Result<()> {
+        let _: OkResponse = self
+            .request_json(
+                Method::DELETE,
+                &format!("/v1/remote/pairings/{id}"),
+                Option::<&()>::None,
+            )
+            .await?;
+        Ok(())
+    }
+}

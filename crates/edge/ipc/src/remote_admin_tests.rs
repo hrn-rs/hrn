@@ -110,11 +110,10 @@ async fn pairing_url_qr_and_deep_link_redeem_on_the_listener() {
         })
         .await
         .expect("pairing");
-    assert!(
-        pairing.url.starts_with(&format!("http://{bound}/#pair=")),
-        "{}",
-        pairing.url
-    );
+    let link = hrn_edge_e2ee::pairing::parse_pair_url(&pairing.url).expect("pair link");
+    assert_eq!(link.route, format!("http://{bound}/"));
+    assert_eq!(pairing.route, "lan");
+    assert!(pairing.id.starts_with("pr_"));
     assert_eq!(pairing.role, MobileRole::View);
     assert!(
         pairing
@@ -123,7 +122,8 @@ async fn pairing_url_qr_and_deep_link_redeem_on_the_listener() {
     );
     assert!(pairing.deep_link.ends_with("&fp=SHA256%3A00ff"));
 
-    let matrix = QrMatrix::encode(&pairing.url).expect("qr");
+    let matrix = QrMatrix::encode_with(&pairing.url, EcLevel::M).expect("qr");
+    assert!(matrix.version() <= 6);
     assert_eq!(pairing.qr.size, matrix.size());
     for y in 0..matrix.size() {
         for x in 0..matrix.size() {
@@ -131,15 +131,34 @@ async fn pairing_url_qr_and_deep_link_redeem_on_the_listener() {
         }
     }
 
-    let code = pairing.url.split("#pair=").nth(1).expect("code");
+    let code = pairing
+        .deep_link
+        .split("&c=")
+        .nth(1)
+        .and_then(|rest| rest.split('&').next())
+        .expect("legacy code");
     let redeemed = ctrl
         .store
         .redeem_device(code, "phone", None)
         .expect("redeem");
     assert_eq!(redeemed.role, MobileRole::View);
-    assert_eq!(ctrl.devices().len(), 1);
-    assert!(ctrl.revoke(&redeemed.device_id));
-    assert!(!ctrl.revoke(&redeemed.device_id));
+    let devices = ctrl.devices();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].kind, "legacy");
+    assert!(ctrl.revoke(&redeemed.device_id).expect("revoke"));
+    assert!(!ctrl.revoke(&redeemed.device_id).expect("again"));
+
+    ctrl.update(RemoteConfigDto {
+        legacy_bearer: Some(false),
+        ..loopback_enabled()
+    })
+    .await
+    .expect("legacy off");
+    let e2ee_only = ctrl
+        .create_pairing(&CreatePairingRequest::default())
+        .await
+        .expect("pairing");
+    assert_eq!(e2ee_only.deep_link, "");
     ctrl.shutdown().await;
 }
 
@@ -157,7 +176,8 @@ async fn public_url_wins_and_bad_values_are_rejected_without_saving() {
         .create_pairing(&CreatePairingRequest::default())
         .await
         .expect("pair");
-    assert!(pairing.url.starts_with("https://box.example.ts.net/#pair="));
+    let link = hrn_edge_e2ee::pairing::parse_pair_url(&pairing.url).expect("pair link");
+    assert_eq!(link.route, "https://box.example.ts.net/");
     assert_eq!(pairing.role, MobileRole::Control);
     let save_count = saved.lock().expect("lock").len();
 
@@ -179,6 +199,20 @@ async fn public_url_wins_and_bad_values_are_rejected_without_saving() {
         .await
         .is_err()
     );
+    for bad in [
+        "relay.example.net",
+        "https://relay.example.net/h/x",
+        "https://u@r",
+    ] {
+        let err = ctrl
+            .update(RemoteConfigDto {
+                relay_url: Some(bad.to_owned()),
+                ..status.config.clone()
+            })
+            .await
+            .expect_err(bad);
+        assert!(matches!(err, HrnError::Config(_)), "{bad}: {err}");
+    }
     assert_eq!(saved.lock().expect("lock").len(), save_count);
     assert!(ctrl.status().await.bound.is_some(), "old listener stays up");
     ctrl.shutdown().await;
@@ -272,6 +306,7 @@ async fn raw_call(
 }
 
 #[tokio::test]
+#[expect(clippy::too_many_lines, reason = "one walk through every admin route")]
 async fn daemon_routes_remote_admin_behind_the_admin_token() {
     let daemon = crate::server::DaemonServer::bind(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -317,8 +352,55 @@ async fn daemon_routes_remote_admin_behind_the_admin_token() {
     )
     .await;
     assert_eq!(status, 201, "{pairing}");
-    assert!(pairing["url"].as_str().expect("url").contains("#pair="));
+    assert!(pairing["url"].as_str().expect("url").contains("/#"));
     assert!(pairing["qr"]["size"].as_u64().expect("size") >= 21);
+    let id = pairing["id"].as_str().expect("id");
+    let (status, st) = raw_call(
+        addr,
+        "GET",
+        &format!("/v1/remote/pairings/{id}?wait_ms=0"),
+        "admin-secret",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{st}");
+    assert_eq!(st, serde_json::json!({"state":"waiting"}));
+    let (status, body) = raw_call(
+        addr,
+        "POST",
+        &format!("/v1/remote/pairings/{id}/decide"),
+        "admin-secret",
+        Some(r#"{"req_id":"rq_none","allow":true}"#),
+    )
+    .await;
+    assert_eq!(status, 409, "{body}");
+    let (status, _) = raw_call(
+        addr,
+        "DELETE",
+        &format!("/v1/remote/pairings/{id}"),
+        "admin-secret",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (_, st) = raw_call(
+        addr,
+        "GET",
+        &format!("/v1/remote/pairings/{id}?wait_ms=1000"),
+        "admin-secret",
+        None,
+    )
+    .await;
+    assert_eq!(st["state"], "expired");
+    let (status, _) = raw_call(
+        addr,
+        "GET",
+        "/v1/remote/pairings/pr_missing",
+        "admin-secret",
+        None,
+    )
+    .await;
+    assert_eq!(status, 404);
 
     let (status, devices) = raw_call(addr, "GET", "/v1/remote/devices", "admin-secret", None).await;
     assert_eq!(status, 200);

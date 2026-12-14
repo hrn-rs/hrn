@@ -84,15 +84,19 @@ pub(crate) enum RemoteCommand {
     /// Serve the phone PWA for daemon tabs in the foreground, on TCP or behind a proxy socket.
     #[command(visible_alias = "web")]
     Pair {
+        /// Role for the phone: `control` (default) or `view`.
+        #[arg(long, value_parser = ["view", "control"], conflicts_with_all = ["control", "view"])]
+        role: Option<String>,
         /// Pair with full interactive control (default unless `--view` is set).
         #[arg(long, conflicts_with = "view")]
         control: bool,
         /// Pair in read-only monitoring mode (cannot send prompts, approve tools, or interrupt).
         #[arg(long, visible_alias = "read-only")]
         view: bool,
-        /// Socket address to bind (`0.0.0.0:0` by default for LAN/Tailscale reachability).
-        #[arg(long, default_value = "0.0.0.0:0")]
-        bind: String,
+        /// Run the older foreground bearer server on this address (`0.0.0.0:0` for
+        /// LAN/Tailscale) instead of pairing through the daemon.
+        #[arg(long)]
+        bind: Option<String>,
         /// Optional fixed TCP port (overrides the port in `--bind`).
         #[arg(long)]
         port: Option<u16>,

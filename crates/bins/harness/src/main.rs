@@ -38,6 +38,7 @@ mod promptstats;
 mod remote;
 mod remote_daemon;
 mod remote_mux_proxy;
+mod remote_pair;
 mod remote_web;
 mod resume;
 mod roles;
