@@ -18,7 +18,7 @@ use hrn_edge_http::{
 use http::{HeaderMap, Request, Response, StatusCode, header};
 use http_body_util::Full;
 use hyper::body::Incoming;
-use pwa::{Pwa, manifest_response, text};
+use pwa::{Pwa, asset_response, manifest_response, text};
 use room::{
     CLOSE_LIMIT, CLOSE_PROTOCOL, CLOSE_TIMEOUT, CLOSE_TOO_LARGE, Hub, Link, LinkRx, Out, PhoneAct,
     partner_code,
@@ -108,6 +108,14 @@ pub(crate) fn route(req: Request<Incoming>, path: &str, peer: IpAddr, hub: &Arc<
             |p| p.response(),
         ),
         "manifest.json" => manifest_response(),
+        "sw.js"
+        | "apple-touch-icon.png"
+        | "icons/icon-192.png"
+        | "icons/icon-512.png"
+        | "icons/maskable-512.png" => match crate::mobile_web::pwa_asset(tail) {
+            Some((ct, bytes, cache)) => asset_response(ct, bytes, cache),
+            None => text(StatusCode::NOT_FOUND, "not found"),
+        },
         "ws/c" => {
             let Some(key) = ws_key(req.headers()) else {
                 return text(StatusCode::BAD_REQUEST, "expected WebSocket upgrade");

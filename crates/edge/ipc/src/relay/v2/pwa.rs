@@ -53,6 +53,19 @@ pub(crate) fn manifest_response() -> Response<Full<Bytes>> {
     )
 }
 
+/// A static PWA file (`sw.js`, icons) from this binary. Only the service worker's cache name
+/// depends on the build, so a relay older than the daemon still serves a working worker.
+pub(crate) fn asset_response(
+    content_type: &'static str,
+    bytes: &'static [u8],
+    cache: &'static str,
+) -> Response<Full<Bytes>> {
+    let mut resp = base(StatusCode::OK, Bytes::from_static(bytes), content_type);
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    resp
+}
+
 pub(crate) fn text(status: StatusCode, msg: &'static str) -> Response<Full<Bytes>> {
     base(
         status,

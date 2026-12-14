@@ -634,3 +634,45 @@ fn partner_code_mapping() {
     assert_eq!(bridge_partner_code(1006), 4410);
     assert_eq!(bridge_partner_code(4403), 4410);
 }
+
+#[tokio::test]
+async fn pwa_worker_and_icons_are_served_under_the_hid_path() {
+    let env = Env::new(RelayV2Config::default()).await;
+    let http = hrn_edge_http::HttpClient::new().expect("http");
+    let base = format!("{}/h/{}/", env.relay.base_url(), env.hid);
+    let sw = http
+        .get(&format!("{base}sw.js"), &[], T, 1 << 20)
+        .await
+        .expect("sw");
+    assert_eq!(sw.status, http::StatusCode::OK);
+    assert_eq!(
+        sw.headers.get("content-type").and_then(|v| v.to_str().ok()),
+        Some("text/javascript; charset=utf-8")
+    );
+    assert_eq!(
+        sw.body.as_ref(),
+        crate::mobile_web::mobile_sw_js().as_bytes()
+    );
+    for icon in [
+        "icons/icon-192.png",
+        "icons/icon-512.png",
+        "icons/maskable-512.png",
+        "apple-touch-icon.png",
+    ] {
+        let r = http
+            .get(&format!("{base}{icon}"), &[], T, 1 << 20)
+            .await
+            .expect("icon");
+        assert_eq!(r.status, http::StatusCode::OK, "{icon}");
+        assert_eq!(
+            r.headers.get("content-type").and_then(|v| v.to_str().ok()),
+            Some("image/png"),
+            "{icon}"
+        );
+    }
+    let bad = http
+        .get(&format!("{base}icons/other.png"), &[], T, 1 << 20)
+        .await
+        .expect("other");
+    assert_eq!(bad.status, http::StatusCode::NOT_FOUND);
+}

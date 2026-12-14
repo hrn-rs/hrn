@@ -138,6 +138,25 @@ pub fn mobile_sw_js() -> &'static str {
     &pwa_bundle().sw
 }
 
+/// Static PWA files next to the page (`sw.js`, icons), by path relative to the page:
+/// `(content type, bytes, cache-control)`. A relay serves the same set under `/h/<hid>/`.
+pub fn pwa_asset(rel: &str) -> Option<(&'static str, &'static [u8], &'static str)> {
+    const PNG: &str = "image/png";
+    const DAY: &str = "public, max-age=86400";
+    Some(match rel {
+        "sw.js" => (
+            "text/javascript; charset=utf-8",
+            mobile_sw_js().as_bytes(),
+            "no-cache",
+        ),
+        "apple-touch-icon.png" => (PNG, APPLE_TOUCH_ICON, DAY),
+        "icons/icon-192.png" => (PNG, ICON_192, DAY),
+        "icons/icon-512.png" => (PNG, ICON_512, DAY),
+        "icons/maskable-512.png" => (PNG, ICON_MASKABLE_512, DAY),
+        _ => return None,
+    })
+}
+
 /// Hash-based CSP for [`mobile_pwa_html`], whose single inline `<style>` and `<script>` are
 /// allowed by digest instead of `'unsafe-inline'`.
 pub fn mobile_pwa_csp() -> &'static str {
@@ -686,18 +705,12 @@ async fn handle_request(
     match (&method, segs.as_slice()) {
         (&Method::GET, [] | ["index.html"]) => html_response(req.headers()),
         (&Method::GET, ["manifest.json"]) => manifest_response(),
-        (&Method::GET, ["sw.js"]) => static_response(
-            "text/javascript; charset=utf-8",
-            Bytes::from_static(mobile_sw_js().as_bytes()),
-            "no-cache",
-        ),
-        (&Method::GET, ["apple-touch-icon.png"]) => png_response(APPLE_TOUCH_ICON),
-        (&Method::GET, ["icons", name]) => match *name {
-            "icon-192.png" => png_response(ICON_192),
-            "icon-512.png" => png_response(ICON_512),
-            "maskable-512.png" => png_response(ICON_MASKABLE_512),
-            _ => json_error(PROFILE, StatusCode::NOT_FOUND, "unknown icon"),
-        },
+        (&Method::GET, ["sw.js" | "apple-touch-icon.png"] | ["icons", _]) => {
+            match pwa_asset(path.trim_start_matches('/')) {
+                Some((ct, bytes, cache)) => static_response(ct, Bytes::from_static(bytes), cache),
+                None => json_error(PROFILE, StatusCode::NOT_FOUND, "unknown icon"),
+            }
+        }
         (&Method::GET, ["ws", "c"]) => match &state.tunnel {
             Some(t) => crate::tunnel::direct::upgrade(Arc::clone(t), peer, req),
             None => json_error(PROFILE, StatusCode::NOT_FOUND, "not found"),
@@ -1172,14 +1185,6 @@ fn static_response(
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(RespBody::bytes(body))
         .unwrap_or_else(|_| Response::new(RespBody::empty()))
-}
-
-fn png_response(bytes: &'static [u8]) -> Response<RespBody> {
-    static_response(
-        "image/png",
-        Bytes::from_static(bytes),
-        "public, max-age=86400",
-    )
 }
 
 fn accepts_gzip(headers: &HeaderMap) -> bool {
