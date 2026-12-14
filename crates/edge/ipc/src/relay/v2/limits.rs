@@ -73,6 +73,7 @@ impl IpTable {
     }
 
     fn entry(&mut self, ip: IpAddr, now: Instant) -> &mut IpEntry {
+        let ip = ip_key(ip);
         if !self.ips.contains_key(&ip) && self.ips.len() >= self.limits.max_ips.max(1) {
             let victim = self
                 .ips
@@ -123,7 +124,7 @@ impl IpTable {
 
     /// A phone socket of `ip` closed.
     pub fn release(&mut self, ip: IpAddr) {
-        if let Some(e) = self.ips.get_mut(&ip) {
+        if let Some(e) = self.ips.get_mut(&ip_key(ip)) {
             e.sockets = e.sockets.saturating_sub(1);
         }
     }
@@ -143,11 +144,84 @@ impl IpTable {
     }
 }
 
-/// The phone's IP: the TCP peer, or with `trust_proxy` the rightmost `X-Forwarded-For` hop
-/// that is not loopback (the proxy itself runs on loopback).
-pub fn client_ip(peer: IpAddr, headers: &HeaderMap, trust_proxy: bool) -> IpAddr {
-    if !trust_proxy {
-        return peer;
+/// An address range such as `10.0.0.0/8` or `2001:db8::/32`; a bare address is one host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cidr {
+    net: IpAddr,
+    bits: u8,
+}
+
+impl Cidr {
+    /// Whether `ip` falls inside the range.
+    #[must_use]
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.net, ip.to_canonical()) {
+            (IpAddr::V4(n), IpAddr::V4(a)) => {
+                let mask = u32::MAX.checked_shl(32 - u32::from(self.bits)).unwrap_or(0);
+                u32::from(n) & mask == u32::from(a) & mask
+            }
+            (IpAddr::V6(n), IpAddr::V6(a)) => {
+                let mask = u128::MAX
+                    .checked_shl(128 - u32::from(self.bits))
+                    .unwrap_or(0);
+                u128::from(n) & mask == u128::from(a) & mask
+            }
+            _ => false,
+        }
+    }
+}
+
+impl std::str::FromStr for Cidr {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let bad = || format!("invalid CIDR `{s}`");
+        let (addr, bits) = s
+            .trim()
+            .split_once('/')
+            .map_or((s.trim(), None), |(a, b)| (a, Some(b)));
+        let net: IpAddr = addr.parse().map_err(|_| bad())?;
+        let net = net.to_canonical();
+        let max = if net.is_ipv4() { 32 } else { 128 };
+        let bits = match bits {
+            Some(b) => b.parse::<u8>().ok().filter(|b| *b <= max).ok_or_else(bad)?,
+            None => max,
+        };
+        Ok(Self { net, bits })
+    }
+}
+
+/// Which TCP peers may name the phone in `X-Forwarded-For`.
+#[derive(Clone, Debug, Default)]
+pub struct ProxyTrust {
+    /// A reverse proxy on this machine (`--trust-proxy`).
+    pub loopback: bool,
+    /// Proxies elsewhere (`--trusted-proxy-cidr`).
+    pub cidrs: Vec<Cidr>,
+}
+
+impl ProxyTrust {
+    fn trusts(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        (self.loopback && ip.is_loopback()) || self.cidrs.iter().any(|c| c.contains(ip))
+    }
+}
+
+/// The key one client is limited and identified by: IPv4 as is, IPv6 by its /64, since one
+/// host usually holds a whole /64.
+#[must_use]
+pub fn ip_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & !u128::from(u64::MAX)).into()),
+        v4 @ IpAddr::V4(_) => v4,
+    }
+}
+
+/// The phone's [`ip_key`]: the TCP peer, or when that peer is a trusted proxy the rightmost
+/// `X-Forwarded-For` hop that is not a trusted proxy itself.
+pub fn client_ip(peer: IpAddr, headers: &HeaderMap, trust: &ProxyTrust) -> IpAddr {
+    if !trust.trusts(peer) {
+        return ip_key(peer);
     }
     let hops: Vec<IpAddr> = headers
         .get_all("x-forwarded-for")
@@ -156,10 +230,12 @@ pub fn client_ip(peer: IpAddr, headers: &HeaderMap, trust_proxy: bool) -> IpAddr
         .flat_map(|v| v.split(','))
         .filter_map(|s| parse_hop(s.trim()))
         .collect();
-    hops.into_iter()
+    let ip = hops
+        .into_iter()
         .rev()
-        .find(|ip| !ip.is_loopback())
-        .unwrap_or(peer)
+        .find(|ip| !trust.trusts(*ip))
+        .unwrap_or(peer);
+    ip_key(ip)
 }
 
 fn parse_hop(s: &str) -> Option<IpAddr> {
@@ -252,22 +328,86 @@ mod tests {
     }
 
     #[test]
-    fn forwarded_for_only_with_trust_proxy() {
+    fn forwarded_for_only_from_a_trusted_proxy() {
         let mut h = HeaderMap::new();
         h.append(
             "x-forwarded-for",
             HeaderValue::from_static("203.0.113.9, 198.51.100.7"),
         );
         h.append("x-forwarded-for", HeaderValue::from_static("127.0.0.1"));
-        let peer = ip("127.0.0.1");
-        assert_eq!(client_ip(peer, &h, false), peer);
-        assert_eq!(client_ip(peer, &h, true), ip("198.51.100.7"));
-        assert_eq!(client_ip(peer, &HeaderMap::new(), true), peer);
+        let lo = ip("127.0.0.1");
+        let loopback = ProxyTrust {
+            loopback: true,
+            cidrs: Vec::new(),
+        };
+        assert_eq!(client_ip(lo, &h, &ProxyTrust::default()), lo);
+        assert_eq!(client_ip(lo, &h, &loopback), ip("198.51.100.7"));
+        assert_eq!(client_ip(lo, &HeaderMap::new(), &loopback), lo);
         let mut v6 = HeaderMap::new();
         v6.insert(
             "x-forwarded-for",
             HeaderValue::from_static("[2001:db8::1]:443"),
         );
-        assert_eq!(client_ip(peer, &v6, true), ip("2001:db8::1"));
+        assert_eq!(client_ip(lo, &v6, &loopback), ip("2001:db8::"));
+
+        let remote = ip("192.0.2.50");
+        assert_eq!(
+            client_ip(remote, &h, &loopback),
+            remote,
+            "spoofed from a non-proxy"
+        );
+        let lan = ProxyTrust {
+            loopback: true,
+            cidrs: vec!["192.0.2.0/24".parse().expect("cidr")],
+        };
+        assert_eq!(client_ip(remote, &h, &lan), ip("198.51.100.7"));
+        let mut chain = HeaderMap::new();
+        chain.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("198.51.100.7, 192.0.2.9"),
+        );
+        assert_eq!(client_ip(remote, &chain, &lan), ip("198.51.100.7"));
+        let mapped = ip("::ffff:127.0.0.1");
+        assert_eq!(client_ip(mapped, &h, &loopback), ip("198.51.100.7"));
+    }
+
+    #[test]
+    fn cidr_parse_and_contains() {
+        let c: Cidr = "10.1.0.0/16".parse().expect("v4");
+        assert!(c.contains(ip("10.1.200.3")));
+        assert!(c.contains(ip("::ffff:10.1.0.1")));
+        assert!(!c.contains(ip("10.2.0.1")));
+        assert!(!c.contains(ip("2001:db8::1")));
+        let c: Cidr = "2001:db8::/32".parse().expect("v6");
+        assert!(c.contains(ip("2001:db8:ffff::1")));
+        assert!(!c.contains(ip("2001:db9::1")));
+        let all: Cidr = "0.0.0.0/0".parse().expect("all");
+        assert!(all.contains(ip("203.0.113.1")));
+        let host: Cidr = "192.0.2.7".parse().expect("host");
+        assert!(host.contains(ip("192.0.2.7")) && !host.contains(ip("192.0.2.8")));
+        for bad in ["10.0.0.0/33", "2001:db8::/129", "nope", "10.0.0.0/x"] {
+            assert!(bad.parse::<Cidr>().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn ipv6_shares_one_entry_per_64() {
+        assert_eq!(ip_key(ip("2001:db8:1:2:aaaa::1")), ip("2001:db8:1:2::"));
+        assert_eq!(ip_key(ip("192.0.2.1")), ip("192.0.2.1"));
+        assert_eq!(ip_key(ip("::ffff:192.0.2.1")), ip("192.0.2.1"));
+        let mut t = IpTable::new(IpLimits {
+            sockets_per_ip: 2,
+            ..IpLimits::default()
+        });
+        let now = Instant::now();
+        t.admit(ip("2001:db8:1:2::1"), now).expect("first");
+        t.admit(ip("2001:db8:1:2::ffff"), now).expect("second");
+        assert_eq!(
+            t.admit(ip("2001:db8:1:2:1:2:3:4"), now),
+            Err(Refusal::Sockets)
+        );
+        assert!(t.admit(ip("2001:db8:1:3::1"), now).is_ok());
+        t.release(ip("2001:db8:1:2::77"));
+        assert!(t.admit(ip("2001:db8:1:2::5"), now).is_ok());
     }
 }

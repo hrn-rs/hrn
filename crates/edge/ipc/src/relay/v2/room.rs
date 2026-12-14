@@ -2,16 +2,17 @@
 //! with no awaits; sockets are reached only through their [`Link`].
 
 use super::RelayV2Config;
-use super::limits::IpTable;
+use super::limits::{IpTable, ProxyTrust, ip_key};
 use super::pwa::Pwa;
 use hrn_edge_e2ee::relay_id::{CONN_ID_LEN, HID_ID_LEN, peer_id};
 use hrn_edge_e2ee::relay_wire::{ControlFrame, HOST_DOWN, HOST_UP, RejectReason};
 use hrn_edge_e2ee::suite::CH_LEN;
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
 
 pub(crate) const CLOSE_NORMAL: u16 = 1000;
@@ -26,6 +27,10 @@ pub(crate) const CLOSE_HOST_RESTARTED: u16 = 4502;
 pub(crate) const CLOSE_OVERFLOW: u16 = 4507;
 
 const CH_TYPE: u8 = 0x01;
+
+/// Frames one socket may have queued. Bridged bytes have their own cap; this bounds the
+/// per-frame overhead of tiny frames and everything the relay queues itself.
+pub(crate) const LINK_QUEUE_FRAMES: usize = 8192;
 
 /// The close code a bridge partner gets when the other side closes with `code`.
 pub(crate) const fn partner_code(code: u16) -> u16 {
@@ -44,61 +49,93 @@ pub(crate) enum Out {
 }
 
 /// Sender side of one socket. `close` goes out after queued frames; `kill` preempts them.
+/// A full queue kills the socket with 4507.
 #[derive(Clone)]
 pub(crate) struct Link {
-    tx: mpsc::UnboundedSender<Out>,
+    tx: mpsc::Sender<Out>,
     queued: Arc<AtomicUsize>,
+    pong_queued: Arc<AtomicBool>,
+    text_queued: Arc<AtomicBool>,
     kill: Arc<watch::Sender<Option<u16>>>,
 }
 
 pub(crate) struct LinkRx {
-    pub(crate) rx: mpsc::UnboundedReceiver<Out>,
+    pub(crate) rx: mpsc::Receiver<Out>,
     pub(crate) queued: Arc<AtomicUsize>,
+    pub(crate) pong_queued: Arc<AtomicBool>,
+    pub(crate) text_queued: Arc<AtomicBool>,
     pub(crate) kill: Arc<watch::Sender<Option<u16>>>,
 }
 
 impl Link {
     pub(crate) fn new() -> (Self, LinkRx) {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(LINK_QUEUE_FRAMES);
         let queued = Arc::new(AtomicUsize::new(0));
+        let pong_queued = Arc::new(AtomicBool::new(false));
+        let text_queued = Arc::new(AtomicBool::new(false));
         let kill = Arc::new(watch::Sender::new(None));
         (
             Self {
                 tx,
                 queued: Arc::clone(&queued),
+                pong_queued: Arc::clone(&pong_queued),
+                text_queued: Arc::clone(&text_queued),
                 kill: Arc::clone(&kill),
             },
-            LinkRx { rx, queued, kill },
+            LinkRx {
+                rx,
+                queued,
+                pong_queued,
+                text_queued,
+                kill,
+            },
         )
+    }
+
+    /// `false` only when the queue is full; the socket is then killed with `full_code`.
+    fn push(&self, out: Out, full_code: u16) -> bool {
+        match self.tx.try_send(out) {
+            Ok(()) | Err(TrySendError::Closed(_)) => true,
+            Err(TrySendError::Full(_)) => {
+                self.kill(full_code);
+                false
+            }
+        }
     }
 
     /// Relay-originated frames (control ops, `HOST_DOWN`/`HOST_UP`); not counted against the buffer.
     pub(crate) fn ctl(&self, frame: Vec<u8>) {
-        let _ = self.tx.send(Out::Bin(frame, false));
+        self.push(Out::Bin(frame, false), CLOSE_OVERFLOW);
     }
 
-    /// Bridged data. `false` means the byte queue would pass `cap`; nothing was queued.
+    /// Bridged data. `false` means the byte queue would pass `cap` or the frame queue is full;
+    /// nothing was queued.
     pub(crate) fn data(&self, frame: Vec<u8>, cap: usize) -> bool {
         let n = frame.len();
         let before = self.queued.fetch_add(n, Ordering::AcqRel);
-        if before.saturating_add(n) > cap {
+        if before.saturating_add(n) > cap || !self.push(Out::Bin(frame, true), CLOSE_OVERFLOW) {
             self.queued.fetch_sub(n, Ordering::AcqRel);
             return false;
         }
-        let _ = self.tx.send(Out::Bin(frame, true));
         true
     }
 
+    /// At most one text reply waits in the queue; more are dropped.
     pub(crate) fn text(&self, t: &'static str) {
-        let _ = self.tx.send(Out::Text(t));
+        if !self.text_queued.swap(true, Ordering::AcqRel) {
+            self.push(Out::Text(t), CLOSE_OVERFLOW);
+        }
     }
 
+    /// At most one Pong waits in the queue; more are dropped.
     pub(crate) fn pong(&self, p: Vec<u8>) {
-        let _ = self.tx.send(Out::Pong(p));
+        if !self.pong_queued.swap(true, Ordering::AcqRel) {
+            self.push(Out::Pong(p), CLOSE_OVERFLOW);
+        }
     }
 
     pub(crate) fn close(&self, code: u16) {
-        let _ = self.tx.send(Out::Close(code));
+        self.push(Out::Close(code), code);
     }
 
     pub(crate) fn kill(&self, code: u16) {
@@ -206,6 +243,7 @@ pub(crate) struct Hub {
     next_id: AtomicU64,
     rooms: Mutex<HashMap<[u8; HID_ID_LEN], Room>>,
     pub(crate) ips: Mutex<IpTable>,
+    trust: ProxyTrust,
 }
 
 type Rooms<'a> = MutexGuard<'a, HashMap<[u8; HID_ID_LEN], Room>>;
@@ -215,6 +253,10 @@ impl Hub {
         let mut local_key = [0u8; 32];
         let _ = getrandom::getrandom(&mut local_key);
         let ips = IpTable::new(cfg.ip.clone());
+        let trust = ProxyTrust {
+            loopback: cfg.trust_proxy,
+            cidrs: cfg.trusted_proxy_cidrs.clone(),
+        };
         Self {
             cfg,
             max_rooms: max_rooms.max(1),
@@ -223,6 +265,7 @@ impl Hub {
             next_id: AtomicU64::new(1),
             rooms: Mutex::new(HashMap::new()),
             ips: Mutex::new(ips),
+            trust,
         }
     }
 
@@ -236,6 +279,10 @@ impl Hub {
         self.ips
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) const fn proxy_trust(&self) -> &ProxyTrust {
+        &self.trust
     }
 
     pub(crate) fn now_ms(&self) -> u64 {
@@ -298,15 +345,14 @@ impl Hub {
                 Some(b) => PhoneAct::Forward(b.pipe_link.clone(), Arc::clone(&b.act)),
                 None => PhoneAct::Close(CLOSE_PARTNER_GONE),
             },
-            PhoneState::Pending { .. } => PhoneAct::Close(CLOSE_PROTOCOL),
-            PhoneState::Open | PhoneState::Waiting => {
+            // A waiting phone sends its fresh CH only after HOST_UP.
+            PhoneState::Pending { .. } | PhoneState::Waiting => PhoneAct::Close(CLOSE_PROTOCOL),
+            PhoneState::Open => {
                 if frame.len() != CH_LEN || frame.first() != Some(&CH_TYPE) {
                     return PhoneAct::Close(CLOSE_PROTOCOL);
                 }
                 let Some(host) = room.host.as_ref() else {
-                    if state == PhoneState::Open
-                        && room.count(|s| *s == PhoneState::Waiting) >= cfg.max_waiting
-                    {
+                    if room.count(|s| *s == PhoneState::Waiting) >= cfg.max_waiting {
                         return PhoneAct::Close(CLOSE_LIMIT);
                     }
                     if let Some(p) = room.phones.get_mut(&id) {
@@ -341,7 +387,7 @@ impl Hub {
                 let Ok(ch) = <[u8; CH_LEN]>::try_from(frame) else {
                     return PhoneAct::Close(CLOSE_PROTOCOL);
                 };
-                let peer = peer_id(&self.local_key, &ip_octets(p.ip));
+                let peer = peer_id(&self.local_key, &ip_octets(ip_key(p.ip)));
                 p.state = PhoneState::Pending {
                     conn,
                     since: Instant::now(),
@@ -567,5 +613,66 @@ pub(crate) fn ip_octets(ip: IpAddr) -> Vec<u8> {
     match ip {
         IpAddr::V4(v4) => v4.octets().to_vec(),
         IpAddr::V6(v6) => v6.octets().to_vec(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drain(rx: &mut LinkRx) -> Vec<Out> {
+        let mut v = Vec::new();
+        while let Ok(o) = rx.rx.try_recv() {
+            v.push(o);
+        }
+        v
+    }
+
+    #[test]
+    fn pongs_and_text_pongs_coalesce_to_one_each() {
+        let (link, mut rx) = Link::new();
+        for i in 0..1000u32 {
+            link.pong(i.to_be_bytes().to_vec());
+            link.text("pong");
+        }
+        let out = drain(&mut rx);
+        assert_eq!(out.len(), 2);
+        assert!(matches!(&out[0], Out::Pong(p) if p == &0u32.to_be_bytes()));
+        assert!(matches!(out[1], Out::Text("pong")));
+        assert!(rx.kill.borrow().is_none());
+
+        rx.pong_queued.store(false, Ordering::Release);
+        rx.text_queued.store(false, Ordering::Release);
+        link.pong(vec![1]);
+        link.text("pong");
+        assert_eq!(drain(&mut rx).len(), 2);
+    }
+
+    #[test]
+    fn a_full_frame_queue_refuses_data_and_kills_with_4507() {
+        let (link, mut rx) = Link::new();
+        for _ in 0..LINK_QUEUE_FRAMES {
+            assert!(link.data(vec![0], usize::MAX));
+        }
+        assert!(rx.kill.borrow().is_none());
+        assert!(!link.data(vec![0], usize::MAX));
+        assert_eq!(*rx.kill.borrow(), Some(CLOSE_OVERFLOW));
+        assert_eq!(rx.queued.load(Ordering::Acquire), LINK_QUEUE_FRAMES);
+        assert_eq!(drain(&mut rx).len(), LINK_QUEUE_FRAMES);
+
+        let (link, rx) = Link::new();
+        for _ in 0..=LINK_QUEUE_FRAMES {
+            link.ctl(vec![HOST_DOWN]);
+        }
+        assert_eq!(*rx.kill.borrow(), Some(CLOSE_OVERFLOW));
+    }
+
+    #[test]
+    fn byte_cap_still_applies() {
+        let (link, rx) = Link::new();
+        assert!(link.data(vec![0; 10], 15));
+        assert!(!link.data(vec![0; 10], 15));
+        assert_eq!(rx.queued.load(Ordering::Acquire), 10);
+        assert!(rx.kill.borrow().is_none());
     }
 }

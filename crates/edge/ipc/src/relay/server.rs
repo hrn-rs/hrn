@@ -17,6 +17,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::net::TcpStream;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const VIEWER_HTML: &str = include_str!("../../data/share_viewer.html");
 /// Maximum time allowed for an HTTP/1.1 client to finish sending request headers.
@@ -30,7 +31,18 @@ pub(crate) struct RelayState {
     pub(crate) blobs: BlobStore,
     pub(crate) rooms: RoomHub,
     pub(crate) v2: Arc<super::v2::V2Hub>,
+    v1: V1Access,
 }
+
+/// Whether the v1 routes answer, and the slots they share when v2 runs beside them.
+enum V1Access {
+    Off,
+    Open,
+    Limited(Arc<Semaphore>),
+}
+
+/// A v1 request may hold this share of `max_connections` while v2 is on.
+const V1_CONNECTION_DIVISOR: usize = 4;
 
 impl RelayState {
     pub(crate) fn new(cfg: RelayConfig) -> Self {
@@ -48,11 +60,19 @@ impl RelayState {
             cfg.on_frame.clone(),
         );
         let v2 = Arc::new(super::v2::V2Hub::new(cfg.v2.clone(), cfg.max_rooms));
+        let v1 = match (cfg.v2.op_token.is_some(), cfg.enable_v1_public) {
+            (false, _) => V1Access::Open,
+            (true, false) => V1Access::Off,
+            (true, true) => V1Access::Limited(Arc::new(Semaphore::new(
+                (cfg.max_connections / V1_CONNECTION_DIVISOR).max(1),
+            ))),
+        };
         Self {
             cfg,
             blobs,
             rooms,
             v2,
+            v1,
         }
     }
 }
@@ -81,15 +101,38 @@ async fn route_request(
     let path = req.uri().path().to_owned();
     let query = req.uri().query().map(str::to_owned);
 
+    let v1 = path == "/s" || path.starts_with("/s/") || path.starts_with("/r/");
+    let slot = if v1 {
+        match v1_slot(&state) {
+            Ok(slot) => slot,
+            Err((status, msg)) => return plain_error(status, msg),
+        }
+    } else {
+        None
+    };
     match (method, path.as_str()) {
         (Method::GET, "/healthz") => healthz(&state),
         (Method::GET, "/") => viewer_response(),
         (Method::GET, "/manifest.json") => manifest_response(),
         (Method::POST, "/s") => handle_post_blob(req, &state).await,
         (Method::GET, p) if p.starts_with("/s/") => handle_get_share(p, &state),
-        (Method::GET, p) if p.starts_with("/r/") => handle_ws_room(req, p, query.as_deref(), state),
+        (Method::GET, p) if p.starts_with("/r/") => {
+            handle_ws_room(req, p, query.as_deref(), state, slot)
+        }
         (Method::GET, p) if p.starts_with("/h/") => super::v2::route(req, p, peer, &state.v2),
         _ => plain_error(StatusCode::NOT_FOUND, "not found"),
+    }
+}
+
+/// `Ok(Some)` must be held until the request or socket ends.
+fn v1_slot(state: &RelayState) -> Result<Option<OwnedSemaphorePermit>, (StatusCode, &'static str)> {
+    match &state.v1 {
+        V1Access::Open => Ok(None),
+        V1Access::Off => Err((StatusCode::NOT_FOUND, "not found")),
+        V1Access::Limited(sem) => Arc::clone(sem)
+            .try_acquire_owned()
+            .map(Some)
+            .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "v1 relay busy")),
     }
 }
 
@@ -170,6 +213,7 @@ fn handle_ws_room(
     path: &str,
     query: Option<&str>,
     state: Arc<RelayState>,
+    slot: Option<OwnedSemaphorePermit>,
 ) -> Response<Full<Bytes>> {
     let room_id = path
         .strip_prefix("/r/")
@@ -216,6 +260,7 @@ fn handle_ws_room(
     let max_frame = state.cfg.max_ws_frame_bytes;
     let on_upgrade = hyper::upgrade::on(req);
     tokio::spawn(async move {
+        let _slot = slot;
         let Ok(upgraded) = on_upgrade.await else {
             return;
         };

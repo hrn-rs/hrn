@@ -73,6 +73,9 @@ pub struct RelayConfig {
     pub on_frame: Option<FrameObserver>,
     /// Relay v2 (`/h/<hid>/...`); off without an operator token.
     pub v2: v2::RelayV2Config,
+    /// Keep the unauthenticated v1 routes (`/s`, `/r/`) when v2 is on. They are always on
+    /// without an operator token; with one they answer 404 unless this is set.
+    pub enable_v1_public: bool,
 }
 
 impl Default for RelayConfig {
@@ -90,6 +93,7 @@ impl Default for RelayConfig {
             max_connections: DEFAULT_MAX_CONNECTIONS,
             on_frame: None,
             v2: v2::RelayV2Config::default(),
+            enable_v1_public: false,
         }
     }
 }

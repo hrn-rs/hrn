@@ -676,3 +676,112 @@ async fn pwa_worker_and_icons_are_served_under_the_hid_path() {
         .expect("other");
     assert_eq!(bad.status, http::StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn waiting_phone_that_sends_again_before_host_up_is_closed_4400() {
+    let env = Env::new(RelayV2Config::default()).await;
+    let mut phone = env.phone().await;
+    phone.send_binary(&ch(1)).await.expect("ch");
+    assert_eq!(bin(&mut phone).await, vec![HOST_DOWN]);
+    phone.send_text("ping").await.expect("ping");
+    assert_eq!(next(&mut phone).await, WsMsg::Text("pong".into()));
+    phone.send_binary(&ch(2)).await.expect("second ch");
+    assert_eq!(closed(&mut phone).await, 4400);
+}
+
+/// Raw upgrade, so the test can send a frame the reader fails on and then keep the socket open.
+async fn raw_phone(env: &Env) -> tokio::net::TcpStream {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(env.relay.addr())
+        .await
+        .expect("connect");
+    let req = format!(
+        "GET /h/{}/ws/c HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        env.hid,
+        env.relay.addr()
+    );
+    s.write_all(req.as_bytes()).await.expect("request");
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        let n = tokio::time::timeout(T, s.read(&mut b))
+            .await
+            .expect("head")
+            .expect("read");
+        assert_eq!(n, 1, "eof in response head");
+        head.push(b[0]);
+    }
+    assert!(
+        head.starts_with(b"HTTP/1.1 101"),
+        "{}",
+        String::from_utf8_lossy(&head)
+    );
+    s
+}
+
+#[tokio::test]
+async fn a_read_error_after_a_relay_close_releases_the_socket_at_once() {
+    use tokio::io::AsyncWriteExt;
+    let env = Env::new(RelayV2Config {
+        ip: IpLimits {
+            sockets_per_ip: 1,
+            upgrade_burst: 64,
+            ..IpLimits::default()
+        },
+        ..RelayV2Config::default()
+    })
+    .await;
+    let mut s = raw_phone(&env).await;
+    // Masked text frame "x": a protocol error, so the relay closes with 4400 and reads on.
+    s.write_all(&[0x81, 0x81, 0, 0, 0, 0, b'x'])
+        .await
+        .expect("text");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Closing with the close frame unread resets the connection; the relay's reads then fail.
+    drop(s);
+
+    let start = Instant::now();
+    loop {
+        if env.phone_from(&[]).await.is_ok() {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "socket slot still held after a read error"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn forwarded_for_from_a_trusted_proxy_cidr() {
+    let limits = IpLimits {
+        sockets_per_ip: 1,
+        ..IpLimits::default()
+    };
+    let env = Env::new(RelayV2Config {
+        ip: limits,
+        trusted_proxy_cidrs: vec!["127.0.0.0/8".parse().expect("cidr")],
+        ..RelayV2Config::default()
+    })
+    .await;
+    let _a = env
+        .phone_from(&[("X-Forwarded-For", "198.51.100.1")])
+        .await
+        .expect("first");
+    let _b = env
+        .phone_from(&[("X-Forwarded-For", "198.51.100.2")])
+        .await
+        .expect("different forwarded ip");
+    let _c = env
+        .phone_from(&[("X-Forwarded-For", "2001:db8:1:2::1")])
+        .await
+        .expect("v6");
+    let err = env
+        .phone_from(&[("X-Forwarded-For", "2001:db8:1:2::2")])
+        .await
+        .err()
+        .expect("same /64");
+    assert_eq!(err.code(), "provider");
+}

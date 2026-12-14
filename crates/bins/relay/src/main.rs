@@ -28,9 +28,18 @@ struct Cli {
     /// Relay v2 operator token from this env var (default `HRN_RELAY_TOKEN`).
     #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = DEFAULT_TOKEN_ENV)]
     token_env: Option<String>,
-    /// Take phone IPs from `X-Forwarded-For` (behind Caddy or nginx on this machine).
+    /// Take phone IPs from `X-Forwarded-For` sent by a loopback peer (Caddy or nginx on this
+    /// machine).
     #[arg(long)]
     trust_proxy: bool,
+    /// Also take `X-Forwarded-For` from peers in this range (a proxy on another machine);
+    /// repeatable.
+    #[arg(long, value_name = "CIDR")]
+    trusted_proxy_cidr: Vec<v2::Cidr>,
+    /// Keep the unauthenticated v1 share and room routes (`/s`, `/r/`) while relay v2 is on;
+    /// they get a quarter of `--max-connections`.
+    #[arg(long)]
+    enable_v1_public: bool,
     /// Listen address (default loopback `127.0.0.1:8787`; pass `0.0.0.0:8787` for LAN).
     #[arg(long, default_value = "127.0.0.1:8787")]
     listen: String,
@@ -104,14 +113,16 @@ async fn run(cli: Cli) -> Result<()> {
         v2: v2::RelayV2Config {
             op_token: op_token.map(Arc::from),
             trust_proxy: cli.trust_proxy,
+            trusted_proxy_cidrs: cli.trusted_proxy_cidr.clone(),
             ..v2::RelayV2Config::default()
         },
+        enable_v1_public: cli.enable_v1_public,
     };
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|e| HrnError::Io(format!("bind `{addr}`: {e}")))?;
     let handle = serve(listener, cfg).await?;
-    if v2_on && addr.ip().is_loopback() && !cli.trust_proxy {
+    if v2_on && addr.ip().is_loopback() && !cli.trust_proxy && cli.trusted_proxy_cidr.is_empty() {
         write_stderr(
             "warning: listening on loopback without --trust-proxy; behind a reverse proxy every \
              phone shares the proxy's IP and its per-IP limits\n",
@@ -120,10 +131,10 @@ async fn run(cli: Cli) -> Result<()> {
     write_stdout(&format!(
         "hrn-relay listening on {} (relay v2 {})\nPress Ctrl+C to stop.\n",
         handle.base_url(),
-        if v2_on {
-            "on"
-        } else {
-            "off: no operator token"
+        match (v2_on, cli.enable_v1_public) {
+            (true, true) => "on, v1 routes on",
+            (true, false) => "on, v1 routes off",
+            (false, _) => "off: no operator token",
         }
     ));
     let _ = tokio::signal::ctrl_c().await;
@@ -162,5 +173,28 @@ fn main() -> ExitCode {
             write_stderr(&format!("error: {err}\n"));
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_and_v1_flags_parse() {
+        let cli = Cli::try_parse_from([
+            "hrn-relay",
+            "--trusted-proxy-cidr",
+            "10.0.0.0/8",
+            "--trusted-proxy-cidr",
+            "2001:db8::/32",
+            "--enable-v1-public",
+        ])
+        .expect("parse");
+        assert_eq!(cli.trusted_proxy_cidr.len(), 2);
+        assert!(cli.enable_v1_public);
+        let cli = Cli::try_parse_from(["hrn-relay"]).expect("defaults");
+        assert!(cli.trusted_proxy_cidr.is_empty() && !cli.enable_v1_public);
+        assert!(Cli::try_parse_from(["hrn-relay", "--trusted-proxy-cidr", "10.0.0.0/40"]).is_err());
     }
 }

@@ -280,4 +280,106 @@ mod tests {
 
         handle.shutdown().await;
     }
+
+    const TOKEN: &str = "kHyLvWvaJEWdbcgQx68L-o9Y6GiONPNDdlEo0K_phrs";
+
+    async fn status(http: &HttpClient, url: &str) -> http::StatusCode {
+        http.get(url, &[], Duration::from_secs(5), 256 * 1024)
+            .await
+            .expect("get")
+            .status
+    }
+
+    #[tokio::test]
+    async fn v1_routes_are_off_with_an_operator_token_unless_opted_in() {
+        let http = HttpClient::new().expect("http");
+        let v2 = || v2::RelayV2Config {
+            op_token: Some(std::sync::Arc::from(TOKEN)),
+            ..v2::RelayV2Config::default()
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let off = serve(
+            listener,
+            RelayConfig {
+                v2: v2(),
+                ..RelayConfig::default()
+            },
+        )
+        .await
+        .expect("serve");
+        let base = off.base_url();
+        for path in [
+            "/s/share_id_1234",
+            "/s/share_id_1234/raw",
+            "/r/room_v1_gate",
+        ] {
+            assert_eq!(
+                status(&http, &format!("{base}{path}")).await,
+                http::StatusCode::NOT_FOUND,
+                "{path}"
+            );
+        }
+        let ws = base.replacen("http://", "ws://", 1);
+        assert!(
+            connect_ws(&format!("{ws}/r/room_v1_gate?role=host"))
+                .await
+                .is_err()
+        );
+        let posted = http
+            .post_raw(
+                &format!("{base}/s"),
+                &[],
+                Bytes::from(vec![0u8; 64]),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("post");
+        assert_eq!(posted.status, http::StatusCode::NOT_FOUND);
+        assert_eq!(
+            status(&http, &format!("{base}/healthz")).await,
+            http::StatusCode::OK
+        );
+        off.shutdown().await;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let on = serve(
+            listener,
+            RelayConfig {
+                v2: v2(),
+                enable_v1_public: true,
+                max_connections: 8,
+                ..RelayConfig::default()
+            },
+        )
+        .await
+        .expect("serve");
+        let base = on.base_url();
+        let ws = base.replacen("http://", "ws://", 1);
+        let first = connect_ws(&format!("{ws}/r/room_v1_gate?role=host"))
+            .await
+            .expect("v1 slot 1");
+        let second = connect_ws(&format!("{ws}/r/room_v1_gate?role=guest"))
+            .await
+            .expect("v1 slot 2");
+        assert_eq!(
+            status(&http, &format!("{base}/s/share_id_1234")).await,
+            http::StatusCode::SERVICE_UNAVAILABLE,
+            "v1 has max_connections / 4 slots"
+        );
+        assert_eq!(
+            status(&http, &format!("{base}/h/not_a_hid/")).await,
+            http::StatusCode::NOT_FOUND,
+            "v2 still answers"
+        );
+        drop((first, second));
+        let start = std::time::Instant::now();
+        while status(&http, &format!("{base}/s/share_id_1234")).await != http::StatusCode::OK {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "v1 slot not released"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        on.shutdown().await;
+    }
 }
