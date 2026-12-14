@@ -50,6 +50,8 @@ use std::time::Duration;
 pub(crate) const MAX_META_BYTES: usize = 1024 * 1024;
 /// Maximum response and extraction size for a release binary or archive (128 MiB).
 pub(crate) const MAX_ASSET_BYTES: usize = 128 * 1024 * 1024;
+/// Longest version or tag accepted from release metadata or the update cache.
+pub(crate) const MAX_VERSION_LEN: usize = 64;
 /// Maximum HTTP redirect hops allowed while downloading release metadata or assets.
 const MAX_REDIRECTS: usize = 5;
 /// Allowed GitHub hostnames for production update requests (HTTPS only).
@@ -252,36 +254,65 @@ pub(crate) fn parse_release_response(body: &str, channel: UpdateChannel) -> Resu
     }
 }
 
-/// Compare two version strings (leading `v` stripped). Returns `true` when `remote` is newer.
+/// Compare two version strings (leading `v` stripped). Returns `true` when `remote` is newer;
+/// `false` when either side is not a strict `MAJOR.MINOR.PATCH[-pre][+build]`.
 pub(crate) fn is_newer_version(current: &str, remote: &str) -> bool {
-    let cur = parse_semver_tuple(current);
-    let rem = parse_semver_tuple(remote);
-    match (cur, rem) {
-        (Some((c_maj, c_min, c_pat, c_pre)), Some((r_maj, r_min, r_pat, r_pre))) => {
-            if (r_maj, r_min, r_pat) != (c_maj, c_min, c_pat) {
-                return (r_maj, r_min, r_pat) > (c_maj, c_min, c_pat);
-            }
-            match (c_pre.is_empty(), r_pre.is_empty()) {
-                (false, true) => true,
-                (true, false) => false,
-                _ => r_pre > c_pre,
-            }
-        }
-        _ => current.trim_start_matches('v') != remote.trim_start_matches('v'),
+    let (Some((c_maj, c_min, c_pat, c_pre)), Some((r_maj, r_min, r_pat, r_pre))) =
+        (parse_semver_tuple(current), parse_semver_tuple(remote))
+    else {
+        return false;
+    };
+    if (r_maj, r_min, r_pat) != (c_maj, c_min, c_pat) {
+        return (r_maj, r_min, r_pat) > (c_maj, c_min, c_pat);
+    }
+    match (c_pre.is_empty(), r_pre.is_empty()) {
+        (false, true) => true,
+        (true, false) => false,
+        _ => r_pre > c_pre,
     }
 }
 
+/// `v1.2.3` / `1.2.3-rc.1` -> the version without its `v`; `None` for anything else.
+pub(crate) fn release_version(tag: &str) -> Option<String> {
+    parse_semver_tuple(tag)?;
+    Some(tag.strip_prefix('v').unwrap_or(tag).to_owned())
+}
+
 fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64, String)> {
-    let cleaned = raw.trim().trim_start_matches('v');
-    let (core, pre) = match cleaned.split_once('-') {
-        Some((c, p)) => (c, p.split('+').next().unwrap_or(p).to_owned()),
-        None => (cleaned.split('+').next().unwrap_or(cleaned), String::new()),
+    let cleaned = raw.strip_prefix('v').unwrap_or(raw);
+    if cleaned.is_empty()
+        || cleaned.len() > MAX_VERSION_LEN
+        || !cleaned
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+    {
+        return None;
+    }
+    let dotted = |s: &str| !s.is_empty() && s.split('.').all(|part| !part.is_empty());
+    let (rest, build) = match cleaned.split_once('+') {
+        Some((rest, build)) => (rest, Some(build)),
+        None => (cleaned, None),
     };
-    let mut nums = core.split('.');
-    let maj = nums.next()?.parse::<u64>().ok()?;
-    let min = nums.next()?.parse::<u64>().ok()?;
-    let pat = nums.next()?.parse::<u64>().ok()?;
-    Some((maj, min, pat, pre))
+    if build.is_some_and(|b| !dotted(b) || b.contains('+')) {
+        return None;
+    }
+    let (core, pre) = match rest.split_once('-') {
+        Some((core, pre)) if dotted(pre) => (core, pre),
+        Some(_) => return None,
+        None => (rest, ""),
+    };
+    let mut nums = core.split('.').map(|n| {
+        (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| n.parse::<u64>().ok())
+            .flatten()
+    });
+    let maj = nums.next()??;
+    let min = nums.next()??;
+    let pat = nums.next()??;
+    if nums.next().is_some() {
+        return None;
+    }
+    Some((maj, min, pat, pre.to_owned()))
 }
 
 /// Target platform keywords used to select the matching release asset.
@@ -377,34 +408,44 @@ fn is_sums_manifest(lower: &str) -> bool {
     )
 }
 
-/// Extract the exact 64-hex-character SHA-256 digest for `asset_name` from a checksum file.
+/// Extract the 64-hex SHA-256 digest from the line naming exactly `asset_name`. Bare digests
+/// and lines that disagree about the same asset are refused.
 pub(crate) fn parse_sha256_for_asset(body: &str, asset_name: &str) -> Result<String> {
-    let lines: Vec<&str> = body
+    let mut found: Option<String> = None;
+    for line in body
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .collect();
-    if let [single] = lines.as_slice()
-        && is_valid_sha256_hex(single)
     {
-        return Ok(single.to_ascii_lowercase());
-    }
-    for line in lines {
-        let mut parts = line.split_whitespace();
-        let Some(digest) = parts.next() else {
+        let Some((digest, rest)) = line.split_once(char::is_whitespace) else {
             continue;
         };
-        let Some(raw_name) = parts.next() else {
+        let name = rest.trim_start();
+        let name = name.strip_prefix('*').unwrap_or(name);
+        let name = name.strip_prefix("./").unwrap_or(name);
+        if name != asset_name {
             continue;
-        };
-        let cleaned_name = raw_name.trim_start_matches('*').trim_start_matches("./");
-        if cleaned_name == asset_name && is_valid_sha256_hex(digest) {
-            return Ok(digest.to_ascii_lowercase());
+        }
+        if !is_valid_sha256_hex(digest) {
+            return Err(HrnError::Tool(format!(
+                "malformed SHA-256 entry for `{asset_name}`"
+            )));
+        }
+        let digest = digest.to_ascii_lowercase();
+        match &found {
+            Some(prev) if *prev != digest => {
+                return Err(HrnError::Tool(format!(
+                    "conflicting SHA-256 entries for `{asset_name}`"
+                )));
+            }
+            _ => found = Some(digest),
         }
     }
-    Err(HrnError::Tool(format!(
-        "no valid 64-hex SHA-256 entry found for `{asset_name}`"
-    )))
+    found.ok_or_else(|| {
+        HrnError::Tool(format!(
+            "no valid 64-hex SHA-256 entry found for `{asset_name}`"
+        ))
+    })
 }
 
 fn is_valid_sha256_hex(s: &str) -> bool {
@@ -576,12 +617,44 @@ pub(crate) async fn run_cli(
     }
     let target_exe = target_exe
         .ok_or_else(|| HrnError::Tool("cannot locate the running hrn executable".to_owned()))?;
+    if let Some(dir) = data_dir {
+        refuse_if_daemon_runs_from(&dir.join("run.json"), &target_exe)?;
+    }
     install_release(&client, &release, &target_exe, None).await?;
     out(&format!(
         "Updated {} to {safe_tag} (SHA-256 verified).\n",
         hrn_exe_name(),
     ));
     Ok(ExitCode::SUCCESS)
+}
+
+/// Refuse to swap out `target` while the daemon named in `run_file` is alive and was started
+/// from it. A run file without `exe` comes from an older daemon and counts as a match.
+fn refuse_if_daemon_runs_from(run_file: &Path, target: &Path) -> Result {
+    let Ok(run) = hrn_edge_ipc::read_run_file(run_file) else {
+        return Ok(());
+    };
+    if !crate::session_lock::is_pid_alive(run.pid) {
+        return Ok(());
+    }
+    let same = run.exe.as_deref().is_none_or(|exe| {
+        let exe = Path::new(exe);
+        match (fs::canonicalize(exe), fs::canonicalize(target)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => exe == target,
+        }
+    });
+    if !same {
+        return Ok(());
+    }
+    Err(HrnError::InvalidState(format!(
+        "the running hrn daemon (pid {}) was started from `{}`; refusing to replace it. \
+         Stage the update instead (hrn-desk Update, or `POST /v1/update/stage`, which writes `{}`) \
+         and switch to it once the daemon has exited, or stop the daemon and run `hrn update` again",
+        run.pid,
+        target.display(),
+        check::staged_path(target).display()
+    )))
 }
 
 /// Verify and install `release` over `target_exe` (and `hrn-ast` beside it).

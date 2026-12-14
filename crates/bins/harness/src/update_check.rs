@@ -5,7 +5,8 @@
 use super::{
     MAX_ASSET_BYTES, MAX_META_BYTES, ReleaseInfo, UpdateChannel, current_target_triple_hints,
     http_fetch, http_get_verified, is_newer_version, parse_release_response,
-    parse_sha256_for_asset, select_release_assets, upstream_error, validate_hop_url, verify_sha256,
+    parse_sha256_for_asset, release_version, select_release_assets, upstream_error,
+    validate_hop_url, validate_repo_slug, validate_update_url, verify_sha256,
 };
 use crate::update_archive::{ExtractedBinaries, extract_release_binaries, hrn_ast_exe_name};
 use hrn_edge_http::HttpClient;
@@ -23,7 +24,6 @@ pub(crate) const NO_UPDATE_CHECK_ENV: &str = "HRN_NO_UPDATE_CHECK";
 /// Cache file name inside the per-user data directory.
 pub(crate) const CACHE_FILE: &str = "update-check.json";
 const MAX_CACHE_BYTES: u64 = 64 * 1024;
-const MAX_TAG_LEN: usize = 64;
 
 static WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -122,7 +122,8 @@ pub(crate) struct UpdateCache {
 }
 
 impl UpdateCache {
-    /// Read the cache; a missing, oversized or corrupt file reads as empty.
+    /// Read the cache; a missing, oversized or corrupt file reads as empty, and fields that
+    /// fail validation read as unset.
     pub(crate) fn load(path: &Path) -> Self {
         let Ok(meta) = fs::symlink_metadata(path) else {
             return Self::default();
@@ -132,8 +133,40 @@ impl UpdateCache {
         }
         fs::read(path)
             .ok()
-            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .and_then(|raw| serde_json::from_slice::<Self>(&raw).ok())
+            .map(Self::sanitized)
             .unwrap_or_default()
+    }
+
+    fn sanitized(mut self) -> Self {
+        let plain = |v: &Option<String>| v.as_deref().is_some_and(is_plain_version);
+        if !plain(&self.latest_version) {
+            self.latest_version = None;
+            self.etag = None;
+        }
+        if !plain(&self.dismissed_version) {
+            self.dismissed_version = None;
+        }
+        if !plain(&self.staged_version) {
+            self.staged_version = None;
+        }
+        if self.etag.as_deref().is_some_and(|t| !is_header_safe(t)) {
+            self.etag = None;
+        }
+        let repo = self
+            .source
+            .as_deref()
+            .and_then(|s| s.split_once('@'))
+            .map(|(repo, _)| repo)
+            .filter(|repo| validate_repo_slug(repo).is_ok());
+        let url_ok = match (&self.release_url, repo, &self.latest_version) {
+            (Some(url), Some(repo), Some(latest)) => is_release_page_url(url, repo, latest),
+            _ => false,
+        };
+        if !url_ok {
+            self.release_url = None;
+        }
+        self
     }
 
     pub(crate) fn save(&self, path: &Path) -> Result {
@@ -300,12 +333,7 @@ pub(crate) fn tag_from_release_location(location: &str, repo: &str) -> Result<St
                 "releases/latest redirected somewhere unexpected: `{location}`"
             ))
         })?;
-    let valid = !tag.is_empty()
-        && tag.len() <= MAX_TAG_LEN
-        && tag
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'));
-    if !valid {
+    if release_version(tag).is_none() {
         return Err(HrnError::Tool(format!(
             "releases/latest redirected to an invalid tag: `{location}`"
         )));
@@ -313,8 +341,29 @@ pub(crate) fn tag_from_release_location(location: &str, repo: &str) -> Result<St
     Ok(tag.to_owned())
 }
 
-fn plain_version(tag: &str) -> String {
-    tag.trim().trim_start_matches('v').to_owned()
+fn is_plain_version(v: &str) -> bool {
+    release_version(v).as_deref() == Some(v)
+}
+
+fn valid_release_version(tag: &str) -> Result<String> {
+    release_version(tag)
+        .ok_or_else(|| HrnError::Tool("release tag is not a valid version".to_owned()))
+}
+
+/// `https://github.com/<repo>/releases/tag/<tag>`, the only release page link we hand out.
+pub(crate) fn release_page_url(repo: &str, tag: &str) -> String {
+    format!("https://github.com/{repo}/releases/tag/{tag}")
+}
+
+/// `url` is the GitHub release page of `<repo>` for a tag whose version is `version`.
+pub(crate) fn is_release_page_url(url: &str, repo: &str, version: &str) -> bool {
+    validate_update_url(url).is_ok()
+        && url
+            .get(.."https://github.com/".len())
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://github.com/"))
+        && !url.contains(['?', '#'])
+        && tag_from_release_location(url, repo)
+            .is_ok_and(|tag| release_version(&tag).as_deref() == Some(version))
 }
 
 /// Run one lookup and fold the answer into `cache` (which the caller saves).
@@ -334,21 +383,24 @@ pub(crate) async fn refresh_cache(
         .map(str::to_owned);
     match lookup_latest(client, ep, repo, channel, etag.as_deref()).await? {
         Lookup::Fresh { release, etag } => {
-            cache.latest_version = Some(plain_version(&release.tag_name));
-            cache.release_url = Some(if release.html_url.is_empty() {
-                format!(
-                    "https://github.com/{repo}/releases/tag/{}",
-                    release.tag_name
-                )
-            } else {
+            let version = valid_release_version(&release.tag_name)?;
+            cache.release_url = Some(if is_release_page_url(&release.html_url, repo, &version) {
                 release.html_url
+            } else {
+                release_page_url(repo, &release.tag_name)
             });
+            cache.latest_version = Some(version);
             cache.etag = etag;
         }
         Lookup::NotModified => {}
         Lookup::Redirected { tag, url } => {
-            cache.latest_version = Some(plain_version(&tag));
-            cache.release_url = Some(url);
+            let version = valid_release_version(&tag)?;
+            cache.release_url = Some(if is_release_page_url(&url, repo, &version) {
+                url
+            } else {
+                release_page_url(repo, &tag)
+            });
+            cache.latest_version = Some(version);
         }
     }
     cache.checked_at = Some(now);
@@ -433,10 +485,10 @@ pub(crate) async fn stage_latest(
     let url = ep.release_url(repo, channel);
     let body = http_get_verified(client, &url, MAX_META_BYTES, ep.prefix()).await?;
     let release = parse_release_response(&String::from_utf8_lossy(&body), channel)?;
-    if !is_newer_version(current, &release.tag_name) {
+    let version = valid_release_version(&release.tag_name)?;
+    if !is_newer_version(current, &version) {
         return Err(HrnError::InvalidState(format!(
-            "hrn v{current} is already up to date (latest: {})",
-            release.tag_name
+            "hrn v{current} is already up to date (latest: {version})"
         )));
     }
     let bins = fetch_verified_binaries(client, &release, ep.prefix()).await?;
@@ -445,7 +497,7 @@ pub(crate) async fn stage_latest(
     if let (Some(ast), Some(dir)) = (bins.hrn_ast, exe.parent()) {
         write_file_replacing(&staged_path(&dir.join(hrn_ast_exe_name())), &ast, true)?;
     }
-    Ok((plain_version(&release.tag_name), target))
+    Ok((version, target))
 }
 
 /// Write `bytes` to a fresh sibling temp file and rename it over `path`.

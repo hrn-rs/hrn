@@ -651,6 +651,7 @@ mod tests {
                 started_at_ms: 1,
                 protocol_version: hrn_edge_ipc::IPC_PROTOCOL_VERSION,
                 capabilities: Vec::new(),
+                exe: None,
             },
         )
         .expect("write run.json");

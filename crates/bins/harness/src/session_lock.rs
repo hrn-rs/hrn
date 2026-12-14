@@ -123,7 +123,7 @@ fn is_stale_corrupt(path: &Path) -> bool {
 }
 
 /// Check whether OS process `pid` is still alive (zero `unsafe`).
-fn is_pid_alive(pid: u32) -> bool {
+pub(crate) fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
