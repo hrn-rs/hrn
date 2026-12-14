@@ -14,7 +14,6 @@ fn decode_and_verify_matrix(qr: &QrMatrix) -> Vec<u8> {
         "invalid QR size {size}"
     );
     let version = (size - 17) / 4;
-    let spec = VERSION_SPECS[version - 1];
 
     // 1. Verify finder patterns, separators, timing patterns, and dark module.
     verify_finder_and_timing(qr, size);
@@ -35,7 +34,17 @@ fn decode_and_verify_matrix(qr: &QrMatrix) -> Vec<u8> {
     );
     let ec_bits = (unmasked_fmt >> 13) & 0b11;
     let mask = (unmasked_fmt >> 10) & 0b111;
-    assert_eq!(ec_bits, FORMAT_EC_LEVEL_L, "EC level must be L (01)");
+    let level = match ec_bits {
+        FORMAT_EC_LEVEL_L => EcLevel::L,
+        FORMAT_EC_LEVEL_M => EcLevel::M,
+        other => panic!("unexpected EC level bits {other:#b}"),
+    };
+    assert_eq!(
+        level,
+        qr.level(),
+        "format bits carry the encoder's EC level"
+    );
+    let spec = level.specs()[version - 1];
 
     // 3. Verify BOTH version info copies + BCH(18,6) check for V >= 7.
     if version >= 7 {
@@ -341,4 +350,54 @@ fn half_block_and_ansi_renderers_produce_consistent_dimensions() {
     assert!(ansi.starts_with("\x1b[47;30m"));
     assert!(ansi.contains("\x1b[0m\n"));
     assert_eq!(ansi.lines().count(), normal.len());
+}
+
+#[test]
+fn level_m_every_version_roundtrips_at_capacity() {
+    for spec in VERSION_SPECS_M {
+        let len = spec.byte_capacity();
+        let payload: Vec<u8> = (0..len)
+            .map(|i| b'A' + u8::try_from(i % 26).expect("mod"))
+            .collect();
+        let qr = QrMatrix::encode_bytes_with(&payload, EcLevel::M).expect("encode");
+        assert_eq!(qr.version(), spec.version, "len {len}");
+        assert_eq!(qr.level(), EcLevel::M);
+        assert_eq!(decode_and_verify_matrix(&qr), payload);
+    }
+    let over = vec![b'x'; VERSION_SPECS_M[MAX_VERSION - 1].byte_capacity() + 1];
+    assert!(QrMatrix::encode_bytes_with(&over, EcLevel::M).is_err());
+}
+
+#[test]
+fn level_m_format_bits_match_iso_table() {
+    // ISO/IEC 18004 Table C.1: Level M (00) with mask 0 -> 0x5412, with mask 5 -> 0x40CE.
+    let fmt0 = bch_remainder(0, FORMAT_BCH_POLY, 11) ^ FORMAT_MASK;
+    assert_eq!(fmt0, 0x5412);
+    let data = (FORMAT_EC_LEVEL_M << 3) | 0b101;
+    let fmt5 = ((data << 10) | bch_remainder(data << 10, FORMAT_BCH_POLY, 11)) ^ FORMAT_MASK;
+    assert_eq!(fmt5, 0x40ce);
+}
+
+#[test]
+fn pair_links_fit_level_m_version_six() {
+    let frag = "AauLmZq0Xb9cDe1FgHi2JkL";
+    let links = [
+        (format!("http://192.168.100.200:48787/#{frag}"), 4),
+        (
+            format!("https://relay.example.net/h/{}/#{frag}", "a".repeat(32)),
+            6,
+        ),
+        (
+            format!(
+                "https://hrn-relay.someacct.workers.dev/h/{}/#{frag}",
+                "b".repeat(32)
+            ),
+            6,
+        ),
+    ];
+    for (url, version) in links {
+        let qr = QrMatrix::encode_with(&url, EcLevel::M).expect("encode");
+        assert_eq!(qr.version(), version, "{url} ({} chars)", url.len());
+        assert_eq!(decode_and_verify_matrix(&qr), url.as_bytes());
+    }
 }

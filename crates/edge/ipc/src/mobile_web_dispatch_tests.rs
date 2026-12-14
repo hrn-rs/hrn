@@ -310,6 +310,7 @@ async fn dispatch_serves_a_request_without_a_hyper_request() {
         proxy_user: None,
         limiter: PairLimiter::default(),
         shutdown_rx,
+        tunnel: None,
     };
     let control = AuthedDevice {
         device_id: "dev_1".to_owned(),

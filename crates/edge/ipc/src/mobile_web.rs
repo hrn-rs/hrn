@@ -17,6 +17,7 @@ use crate::mux_server::{
     resume_cursor_from, upgrade_and_bridge_pty_ws,
 };
 use crate::protocol::{DaemonEvent, OkResponse, SessionSummaryDto, StartTurnRequest, SteerRequest};
+use crate::tunnel::TunnelHost;
 use bytes::Bytes;
 use hrn_kernel::{
     ApprovalRequest, AskRequest, BoxFuture, DagNode, PermissionMode, Result, ThinkingLevel,
@@ -315,13 +316,30 @@ pub(crate) struct ServerState {
     proxy_user: Option<TrustedProxyUser>,
     limiter: PairLimiter,
     shutdown_rx: watch::Receiver<bool>,
+    tunnel: Option<Arc<TunnelHost>>,
 }
 
 impl ServerState {
+    /// Flips to `true` when the listener shuts down.
+    pub(crate) fn shutdown_watch(&self) -> watch::Receiver<bool> {
+        self.shutdown_rx.clone()
+    }
+
+    pub(crate) fn backend_mux(&self) -> Option<Arc<dyn MuxBackend>> {
+        self.backend.mux_backend()
+    }
+
+    fn e2ee_device(&self, device_id: &str) -> Option<crate::remote_e2ee::store::DeviceRecord> {
+        self.tunnel.as_ref()?.devices.get(device_id)
+    }
+
     /// Stop signal for one device's long-lived stream: server shutdown or device revocation.
-    fn stream_stop(&self, device_id: &str) -> watch::Receiver<bool> {
+    pub(crate) fn stream_stop(&self, device_id: &str) -> watch::Receiver<bool> {
         let mut shutdown = self.shutdown_rx.clone();
-        let mut revoked = self.store.revocation_watch(device_id);
+        let mut revoked = match &self.tunnel {
+            Some(t) if t.devices.contains(device_id) => t.devices.revocation_watch(device_id),
+            _ => self.store.revocation_watch(device_id),
+        };
         let (tx, rx) = watch::channel(false);
         if *shutdown.borrow() || *revoked.borrow() {
             let _ = tx.send(true);
@@ -427,13 +445,23 @@ impl MobileWebServer {
         backend: Arc<dyn MobileWebBackend>,
         store: Arc<PairingStore>,
     ) -> Result<MobileWebHandle> {
+        Self::bind_with_tunnel(listen_addr, backend, store, None).await
+    }
+
+    /// Like [`Self::bind_with_store`], also serving the `pq-e2ee-v1` tunnel on `/ws/c`.
+    pub async fn bind_with_tunnel(
+        listen_addr: SocketAddr,
+        backend: Arc<dyn MobileWebBackend>,
+        store: Arc<PairingStore>,
+        tunnel: Option<Arc<TunnelHost>>,
+    ) -> Result<MobileWebHandle> {
         let listener = TcpListener::bind(listen_addr).await?;
         let addr = listener.local_addr()?;
         Ok(Self::spawn(
             Listener::Tcp(listener),
             addr,
             backend,
-            store,
+            (store, tunnel),
             None,
         ))
     }
@@ -464,7 +492,7 @@ impl MobileWebServer {
             Listener::Unix(listener),
             addr,
             backend,
-            store,
+            (store, None),
             proxy_user,
         ))
     }
@@ -473,7 +501,7 @@ impl MobileWebServer {
         listener: Listener,
         addr: SocketAddr,
         backend: Arc<dyn MobileWebBackend>,
-        store: Arc<PairingStore>,
+        (store, tunnel): (Arc<PairingStore>, Option<Arc<TunnelHost>>),
         proxy_user: Option<TrustedProxyUser>,
     ) -> MobileWebHandle {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -483,7 +511,11 @@ impl MobileWebServer {
             proxy_user,
             limiter: PairLimiter::default(),
             shutdown_rx: shutdown_rx.clone(),
+            tunnel,
         });
+        if let Some(t) = &state.tunnel {
+            t.attach_server(&state);
+        }
         let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
         let task_state = Arc::clone(&state);
 
@@ -578,6 +610,10 @@ async fn handle_request(
             "icon-512.png" => png_response(ICON_512),
             "maskable-512.png" => png_response(ICON_MASKABLE_512),
             _ => json_error(PROFILE, StatusCode::NOT_FOUND, "unknown icon"),
+        },
+        (&Method::GET, ["ws", "c"]) => match &state.tunnel {
+            Some(t) => crate::tunnel::direct::upgrade(Arc::clone(t), peer, req),
+            None => json_error(PROFILE, StatusCode::NOT_FOUND, "not found"),
         },
         (&Method::POST, ["api", "pair"]) => handle_pair(&state, peer, req).await,
         (&Method::POST, ["api", "proxy-session"]) => handle_proxy_session(&state, &req),
@@ -746,6 +782,14 @@ pub(crate) async fn dispatch(
     match (method, segs) {
         (&Method::GET, ["api", "me"]) => me_response(state, authed),
         (&Method::POST, ["api", "me", "logout"]) => {
+            if let Some(t) = &state.tunnel
+                && t.devices.contains(&authed.device_id)
+            {
+                return match t.devices.revoke(&authed.device_id) {
+                    Ok(_) => json_ok(PROFILE, StatusCode::OK, &OkResponse { ok: true }),
+                    Err(err) => err_to_response(PROFILE, &err),
+                };
+            }
             state.store.revoke_device(&authed.device_id);
             json_ok(PROFILE, StatusCode::OK, &OkResponse { ok: true })
         }
@@ -996,6 +1040,18 @@ fn stream_opts(
 }
 
 fn me_response(state: &ServerState, authed: &AuthedDevice) -> Response<RespBody> {
+    if let Some(dev) = state.e2ee_device(&authed.device_id) {
+        return json_ok(
+            PROFILE,
+            StatusCode::OK,
+            &MobileMeResponse {
+                device_id: dev.id,
+                name: dev.name,
+                role: authed.role,
+                expires_ms: 0,
+            },
+        );
+    }
     let Some(dev) = state
         .store
         .list_devices()

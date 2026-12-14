@@ -1,5 +1,5 @@
-//! Pure-Rust ISO/IEC 18004 QR code encoder (Byte mode, Error Correction Level L, Versions 1–14)
-//! with compact UTF-8 half-block terminal and TUI renderers.
+//! Pure-Rust ISO/IEC 18004 QR code encoder (Byte mode, Error Correction Level L or M, Versions
+//! 1-14) with compact UTF-8 half-block terminal and TUI renderers.
 
 use hrn_kernel::{HrnError, Result};
 
@@ -8,9 +8,35 @@ const GF_POLY: u8 = 0x1d;
 const FORMAT_BCH_POLY: u32 = 0x537;
 const FORMAT_MASK: u32 = 0x5412;
 const FORMAT_EC_LEVEL_L: u32 = 0b01;
+const FORMAT_EC_LEVEL_M: u32 = 0b00;
 const VERSION_BCH_POLY: u32 = 0x1f25;
 
-/// ISO/IEC 18004 Table 9 parameters for Error Correction Level L, Versions 1 through 14.
+/// Error correction level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EcLevel {
+    /// About 7% recovery; the densest code.
+    L,
+    /// About 15% recovery; used for pairing links shown on screens (3.5).
+    M,
+}
+
+impl EcLevel {
+    const fn format_bits(self) -> u32 {
+        match self {
+            Self::L => FORMAT_EC_LEVEL_L,
+            Self::M => FORMAT_EC_LEVEL_M,
+        }
+    }
+
+    const fn specs(self) -> &'static [VersionSpec; MAX_VERSION] {
+        match self {
+            Self::L => &VERSION_SPECS,
+            Self::M => &VERSION_SPECS_M,
+        }
+    }
+}
+
+/// ISO/IEC 18004 Table 9 parameters for one EC level, Versions 1 through 14.
 #[derive(Clone, Copy)]
 struct VersionSpec {
     version: usize,
@@ -59,10 +85,28 @@ const VERSION_SPECS: [VersionSpec; MAX_VERSION] = [
     VersionSpec::new(14, 581, 30, 4),
 ];
 
+const VERSION_SPECS_M: [VersionSpec; MAX_VERSION] = [
+    VersionSpec::new(1, 26, 10, 1),
+    VersionSpec::new(2, 44, 16, 1),
+    VersionSpec::new(3, 70, 26, 1),
+    VersionSpec::new(4, 100, 18, 2),
+    VersionSpec::new(5, 134, 24, 2),
+    VersionSpec::new(6, 172, 16, 4),
+    VersionSpec::new(7, 196, 18, 4),
+    VersionSpec::new(8, 242, 22, 4),
+    VersionSpec::new(9, 292, 22, 5),
+    VersionSpec::new(10, 346, 26, 5),
+    VersionSpec::new(11, 404, 30, 5),
+    VersionSpec::new(12, 466, 22, 8),
+    VersionSpec::new(13, 532, 22, 9),
+    VersionSpec::new(14, 581, 24, 9),
+];
+
 /// Square QR code module matrix (`true` = dark module, `false` = light module).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QrMatrix {
     size: usize,
+    level: EcLevel,
     modules: Vec<bool>,
 }
 
@@ -72,9 +116,19 @@ impl QrMatrix {
         Self::encode_bytes(text.as_bytes())
     }
 
+    /// Encode a UTF-8 string into the smallest fitting Version 1-14 QR code at `level`.
+    pub fn encode_with(text: &str, level: EcLevel) -> Result<Self> {
+        Self::encode_bytes_with(text.as_bytes(), level)
+    }
+
     /// Encode arbitrary raw bytes into the smallest fitting Version 1–14 Level L QR code.
     pub fn encode_bytes(data: &[u8]) -> Result<Self> {
-        let spec = select_version(data.len())?;
+        Self::encode_bytes_with(data, EcLevel::L)
+    }
+
+    /// Encode raw bytes into the smallest fitting Version 1-14 QR code at `level`.
+    pub fn encode_bytes_with(data: &[u8], level: EcLevel) -> Result<Self> {
+        let spec = select_version(data.len(), level)?;
         let data_cw = encode_byte_mode(data, spec)?;
         let final_cw = build_interleaved_codewords(&data_cw, spec);
         let size = spec.size();
@@ -87,7 +141,7 @@ impl QrMatrix {
         for mask in 0u32..8 {
             let mut candidate = grid.clone();
             apply_mask(&mut candidate, mask);
-            draw_format_bits(&mut candidate, mask);
+            draw_format_bits(&mut candidate, level, mask);
             let penalty = penalty_score(&candidate);
             if penalty < best_penalty {
                 best_penalty = penalty;
@@ -96,8 +150,19 @@ impl QrMatrix {
         }
         Ok(Self {
             size,
+            level,
             modules: best_modules,
         })
+    }
+
+    /// QR version (1-14).
+    pub fn version(&self) -> usize {
+        (self.size - 17) / 4
+    }
+
+    /// Error correction level.
+    pub fn level(&self) -> EcLevel {
+        self.level
     }
 
     /// Width and height of the square matrix in modules (`17 + 4 * version`).
@@ -204,16 +269,14 @@ impl Grid {
     }
 }
 
-fn select_version(payload_len: usize) -> Result<VersionSpec> {
-    if let Some(spec) = VERSION_SPECS
-        .into_iter()
-        .find(|s| payload_len <= s.byte_capacity())
-    {
-        return Ok(spec);
+fn select_version(payload_len: usize, level: EcLevel) -> Result<VersionSpec> {
+    let specs = level.specs();
+    if let Some(spec) = specs.iter().find(|s| payload_len <= s.byte_capacity()) {
+        return Ok(*spec);
     }
-    let max_cap = VERSION_SPECS.last().map_or(0, |s| s.byte_capacity());
+    let max_cap = specs.last().map_or(0, |s| s.byte_capacity());
     Err(HrnError::Config(format!(
-        "QR payload of {payload_len} bytes exceeds Version {MAX_VERSION}-L capacity ({max_cap} bytes)"
+        "QR payload of {payload_len} bytes exceeds Version {MAX_VERSION}-{level:?} capacity ({max_cap} bytes)"
     )))
 }
 
@@ -378,7 +441,7 @@ fn draw_function_patterns(grid: &mut Grid, version: usize) {
             }
         }
     }
-    draw_format_bits(grid, 0);
+    draw_format_bits(grid, EcLevel::L, 0);
     if version >= 7 {
         draw_version_bits(grid, version);
     }
@@ -419,8 +482,8 @@ fn bch_remainder(mut val: u32, poly: u32, poly_bits: u32) -> u32 {
     val
 }
 
-fn draw_format_bits(grid: &mut Grid, mask: u32) {
-    let data = (FORMAT_EC_LEVEL_L << 3) | (mask & 0b111);
+fn draw_format_bits(grid: &mut Grid, level: EcLevel, mask: u32) {
+    let data = (level.format_bits() << 3) | (mask & 0b111);
     let bits = ((data << 10) | bch_remainder(data << 10, FORMAT_BCH_POLY, 11)) ^ FORMAT_MASK;
     let size = grid.size;
     for i in 0usize..=5 {

@@ -131,6 +131,7 @@ pub(crate) async fn dispatch_remote(overlays: &[PathBuf], command: RemoteCommand
         }
         RemoteCommand::Forget { host } => remote::forget(&remote_hosts_location()?, &host)?,
         RemoteCommand::Pair {
+            role: role_flag,
             control: _,
             view,
             bind,
@@ -142,16 +143,30 @@ pub(crate) async fn dispatch_remote(overlays: &[PathBuf], command: RemoteCommand
             trust_user_header,
             proxy_session_mins,
         } => {
-            let role = if view {
+            let role = if view || role_flag.as_deref() == Some("view") {
                 hrn_edge_ipc::MobileRole::View
             } else {
                 hrn_edge_ipc::MobileRole::Control
             };
+            let legacy = bind.is_some()
+                || port.is_some()
+                || public_url.is_some()
+                || listen_unix.is_some()
+                || pair_file.is_some()
+                || trust_user_header.is_some();
+            if !legacy {
+                return crate::remote_pair::run(
+                    &run_file_location()?,
+                    role,
+                    std::time::Duration::from_mins(ttl_mins.max(1)),
+                )
+                .await;
+            }
             crate::remote_web::run_pair(
                 &run_file_location()?,
                 &crate::remote_web::PairOptions {
                     role,
-                    bind,
+                    bind: bind.unwrap_or_else(|| "0.0.0.0:0".to_owned()),
                     port,
                     public_url,
                     ttl_mins,

@@ -24,6 +24,7 @@ pub mod remote_admin;
 pub mod remote_e2ee;
 pub mod server;
 pub mod tool_cli;
+pub mod tunnel;
 
 pub use auth::{
     HostIdentity, RunFile, ct_eq, ensure_host_identity, generate_token, read_run_file,
@@ -80,7 +81,7 @@ pub use protocol::{
     CAP_PTY_JSONL_TRANSCRIPT, CAP_TAB_EVENTS_SSE, CAP_TOOL_DURATION, CAP_TOOL_STATUS,
     CAP_TYPED_ERRORS, DAEMON_CAPABILITIES, daemon_capabilities,
 };
-pub use qr::QrMatrix;
+pub use qr::{EcLevel, QrMatrix};
 pub use relay_ws::{
     ServerWs, ServerWsEvent, ServerWsReader, ServerWsWriter, accept_loopback_ws, base64_decode,
     ws_accept_key,
@@ -91,7 +92,8 @@ pub use remote::{
     validate_fingerprint,
 };
 pub use remote_admin::{
-    CreatePairingRequest, PairingDto, QrDto, RemoteCandidate, RemoteConfigDto, RemoteController,
+    CreatePairingRequest, DecidePairingRequest, DecidePairingResponse, PairingDto, QrDto,
+    RelayStatusDto, RemoteCandidate, RemoteConfigDto, RemoteController, RemoteDeviceDto,
     RemoteStatusDto, RevokeAllResponse,
 };
 pub use server::{DaemonBackend, DaemonHandle, DaemonServer};

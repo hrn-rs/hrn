@@ -3,6 +3,7 @@
 
 use crate::remote_web::host_display_name;
 use crate::toml_write;
+use hrn_edge_ipc::remote_e2ee::devices::DeviceRegistry;
 use hrn_edge_ipc::{
     DaemonHandle, MobileHostInfo, MobileWebBackend, MuxBackend, PairingStore, RemoteConfigDto,
     RemoteController, SessionPolicy,
@@ -13,6 +14,7 @@ use std::sync::Arc;
 use toml_edit::{Item, Table, value};
 
 const DEVICES_FILE: &str = "remote-devices.json";
+const E2EE_FILE: &str = "remote-e2ee.bin";
 
 /// Phone backend that only exposes mux tabs: the daemon's in-process mux, or the
 /// `hrn remote pair` proxy to it.
@@ -64,12 +66,22 @@ pub(crate) async fn start(
             return None;
         }
     };
-    let ctrl = RemoteController::new(
+    let devices = match DeviceRegistry::open(&data_dir.join(E2EE_FILE)) {
+        Ok(devices) => devices,
+        Err(err) => {
+            crate::term::err_line(&format!("phone remote access disabled: {err}"));
+            return None;
+        }
+    };
+    if let Some(warning) = devices.warning() {
+        crate::term::err_line(&format!("phone remote access: {warning}"));
+    }
+    let ctrl = RemoteController::with_devices(
         Arc::new(MuxMobileBackend::new(
             mux,
             hrn_edge_ipc::protocol::daemon_capabilities(),
         )),
-        Arc::new(store),
+        (Arc::new(store), Arc::new(devices)),
         host_key.to_owned(),
         config.clone(),
         Box::new(move |cfg| match config_path.as_deref() {
@@ -116,6 +128,19 @@ fn remote_table(cfg: &RemoteConfigDto) -> Table {
         value(i64::try_from(cfg.pair_ttl_secs).unwrap_or(i64::MAX)),
     );
     t.insert("default_role", value(cfg.default_role.as_str()));
+    if let Some(routes) = cfg.routes {
+        let mut r = toml_edit::InlineTable::new();
+        r.insert("lan", routes.lan.into());
+        r.insert("tailscale", routes.tailscale.into());
+        r.insert("relay", routes.relay.into());
+        t.insert("routes", value(r));
+    }
+    if let Some(url) = cfg.relay_url.as_deref().filter(|u| !u.is_empty()) {
+        t.insert("relay_url", value(url));
+    }
+    if let Some(legacy) = cfg.legacy_bearer {
+        t.insert("legacy_bearer", value(legacy));
+    }
     t
 }
 
@@ -141,6 +166,14 @@ mod tests {
             public_url: "https://box.example.ts.net".to_owned(),
             pair_ttl_secs: 120,
             default_role: hrn_edge_ipc::MobileRole::View,
+            routes: Some(hrn_edge_ipc::tunnel::routes::RouteToggles {
+                lan: false,
+                tailscale: true,
+                relay: true,
+            }),
+            relay_url: Some("https://relay.example.net".to_owned()),
+            relay_token: None,
+            legacy_bearer: Some(false),
         };
         save_remote_config(&path, &cfg).expect("save");
         let raw = std::fs::read_to_string(&path).expect("read");
