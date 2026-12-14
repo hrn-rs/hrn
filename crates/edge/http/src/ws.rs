@@ -28,13 +28,13 @@ const MAX_HTTP_HEAD_BYTES: usize = 64 * 1024;
 const DEFAULT_WS_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Parsed WebSocket / HTTP target components.
-struct WsTarget {
-    is_tls: bool,
-    bare_host: String,
-    port: u16,
-    host_header: String,
-    path_and_query: String,
-    display_url: String,
+pub(crate) struct WsTarget {
+    pub(crate) is_tls: bool,
+    pub(crate) bare_host: String,
+    pub(crate) port: u16,
+    pub(crate) host_header: String,
+    pub(crate) path_and_query: String,
+    pub(crate) display_url: String,
 }
 
 /// Strip `#fragment` and any `userinfo@` credentials from `url` before placing it in errors/logs.
@@ -105,7 +105,7 @@ fn parse_loopback_url(url: &str, expected_scheme: &str) -> Result<WsTarget> {
     })
 }
 
-fn parse_general_ws_url(url: &str) -> Result<WsTarget> {
+pub(crate) fn parse_general_ws_url(url: &str) -> Result<WsTarget> {
     if url.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
         return Err(HrnError::Config(
             "invalid control character in WebSocket URL".to_owned(),
@@ -336,7 +336,7 @@ async fn perform_ws_handshake(
     Ok(WsStream::from_io(io, leftover))
 }
 
-async fn read_http_head<IO: tokio::io::AsyncRead + Unpin>(
+pub(crate) async fn read_http_head<IO: tokio::io::AsyncRead + Unpin>(
     io: &mut IO,
     buf: &mut Vec<u8>,
     chunk: &mut [u8],
@@ -367,7 +367,7 @@ async fn read_http_head<IO: tokio::io::AsyncRead + Unpin>(
     }
 }
 
-fn build_tls_config() -> Result<ClientConfig> {
+pub(crate) fn build_tls_config() -> Result<ClientConfig> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let tls = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()

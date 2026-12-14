@@ -13,6 +13,7 @@ use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::json;
+use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -28,6 +29,7 @@ pub(crate) struct RelayState {
     pub(crate) cfg: RelayConfig,
     pub(crate) blobs: BlobStore,
     pub(crate) rooms: RoomHub,
+    pub(crate) v2: Arc<super::v2::V2Hub>,
 }
 
 impl RelayState {
@@ -45,16 +47,22 @@ impl RelayState {
             cfg.room_idle_timeout,
             cfg.on_frame.clone(),
         );
-        Self { cfg, blobs, rooms }
+        let v2 = Arc::new(super::v2::V2Hub::new(cfg.v2.clone(), cfg.max_rooms));
+        Self {
+            cfg,
+            blobs,
+            rooms,
+            v2,
+        }
     }
 }
 
 /// Serve one accepted TCP connection with HTTP/1.1 + WebSocket upgrade support.
-pub(crate) async fn handle_connection(stream: TcpStream, state: Arc<RelayState>) {
+pub(crate) async fn handle_connection(stream: TcpStream, peer: IpAddr, state: Arc<RelayState>) {
     let io = TokioIo::new(stream);
     let svc = service_fn(move |req| {
         let st = Arc::clone(&state);
-        async move { Ok::<_, std::convert::Infallible>(route_request(req, st).await) }
+        async move { Ok::<_, std::convert::Infallible>(route_request(req, peer, st).await) }
     });
     let _ = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
@@ -64,7 +72,11 @@ pub(crate) async fn handle_connection(stream: TcpStream, state: Arc<RelayState>)
         .await;
 }
 
-async fn route_request(req: Request<Incoming>, state: Arc<RelayState>) -> Response<Full<Bytes>> {
+async fn route_request(
+    req: Request<Incoming>,
+    peer: IpAddr,
+    state: Arc<RelayState>,
+) -> Response<Full<Bytes>> {
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
     let query = req.uri().query().map(str::to_owned);
@@ -76,6 +88,7 @@ async fn route_request(req: Request<Incoming>, state: Arc<RelayState>) -> Respon
         (Method::POST, "/s") => handle_post_blob(req, &state).await,
         (Method::GET, p) if p.starts_with("/s/") => handle_get_share(p, &state),
         (Method::GET, p) if p.starts_with("/r/") => handle_ws_room(req, p, query.as_deref(), state),
+        (Method::GET, p) if p.starts_with("/h/") => super::v2::route(req, p, peer, &state.v2),
         _ => plain_error(StatusCode::NOT_FOUND, "not found"),
     }
 }
@@ -84,6 +97,7 @@ fn healthz(state: &RelayState) -> Response<Full<Bytes>> {
     let body = json!({
         "status": "ok",
         "rooms": state.rooms.room_count(),
+        "v2_rooms": state.v2.room_count(),
         "blobs": state.blobs.count_and_reap(),
     })
     .to_string();

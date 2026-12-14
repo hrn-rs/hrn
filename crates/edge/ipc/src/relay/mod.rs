@@ -9,6 +9,7 @@ mod auto_probe;
 mod blobs;
 mod rooms;
 mod server;
+pub mod v2;
 
 pub use auto::{AutoRelay, AutoRelayMode, cloudflared_available, parse_trycloudflare_url};
 
@@ -70,6 +71,8 @@ pub struct RelayConfig {
     pub max_connections: usize,
     /// Optional wire-frame capture hook for auditing/testing.
     pub on_frame: Option<FrameObserver>,
+    /// Relay v2 (`/h/<hid>/...`); off without an operator token.
+    pub v2: v2::RelayV2Config,
 }
 
 impl Default for RelayConfig {
@@ -86,6 +89,7 @@ impl Default for RelayConfig {
             room_idle_timeout: DEFAULT_ROOM_IDLE_TIMEOUT,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             on_frame: None,
+            v2: v2::RelayV2Config::default(),
         }
     }
 }
@@ -148,11 +152,16 @@ pub async fn serve(listener: TcpListener, cfg: RelayConfig) -> Result<RelayHandl
 
     let reaper_state = Arc::clone(&state);
     let reaper = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        let mut n = 0u32;
         loop {
             tick.tick().await;
-            let _ = reaper_state.blobs.count_and_reap();
-            let _ = reaper_state.rooms.reap_idle();
+            reaper_state.v2.reap(reaper_state.cfg.v2.idle_timeout);
+            n = n.wrapping_add(1);
+            if n.is_multiple_of(5) {
+                let _ = reaper_state.blobs.count_and_reap();
+                let _ = reaper_state.rooms.reap_idle();
+            }
         }
     });
 
@@ -161,7 +170,7 @@ pub async fn serve(listener: TcpListener, cfg: RelayConfig) -> Result<RelayHandl
             tokio::select! {
                 _ = &mut shutdown_rx => break,
                 accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else {
+                    let Ok((stream, peer)) = accepted else {
                         continue;
                     };
                     let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
@@ -171,7 +180,7 @@ pub async fn serve(listener: TcpListener, cfg: RelayConfig) -> Result<RelayHandl
                     let st = Arc::clone(&state);
                     tokio::spawn(async move {
                         let _permit = permit;
-                        server::handle_connection(stream, st).await;
+                        server::handle_connection(stream, peer.ip(), st).await;
                     });
                 }
             }

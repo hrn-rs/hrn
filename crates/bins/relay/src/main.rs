@@ -1,16 +1,18 @@
 //! `hrn-relay`: optional local/LAN relay server for sealed share blobs and live collab rooms.
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use hrn_kernel::{HrnError, Result};
 use hrn_relay::{
     DEFAULT_MAX_BLOB_BYTES, DEFAULT_MAX_BLOBS, DEFAULT_MAX_CONNECTIONS,
     DEFAULT_MAX_GUESTS_PER_ROOM, DEFAULT_MAX_ROOMS, DEFAULT_MAX_TOTAL_BLOB_BYTES,
-    DEFAULT_MAX_WS_FRAME_BYTES, DEFAULT_ROOM_IDLE_TIMEOUT, DEFAULT_SEND_QUEUE_CAP, RelayConfig,
-    parse_ttl, serve,
+    DEFAULT_MAX_WS_FRAME_BYTES, DEFAULT_ROOM_IDLE_TIMEOUT, DEFAULT_SEND_QUEUE_CAP,
+    DEFAULT_TOKEN_ENV, RelayConfig, load_op_token, parse_ttl, serve, v2,
 };
 use std::io::Write as _;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 
@@ -18,6 +20,17 @@ use tokio::net::TcpListener;
 #[derive(Debug, Parser)]
 #[command(name = "hrn-relay", version, about)]
 struct Cli {
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+    /// Relay v2 operator token from this file (enables `/h/<hid>/` phone relaying).
+    #[arg(long, value_name = "PATH")]
+    token_file: Option<PathBuf>,
+    /// Relay v2 operator token from this env var (default `HRN_RELAY_TOKEN`).
+    #[arg(long, value_name = "NAME", num_args = 0..=1, default_missing_value = DEFAULT_TOKEN_ENV)]
+    token_env: Option<String>,
+    /// Take phone IPs from `X-Forwarded-For` (behind Caddy or nginx on this machine).
+    #[arg(long)]
+    trust_proxy: bool,
     /// Listen address (default loopback `127.0.0.1:8787`; pass `0.0.0.0:8787` for LAN).
     #[arg(long, default_value = "127.0.0.1:8787")]
     listen: String,
@@ -50,6 +63,12 @@ struct Cli {
     max_connections: usize,
 }
 
+#[derive(Debug, Subcommand)]
+enum Cmd {
+    /// Print a fresh relay v2 operator token (32 random bytes, base64url).
+    Token,
+}
+
 fn write_stdout(line: &str) {
     let mut out = std::io::stdout();
     let _ = out.write_all(line.as_bytes());
@@ -68,6 +87,8 @@ async fn run(cli: Cli) -> Result<()> {
         .parse()
         .map_err(|e| HrnError::Config(format!("invalid --listen `{}`: {e}", cli.listen)))?;
     let blob_ttl = parse_ttl(&cli.blob_ttl)?;
+    let op_token = load_op_token(cli.token_file.as_deref(), cli.token_env.as_deref())?;
+    let v2_on = op_token.is_some();
     let cfg = RelayConfig {
         max_blob_bytes: cli.max_blob_bytes.max(1024),
         max_total_blob_bytes: cli.max_total_blob_bytes.max(cli.max_blob_bytes),
@@ -80,14 +101,30 @@ async fn run(cli: Cli) -> Result<()> {
         room_idle_timeout: Duration::from_secs(cli.room_idle_secs.max(10)),
         max_connections: cli.max_connections.max(1),
         on_frame: None,
+        v2: v2::RelayV2Config {
+            op_token: op_token.map(Arc::from),
+            trust_proxy: cli.trust_proxy,
+            ..v2::RelayV2Config::default()
+        },
     };
     let listener = TcpListener::bind(addr)
         .await
         .map_err(|e| HrnError::Io(format!("bind `{addr}`: {e}")))?;
     let handle = serve(listener, cfg).await?;
+    if v2_on && addr.ip().is_loopback() && !cli.trust_proxy {
+        write_stderr(
+            "warning: listening on loopback without --trust-proxy; behind a reverse proxy every \
+             phone shares the proxy's IP and its per-IP limits\n",
+        );
+    }
     write_stdout(&format!(
-        "hrn-relay listening on {}\nPress Ctrl+C to stop.\n",
-        handle.base_url()
+        "hrn-relay listening on {} (relay v2 {})\nPress Ctrl+C to stop.\n",
+        handle.base_url(),
+        if v2_on {
+            "on"
+        } else {
+            "off: no operator token"
+        }
     ));
     let _ = tokio::signal::ctrl_c().await;
     write_stdout("shutting down hrn-relay...\n");
@@ -97,6 +134,18 @@ async fn run(cli: Cli) -> Result<()> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Some(Cmd::Token) = cli.cmd {
+        return match v2::generate_op_token() {
+            Ok(t) => {
+                write_stdout(&format!("{t}\n"));
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                write_stderr(&format!("error: {err}\n"));
+                ExitCode::FAILURE
+            }
+        };
+    }
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

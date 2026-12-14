@@ -8,6 +8,7 @@ pub mod redact;
 pub mod seal;
 pub mod sse;
 pub mod ws;
+mod ws_client;
 mod ws_frame;
 
 pub use client::{HttpClient, HttpResponse, SseStream, StreamReply};
@@ -22,4 +23,8 @@ pub use ws::{
     WsCodecReader, WsCodecWriter, WsConfig, WsEvent, WsFrame, WsMessage, WsOpcode, WsReader,
     WsRole, WsStream, WsWriter, connect_loopback_ws, connect_ws, connect_ws_timeout,
     loopback_http_get, split_upgraded_ws, ws_accept_key, ws_upgrade_response,
+};
+pub use ws_client::{
+    CLOSE_ABNORMAL, CLOSE_NO_STATUS, WsClient, WsClientReader, WsClientWriter, WsMsg, WsMsgReader,
+    connect_ws_client, is_too_large, send_close_code,
 };

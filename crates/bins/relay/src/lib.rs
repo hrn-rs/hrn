@@ -5,6 +5,45 @@
 
 pub use hrn_edge_ipc::relay::*;
 
+use hrn_kernel::{HrnError, Result};
+use std::path::Path;
+
+/// Env var `--token-env` reads when given without a name.
+pub const DEFAULT_TOKEN_ENV: &str = "HRN_RELAY_TOKEN";
+
+/// Checks an operator token: unpadded base64url of exactly 32 bytes (43 characters).
+pub fn validate_op_token(raw: &str) -> Result<String> {
+    let token = raw.trim();
+    match hrn_edge_e2ee::b64::decode_array::<32>(token) {
+        Ok(_) => Ok(token.to_owned()),
+        Err(_) => Err(HrnError::Config(
+            "operator token must be 43 base64url characters (32 bytes); make one with `hrn-relay token`"
+                .to_owned(),
+        )),
+    }
+}
+
+/// Loads the relay v2 operator token from a file or an env var; `None` when neither is set.
+pub fn load_op_token(file: Option<&Path>, env: Option<&str>) -> Result<Option<String>> {
+    match (file, env) {
+        (Some(_), Some(_)) => Err(HrnError::Config(
+            "pass only one of --token-file and --token-env".to_owned(),
+        )),
+        (Some(path), None) => {
+            let raw = std::fs::read_to_string(path).map_err(|e| {
+                HrnError::Config(format!("read --token-file `{}`: {e}", path.display()))
+            })?;
+            validate_op_token(&raw).map(Some)
+        }
+        (None, Some(var)) => {
+            let raw = std::env::var(var)
+                .map_err(|_| HrnError::Config(format!("env var `{var}` is not set")))?;
+            validate_op_token(&raw).map(Some)
+        }
+        (None, None) => Ok(None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -12,6 +51,32 @@ mod tests {
     use hrn_edge_http::{HttpClient, connect_ws};
     use std::time::Duration;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn op_token_loading() {
+        let token = v2::generate_op_token().expect("token");
+        assert_eq!(token.len(), 43);
+        assert_eq!(
+            validate_op_token(&format!(" {token}\n")).expect("valid"),
+            token
+        );
+        assert!(validate_op_token("short").is_err());
+        assert!(validate_op_token(&format!("{token}=")).is_err());
+
+        let dir = std::env::temp_dir().join(format!("hrn-relay-token-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("token");
+        std::fs::write(&path, format!("{token}\n")).expect("write");
+        assert_eq!(
+            load_op_token(Some(&path), None).expect("file"),
+            Some(token.clone())
+        );
+        assert!(load_op_token(Some(&path), Some("X")).is_err());
+        assert!(load_op_token(Some(&dir.join("missing")), None).is_err());
+        assert!(load_op_token(None, Some("HRN_RELAY_TEST_SURELY_UNSET_VAR")).is_err());
+        assert_eq!(load_op_token(None, None).expect("none"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn ttl_parser_handles_units() {
