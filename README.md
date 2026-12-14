@@ -253,6 +253,20 @@ cargo build --release -p hrn --no-default-features --locked
 
 `hrn update` also works on a source build: it replaces the running `hrn` (and `hrn-ast` beside it) with the release archive for this platform.
 
+### Updates
+
+The daemon checks GitHub for a new release once a day, starting two minutes after it comes up. The answer is cached in `update-check.json` in the data directory (`%LOCALAPPDATA%\harness`, or `~/.local/share/harness`), with its `ETag`, so a repeat check that finds nothing new does not count against the GitHub API rate limit. When the API is rate limited, the daemon reads the tag from the `github.com/hrn-rs/hrn/releases/latest` redirect instead. Nothing else is sent: no token and no identifiers. When a newer release is out, `hrn-mux` shows `hrn vX.Y.Z available` at the right end of its footer. The badge never shows while you are typing into a tab.
+
+`hrn update --check` checks right away and prints how `hrn` was installed. On a Scoop, Homebrew or WinGet install, `hrn update` refuses to replace the binary and prints the package-manager command instead (`scoop update hrn`, `brew upgrade hrn-rs/tap/hrn`, `winget upgrade hrn-rs.hrn`). Clients such as `hrn-desk` read the same status from the daemon and can stage a verified `hrn.exe.new` / `hrn.new` without stopping it, see [Updates](docs/DAEMON_HTTP_API.md#updates-admin-token).
+
+To turn the background check off, set `HRN_NO_UPDATE_CHECK=1` or put this in `~/.harness/config.toml`. `hrn update` and `hrn update --check` keep working either way.
+
+```toml
+[update]
+auto_check = false          # default true
+check_interval_hours = 24   # 12 to 168
+```
+
 ### Configure and run
 
 Copy [`hrn.example.toml`](hrn.example.toml) to `~/.harness/config.toml`, or run `hrn setup` / `hrn login`:

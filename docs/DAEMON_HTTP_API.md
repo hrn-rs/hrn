@@ -67,7 +67,7 @@ Tab and hook tokens are rotated when a tab restarts or switches transport; reque
   "host_key": "SHA256:<hex>",
   "sessions": 0,
   "protocol_version": 1,
-  "capabilities": ["file_diff", "tool_duration", "tool_status", "pty_jsonl_transcript", "artifacts", "tab_events_sse", "context_window", "mux_events_replay", "typed_errors", "prompt_queue", "remote_pairing", "remote_e2ee_v1", "remote_relay_v2"]
+  "capabilities": ["file_diff", "tool_duration", "tool_status", "pty_jsonl_transcript", "artifacts", "tab_events_sse", "context_window", "mux_events_replay", "typed_errors", "prompt_queue", "remote_pairing", "remote_e2ee_v1", "remote_relay_v2", "update"]
 }
 ```
 
@@ -88,6 +88,7 @@ Tab and hook tokens are rotated when a tab restarts or switches transport; reque
 | `remote_pairing` | `/v1/remote/*` manages the phone listener, pairing codes and paired devices, see [Phone remote](#phone-remote-admin-token). |
 | `remote_e2ee_v1` | Phones connect through the encrypted tunnel on `/ws/c` and pair with a code confirmed on the computer: `POST /v1/remote/pairings` plus the long-poll and `decide` routes. |
 | `remote_relay_v2` | `PUT /v1/remote/config` accepts `relay_url` and `relay_token`, the daemon keeps a connection to that relay, and `GET /v1/remote` reports it in `relay`. |
+| `update` | `/v1/update`, `/v1/update/check` and `/v1/update/stage` are available, see [Updates](#updates-admin-token). |
 
 `POST /v1/shutdown` (admin) stops the daemon. `hrn mux stop` uses it.
 
@@ -530,6 +531,31 @@ The wire format lives in [`crates/edge/e2ee`](../crates/edge/e2ee) (test vectors
 ### Relay
 
 With `relay_url` and `relay_token` set, the daemon keeps one control WebSocket to `<relay>/h/<hid>/ws/host`. `hid` is derived from a per-daemon secret and the relay origin, and carries a MAC under the operator token, so the relay can refuse random paths without keeping any state. When a phone connects to `<relay>/h/<hid>/ws/c`, the relay hands its ClientHello to the daemon, the daemon either refuses it or dials a dedicated pipe socket, and from then on the relay forwards bytes 1:1. It never holds keys and never parses records. The relay also serves the daemon's own PWA at `/h/<hid>/`, uploaded by hash. Both relays (`hrn-relay` and [`relay-worker/`](../relay-worker)) speak the same protocol.
+
+## Updates (admin token)
+
+These routes are on the loopback API only. The phone listener and the `/ws/c` tunnel serve `/api/*` from their own table, which has no update routes.
+
+- `GET /v1/update`: the cached status. No network.
+- `POST /v1/update/check`: asks GitHub now, ignoring the interval. It still sends the cached `ETag`.
+- `POST /v1/update/stage`: downloads the release archive for this platform, checks it against `SHA256SUMS.txt`, and writes `hrn.exe.new` / `hrn.new` (and `hrn-ast(.exe).new`) next to the running binary. The running binary and the daemon are left alone; swapping in the staged file is up to the client.
+
+All three return:
+
+```json
+{
+  "current": "0.1.4",
+  "latest": "0.1.5",
+  "update_available": true,
+  "release_url": "https://github.com/hrn-rs/hrn/releases/tag/v0.1.5",
+  "install_method": "standalone",
+  "checked_at": 1765700000,
+  "staged": { "version": "0.1.5", "path": "C:\\Users\\me\\AppData\\Local\\hrn\\bin\\hrn.exe.new" },
+  "auto_check": true
+}
+```
+
+`latest`, `release_url`, `checked_at` and `staged` are `null` until known. `install_method` is one of `standalone`, `scoop`, `homebrew`, `winget`, `cargo`, `unknown`. On a Scoop, Homebrew or WinGet install, `stage` answers 409 `{"error":"managed_install","command":"scoop update hrn"}` (or `brew upgrade hrn-rs/tap/hrn`, `winget upgrade hrn-rs.hrn`) and downloads nothing. When there is nothing newer, `stage` answers 409 `invalid_state`. A GitHub error, a checksum mismatch or a refused redirect is 400 `bad_request`.
 
 ## Native sessions
 

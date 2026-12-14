@@ -247,6 +247,19 @@ impl HttpClient {
         collect_response(resp, max_bytes, timeout).await
     }
 
+    /// Perform an HTTP `HEAD`; redirects are returned, never followed.
+    pub async fn head(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        timeout: Duration,
+    ) -> Result<HttpResponse> {
+        let resp = self
+            .send_raw(Method::HEAD, url, headers, Bytes::new(), timeout, false)
+            .await?;
+        collect_response(resp, 64 * 1024, timeout).await
+    }
+
     /// Perform a public `web_fetch` `GET` enforcing SSRF checks on the target URL and resolved IP.
     /// Redirects are never followed here; callers re-validate each hop through this method.
     pub async fn get_public(

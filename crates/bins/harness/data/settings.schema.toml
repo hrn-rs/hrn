@@ -228,6 +228,22 @@ operator_no_loosen = true
 description = "Release channel for `hrn update` (`stable` or `canary`; operator-only)."
 
 [[settings]]
+key = "update.auto_check"
+type = "bool"
+tab = "update"
+default = true
+operator_no_loosen = true
+description = "Let the daemon check GitHub for a new release in the background (`HRN_NO_UPDATE_CHECK=1` also turns it off)."
+
+[[settings]]
+key = "update.check_interval_hours"
+type = "integer"
+tab = "update"
+default = 24
+operator_no_loosen = true
+description = "Hours between background release checks (clamped to 12..=168)."
+
+[[settings]]
 key = "interaction.double_escape_action"
 type = "string"
 tab = "interaction"

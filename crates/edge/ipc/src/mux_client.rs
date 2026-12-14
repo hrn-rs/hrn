@@ -242,6 +242,24 @@ impl IpcClient {
         Ok(())
     }
 
+    /// Cached release status (`GET /v1/update`).
+    pub async fn update_status(&self) -> Result<crate::UpdateStatusDto> {
+        self.request_json(Method::GET, "/v1/update", Option::<&()>::None)
+            .await
+    }
+
+    /// Query the latest release now (`POST /v1/update/check`).
+    pub async fn check_update(&self) -> Result<crate::UpdateStatusDto> {
+        self.request_json(Method::POST, "/v1/update/check", Option::<&()>::None)
+            .await
+    }
+
+    /// Download and verify the latest release into `<exe>.new` (`POST /v1/update/stage`).
+    pub async fn stage_update(&self) -> Result<crate::UpdateStatusDto> {
+        self.request_json(Method::POST, "/v1/update/stage", Option::<&()>::None)
+            .await
+    }
+
     /// Fetch live daemon `[mux]` configuration (`GET /v1/mux/config`).
     pub async fn get_mux_config(&self) -> Result<MuxConfigDto> {
         self.request_json(Method::GET, "/v1/mux/config", Option::<&()>::None)

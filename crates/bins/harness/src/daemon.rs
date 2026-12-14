@@ -183,9 +183,7 @@ pub(crate) async fn run_daemon(
     )?;
     let shared_runtime = Arc::new(RwLock::new(initial_runtime.clone()));
 
-    let data_dir = run_file_path
-        .parent()
-        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let data_dir = run_file_dir(run_file_path);
     let mux = Arc::new(hrn_mux::MuxManager::new_with_config(
         Arc::clone(&shared_runtime),
         data_dir.clone(),
@@ -215,6 +213,7 @@ pub(crate) async fn run_daemon(
         identity.fingerprint.as_str(),
     );
     let remote = crate::remote_daemon::start(&handle, mux_api, remote_setup, &cfg.remote).await;
+    start_update_service(&handle, &cfg.update, &data_dir);
     mux.set_daemon_addr(bound);
     mux.restore_saved_workspaces();
     mux.ensure_notification_dispatcher();
@@ -265,6 +264,29 @@ pub(crate) async fn run_daemon(
     }
     remove_run_file_if_owned(run_file_path, pid);
     Ok(())
+}
+
+fn run_file_dir(run_file_path: &Path) -> PathBuf {
+    run_file_path
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+}
+
+fn start_update_service(
+    handle: &hrn_edge_ipc::DaemonHandle,
+    cfg: &crate::config::UpdateConfig,
+    data_dir: &Path,
+) {
+    use crate::update::service::{UpdateApi, UpdateService};
+    let svc = match UpdateService::for_daemon(cfg, data_dir) {
+        Ok(svc) => Arc::new(svc),
+        Err(err) => {
+            err_line(&format!("warning: update checks disabled: {err}"));
+            return;
+        }
+    };
+    handle.attach_update(Arc::new(UpdateApi(Arc::clone(&svc))));
+    svc.spawn_background(handle.subscribe_shutdown());
 }
 
 fn write_daemon_run_file(

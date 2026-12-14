@@ -346,6 +346,46 @@ async fn dispatch_serves_a_request_without_a_hyper_request() {
     assert_eq!(mux.cancels.lock().expect("lock").len(), 1);
 }
 
+#[tokio::test]
+async fn phone_and_tunnel_dispatch_have_no_update_routes() {
+    let mux = RetryMux::new();
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let state = ServerState {
+        backend: Arc::new(MuxOnly(Arc::clone(&mux))),
+        store: Arc::new(PairingStore::new()),
+        proxy_user: None,
+        limiter: PairLimiter::default(),
+        shutdown_rx,
+        tunnel: None,
+        legacy_bearer: AtomicBool::new(true),
+    };
+    let control = AuthedDevice {
+        device_id: "dev_1".to_owned(),
+        role: MobileRole::Control,
+    };
+    let headers = HeaderMap::new();
+    let routes: [(&Method, &[&str]); 6] = [
+        (&Method::GET, &["api", "update"]),
+        (&Method::POST, &["api", "update", "check"]),
+        (&Method::POST, &["api", "update", "stage"]),
+        (&Method::GET, &["v1", "update"]),
+        (&Method::POST, &["v1", "update", "check"]),
+        (&Method::POST, &["v1", "update", "stage"]),
+    ];
+    for (method, segs) in routes {
+        let req = DispatchRequest {
+            method,
+            segs,
+            query: None,
+            headers: &headers,
+            body: Full::new(Bytes::new()).map_err(Into::into).boxed_unsync(),
+            sse_keepalive: false,
+        };
+        let resp = dispatch(&state, &control, req).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} {segs:?}");
+    }
+}
+
 async fn recv_pty(rx: &mut mpsc::Receiver<PtyMsg>) -> Option<PtyMsg> {
     tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await

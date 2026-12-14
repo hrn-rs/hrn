@@ -511,6 +511,33 @@ async fn run_sse_reconnect_loop(
     }
 }
 
+const UPDATE_BADGE_POLL: Duration = Duration::from_mins(30);
+
+/// Mirror the daemon's cached `/v1/update` answer into the footer badge. Reads the daemon cache
+/// only; the daemon decides when to hit the network.
+async fn run_update_badge_loop(shared: SharedIpcClient, tx: MuxUiSender) {
+    loop {
+        if let Ok(status) = shared.current().update_status().await {
+            let badge = status
+                .latest
+                .filter(|_| status.update_available)
+                .map(|v| badge_version(&v))
+                .filter(|v| !v.is_empty());
+            if tx.send(MuxUiUpdate::UpdateAvailable(badge)).is_err() {
+                return;
+            }
+        }
+        tokio::time::sleep(UPDATE_BADGE_POLL).await;
+    }
+}
+
+fn badge_version(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+        .take(32)
+        .collect()
+}
+
 /// Launch the fullscreen interactive `hrn-mux` TUI connected to `client`.
 ///
 /// When `run_file_path` is provided (local daemon mode), dropping the daemon event stream triggers
@@ -531,6 +558,7 @@ pub(crate) async fn run_mux_tui_client(
         ui_tx.clone(),
     ));
 
+    let badge_task = tokio::spawn(run_update_badge_loop(shared.clone(), ui_tx.clone()));
     let backend = IpcMuxUiBackend::new(shared, rt, ui_tx);
     let action = tokio::task::spawn_blocking(move || {
         run_mux_tui(&backend, &ui_rx, MuxTuiOptions { default_cwd })
@@ -540,6 +568,7 @@ pub(crate) async fn run_mux_tui_client(
     .map_err(|e| HrnError::Io(format!("mux TUI terminal error: {e}")))?;
 
     sse_task.abort();
+    badge_task.abort();
 
     if action == MuxExitAction::DaemonStopped {
         out("hrn daemon stopped\n");

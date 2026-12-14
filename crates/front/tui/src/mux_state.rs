@@ -98,6 +98,7 @@ pub(crate) struct MuxAppState {
     pub(crate) artifact_scroll: u16,
     pub(crate) monitor_scroll: u16,
     pub(crate) status_notice: Option<String>,
+    pub(crate) update_badge: Option<String>,
     pub(crate) exit_action: Option<MuxExitAction>,
     pub(crate) hit_map: MuxHitMap,
     pub(crate) palette: MuxPalette,
@@ -129,6 +130,7 @@ impl MuxAppState {
             artifact_scroll: 0,
             monitor_scroll: 0,
             status_notice: None,
+            update_badge: None,
             exit_action: None,
             hit_map: MuxHitMap::default(),
             palette: MuxPalette::current(),
@@ -354,6 +356,11 @@ impl MuxAppState {
             MuxUiUpdate::Error(msg) => {
                 self.status_notice = Some(msg);
                 true
+            }
+            MuxUiUpdate::UpdateAvailable(version) => {
+                let changed = self.update_badge != version;
+                self.update_badge = version;
+                changed
             }
         }
     }

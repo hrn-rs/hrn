@@ -19,6 +19,13 @@
 mod install;
 
 pub(crate) use install::{cleanup_stale_old_binaries, replace_binary_atomic};
+
+#[path = "update_check.rs"]
+pub(crate) mod check;
+#[path = "update_service.rs"]
+pub(crate) mod service;
+
+use check::{Endpoints, InstallMethod, UpdateCache};
 #[cfg(test)]
 pub(crate) use install::{cleanup_stale_old_binaries_for, old_backup_path};
 
@@ -26,12 +33,13 @@ use crate::cli::UpdateArgs;
 use crate::config::UpdateConfig;
 use crate::config_layers::{LayerInput, load_layers};
 use crate::term::{out, sanitize_cli_inline};
-use crate::update_archive::{extract_release_binaries, hrn_ast_exe_name, hrn_exe_name};
-use hrn_edge_http::{HttpClient, ct_eq};
+use crate::update_archive::{hrn_ast_exe_name, hrn_exe_name};
+use hrn_edge_http::{HttpClient, HttpResponse, ct_eq};
 use hrn_edge_ipc::sha256_hex;
 use hrn_kernel::{HrnError, Result};
 use serde::Deserialize;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -426,46 +434,62 @@ async fn http_get_verified(
     max_bytes: usize,
     test_loopback_prefix: Option<&str>,
 ) -> Result<Vec<u8>> {
+    let resp = http_fetch(client, initial_url, &[], max_bytes, test_loopback_prefix).await?;
+    if !resp.status.is_success() {
+        return Err(upstream_error(&resp));
+    }
+    if resp.truncated {
+        return Err(HrnError::Tool(format!(
+            "update download exceeded maximum size ({max_bytes} bytes)"
+        )));
+    }
+    Ok(resp.body.to_vec())
+}
+
+/// A GitHub error status as a tool error, so a 401/403 from GitHub never reads as a bad
+/// daemon token on `/v1/update*`.
+fn upstream_error(resp: &HttpResponse) -> HrnError {
+    HrnError::Tool(format!("update request failed: {}", resp.status_error()))
+}
+
+/// `GET` following at most [`MAX_REDIRECTS`] redirects, each hop re-checked against the
+/// allowlist. Returns the final non-redirect response whatever its status.
+async fn http_fetch(
+    client: &HttpClient,
+    initial_url: &str,
+    extra_headers: &[(String, String)],
+    max_bytes: usize,
+    test_loopback_prefix: Option<&str>,
+) -> Result<HttpResponse> {
     let mut url = initial_url.to_owned();
-    let headers = vec![
+    let mut headers = vec![
         (
             "User-Agent".to_owned(),
-            format!("hrn/{}", env!("CARGO_PKG_VERSION")),
+            format!("hrn-update/{}", env!("CARGO_PKG_VERSION")),
         ),
         (
             "Accept".to_owned(),
             "application/vnd.github+json".to_owned(),
         ),
     ];
+    headers.extend_from_slice(extra_headers);
     for hop in 0..=MAX_REDIRECTS {
         validate_hop_url(&url, test_loopback_prefix)?;
         let resp = client
             .get(&url, &headers, Duration::from_secs(30), max_bytes)
             .await?;
-        let code = resp.status.as_u16();
-        if matches!(code, 301 | 302 | 303 | 307 | 308) {
-            if hop == MAX_REDIRECTS {
-                return Err(HrnError::Tool(
-                    "too many redirects during update".to_owned(),
-                ));
-            }
-            let location = resp
-                .headers
-                .get("location")
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| HrnError::Tool("redirect missing Location header".to_owned()))?;
-            location.clone_into(&mut url);
-            continue;
+        if !matches!(resp.status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+            return Ok(resp);
         }
-        if !resp.status.is_success() {
-            return Err(resp.status_error());
+        if hop == MAX_REDIRECTS {
+            break;
         }
-        if resp.truncated {
-            return Err(HrnError::Tool(format!(
-                "update download exceeded maximum size ({max_bytes} bytes)"
-            )));
-        }
-        return Ok(resp.body.to_vec());
+        let location = resp
+            .headers
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| HrnError::Tool("redirect missing Location header".to_owned()))?;
+        location.clone_into(&mut url);
     }
     Err(HrnError::Tool(
         "too many redirects during update".to_owned(),
@@ -483,8 +507,13 @@ fn validate_hop_url(url: &str, test_loopback_prefix: Option<&str>) -> Result {
     validate_update_url(url)
 }
 
-/// Entry point for `hrn update [--check] [--canary|--stable]`.
-pub(crate) async fn run_cli(cfg: &UpdateConfig, args: &UpdateArgs) -> Result<ExitCode> {
+/// Entry point for `hrn update [--check] [--canary|--stable]`. `data_dir` holds the
+/// `update-check.json` cache the daemon also uses.
+pub(crate) async fn run_cli(
+    cfg: &UpdateConfig,
+    args: &UpdateArgs,
+    data_dir: Option<&Path>,
+) -> Result<ExitCode> {
     validate_repo_slug(&cfg.repo)?;
     let channel = if args.canary {
         UpdateChannel::Canary
@@ -495,6 +524,37 @@ pub(crate) async fn run_cli(cfg: &UpdateConfig, args: &UpdateArgs) -> Result<Exi
     };
     let current = env!("CARGO_PKG_VERSION");
     let client = HttpClient::new()?;
+    let target_exe = std::env::current_exe().ok();
+    let method = InstallMethod::detect(target_exe.as_deref());
+
+    if args.check {
+        let cache_path = data_dir.map(|d| d.join(check::CACHE_FILE));
+        let mut cache = cache_path
+            .as_deref()
+            .map(UpdateCache::load)
+            .unwrap_or_default();
+        check::refresh_cache(
+            &client,
+            &Endpoints::github(),
+            &cfg.repo,
+            channel,
+            &mut cache,
+            service::unix_now(),
+        )
+        .await?;
+        if let Some(path) = &cache_path {
+            let _ = cache.save(path);
+        }
+        out(&check_report(&cache, current, channel, method));
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if let Some(command) = method.managed_command() {
+        return Err(HrnError::Tool(format!(
+            "hrn was installed with {}; run `{command}` to update it",
+            method.label()
+        )));
+    }
     let api_url = match channel {
         UpdateChannel::Stable => {
             format!("https://api.github.com/repos/{}/releases/latest", cfg.repo)
@@ -505,61 +565,74 @@ pub(crate) async fn run_cli(cfg: &UpdateConfig, args: &UpdateArgs) -> Result<Exi
         ),
     };
     let body = http_get_verified(&client, &api_url, MAX_META_BYTES, None).await?;
-    let body_str = String::from_utf8_lossy(&body);
-    let release = parse_release_response(&body_str, channel)?;
-
+    let release = parse_release_response(&String::from_utf8_lossy(&body), channel)?;
     let safe_tag = sanitize_cli_inline(&release.tag_name);
-    let newer = is_newer_version(current, &release.tag_name);
-    if args.check || !newer {
-        if newer {
-            out(&format!(
-                "Update available ({}): v{current} -> {safe_tag}\nRun `hrn update` to install.\n",
-                channel.label(),
-            ));
-        } else {
-            out(&format!(
-                "hrn v{current} is up to date ({}, latest: {safe_tag}).\n",
-                channel.label(),
-            ));
-        }
+    if !is_newer_version(current, &release.tag_name) {
+        out(&format!(
+            "hrn v{current} is up to date ({}, latest: {safe_tag}).\n",
+            channel.label(),
+        ));
         return Ok(ExitCode::SUCCESS);
     }
-
-    let (os_hint, arch_hint) = current_target_triple_hints();
-    let (bin_asset, sum_asset) = select_release_assets(&release, os_hint, arch_hint)?;
-    let sum_bytes = http_get_verified(
-        &client,
-        &sum_asset.browser_download_url,
-        MAX_META_BYTES,
-        None,
-    )
-    .await?;
-    let expected_sha =
-        parse_sha256_for_asset(&String::from_utf8_lossy(&sum_bytes), &bin_asset.name)?;
-    let asset_bytes = http_get_verified(
-        &client,
-        &bin_asset.browser_download_url,
-        MAX_ASSET_BYTES,
-        None,
-    )
-    .await?;
-    verify_sha256(&asset_bytes, &expected_sha)?;
-
-    let extracted = extract_release_binaries(&bin_asset.name, &asset_bytes, MAX_ASSET_BYTES)?;
-    let target_exe = std::env::current_exe()?;
-    replace_binary_atomic(&target_exe, &extracted.hrn)?;
-    if let Some(ast_bytes) = extracted.hrn_ast
-        && let Some(parent) = target_exe.parent()
-    {
-        let ast_target = parent.join(hrn_ast_exe_name());
-        replace_binary_atomic(&ast_target, &ast_bytes)?;
-    }
-
+    let target_exe = target_exe
+        .ok_or_else(|| HrnError::Tool("cannot locate the running hrn executable".to_owned()))?;
+    install_release(&client, &release, &target_exe, None).await?;
     out(&format!(
         "Updated {} to {safe_tag} (SHA-256 verified).\n",
         hrn_exe_name(),
     ));
     Ok(ExitCode::SUCCESS)
+}
+
+/// Verify and install `release` over `target_exe` (and `hrn-ast` beside it).
+async fn install_release(
+    client: &HttpClient,
+    release: &ReleaseInfo,
+    target_exe: &Path,
+    test_loopback_prefix: Option<&str>,
+) -> Result {
+    let extracted = check::fetch_verified_binaries(client, release, test_loopback_prefix).await?;
+    replace_binary_atomic(target_exe, &extracted.hrn)?;
+    if let Some(ast_bytes) = extracted.hrn_ast
+        && let Some(parent) = target_exe.parent()
+    {
+        replace_binary_atomic(&parent.join(hrn_ast_exe_name()), &ast_bytes)?;
+    }
+    Ok(())
+}
+
+fn check_report(
+    cache: &UpdateCache,
+    current: &str,
+    channel: UpdateChannel,
+    method: InstallMethod,
+) -> String {
+    let latest = cache.latest_version.as_deref().map_or_else(
+        || "unknown".to_owned(),
+        |v| format!("v{}", sanitize_cli_inline(v)),
+    );
+    let mut text = if cache
+        .latest_version
+        .as_deref()
+        .is_some_and(|l| is_newer_version(current, l))
+    {
+        let how = method.managed_command().unwrap_or("hrn update");
+        format!(
+            "Update available ({}): v{current} -> {latest}\nInstall method: {}\nRun `{how}` to update.\n",
+            channel.label(),
+            method.label(),
+        )
+    } else {
+        format!(
+            "hrn v{current} is up to date ({}, latest: {latest}).\nInstall method: {}\n",
+            channel.label(),
+            method.label(),
+        )
+    };
+    if let Some(url) = &cache.release_url {
+        let _ = writeln!(text, "Release: {}", sanitize_cli_inline(url));
+    }
+    text
 }
 
 #[cfg(test)]

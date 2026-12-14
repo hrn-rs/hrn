@@ -120,6 +120,8 @@ pub enum MuxUiUpdate {
     },
     /// Non-fatal error banner displayed in the status footer.
     Error(String),
+    /// Newer `hrn` release the daemon found, shown as a footer badge; `None` clears it.
+    UpdateAvailable(Option<String>),
 }
 
 /// Synchronous backend bridge invoked by the `hrn-mux` TUI loop to issue daemon API calls.

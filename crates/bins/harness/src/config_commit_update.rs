@@ -38,6 +38,20 @@ pub(crate) struct UpdateConfig {
     /// Release channel: `"stable"` (default) or `"canary"`.
     #[serde(default = "default_update_channel")]
     pub(crate) channel: String,
+    /// Check for new releases in the background daemon (default `true`).
+    #[serde(default = "default_auto_check")]
+    pub(crate) auto_check: bool,
+    /// Hours between background checks (default 24, clamped to 12..=168).
+    #[serde(default = "default_check_interval_hours")]
+    pub(crate) check_interval_hours: u64,
+}
+
+const fn default_auto_check() -> bool {
+    true
+}
+
+const fn default_check_interval_hours() -> u64 {
+    24
 }
 
 fn default_update_repo() -> String {
@@ -53,11 +67,18 @@ impl Default for UpdateConfig {
         Self {
             repo: default_update_repo(),
             channel: default_update_channel(),
+            auto_check: default_auto_check(),
+            check_interval_hours: default_check_interval_hours(),
         }
     }
 }
 
 impl UpdateConfig {
+    /// Background check interval in seconds, clamped to 12 hours ..= 7 days.
+    pub(crate) fn check_interval_secs(&self) -> u64 {
+        self.check_interval_hours.clamp(12, 168) * 3600
+    }
+
     /// Validate `[update]` fields when lowering `config.toml`.
     pub(crate) fn validate(&self) -> Result {
         if !matches!(self.channel.as_str(), "stable" | "canary") {

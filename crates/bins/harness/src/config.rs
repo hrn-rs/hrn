@@ -303,11 +303,8 @@ pub(crate) struct Config {
     pub(crate) collab: CollabConfig,
     /// Attributed commit workflow settings (`[commit]`).
     pub(crate) commit: CommitConfig,
-    /// Self-update repository and channel (`[update]`, operator-only).
-    #[expect(
-        dead_code,
-        reason = "parsed during Config load; hrn update reloads strictly from operator layers"
-    )]
+    /// Self-update repository, channel and background checks (`[update]`, operator-only: the
+    /// project layer is stripped of it before merging).
     pub(crate) update: UpdateConfig,
     /// Multi-workspace `hrn` daemon multiplexer settings (`[mux]`).
     pub(crate) mux: hrn_edge_ipc::MuxConfigDto,

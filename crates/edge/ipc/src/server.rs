@@ -22,6 +22,7 @@ use crate::protocol::{
     SteerRequest,
 };
 use crate::remote_admin::{RemoteController, handle_remote_admin_request};
+use crate::update_api::{UpdateBackend, handle_update_request};
 use hrn_kernel::{BoxFuture, HrnError, Result};
 use http::{Method, Request, Response, StatusCode, header};
 use hyper::body::Incoming;
@@ -68,6 +69,7 @@ struct ServerState {
     token: String,
     host_key: String,
     remote: Arc<OnceLock<Arc<RemoteController>>>,
+    update: Arc<OnceLock<Arc<dyn UpdateBackend>>>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
 }
@@ -76,6 +78,7 @@ struct ServerState {
 pub struct DaemonHandle {
     addr: SocketAddr,
     remote: Arc<OnceLock<Arc<RemoteController>>>,
+    update: Arc<OnceLock<Arc<dyn UpdateBackend>>>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
     task: tokio::task::JoinHandle<()>,
@@ -90,6 +93,11 @@ impl DaemonHandle {
     /// Serve `/v1/remote/*` from `ctrl`; `false` if a controller was already attached.
     pub fn attach_remote(&self, ctrl: Arc<RemoteController>) -> bool {
         self.remote.set(ctrl).is_ok()
+    }
+
+    /// Serve `/v1/update*` from `backend`; `false` if one was already attached.
+    pub fn attach_update(&self, backend: Arc<dyn UpdateBackend>) -> bool {
+        self.update.set(backend).is_ok()
     }
 
     /// Subscribe to graceful shutdown notifications (including `POST /v1/shutdown`).
@@ -137,12 +145,14 @@ impl DaemonServer {
         let addr = listener.local_addr()?;
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let remote = Arc::new(OnceLock::new());
+        let update = Arc::new(OnceLock::new());
         let state = Arc::new(ServerState {
             backend,
             mux,
             token,
             host_key,
             remote: Arc::clone(&remote),
+            update: Arc::clone(&update),
             shutdown_tx: shutdown_tx.clone(),
             shutdown_rx: shutdown_rx.clone(),
         });
@@ -181,6 +191,7 @@ impl DaemonServer {
         Ok(DaemonHandle {
             addr,
             remote,
+            update,
             shutdown_tx,
             shutdown_rx: handle_rx,
             task,
@@ -247,6 +258,10 @@ async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Resp
                 "phone remote access is not enabled on this daemon",
             ),
         };
+    }
+    if segs.get(..2) == Some(&["v1", "update"]) {
+        return handle_update_request(state.update.get().map(|b| &**b), &method, segs.as_slice())
+            .await;
     }
     if segs.get(..2) == Some(&["v1", "mux"]) {
         return match &state.mux {
