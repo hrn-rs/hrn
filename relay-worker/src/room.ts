@@ -1,0 +1,327 @@
+// One room per hid (spec 6.2). Every bit of state is a socket tag, a socket attachment or the
+// pwa row, so the object can hibernate at any point; it sets no alarms and no timers.
+
+import { DurableObject } from "cloudflare:workers";
+import type { Env } from "./index";
+import {
+  CH_LEN,
+  CH_TYPE,
+  CLOSE,
+  CONN_ID_LEN,
+  CONTROL_FRAME_MAX,
+  HOST_DOWN,
+  HOST_UP,
+  MAX_BRIDGED,
+  MAX_PENDING,
+  MAX_PHONES_PER_IP,
+  MAX_WAITING,
+  OP_HELLO,
+  OP_PWA_PUT,
+  OP_REJECT,
+  PHONE_FRAME_MAX,
+  b64url,
+  encodeIncoming,
+  encodeReady,
+  hex,
+  parseHello,
+  parsePwaPut,
+  parseReject,
+  partnerCloseCode,
+  rejectCloseCode,
+  sha256,
+  unb64url,
+  unhex,
+} from "./proto";
+
+type PhoneState = "open" | "waiting" | "pending" | "bridged";
+
+interface PhoneAtt {
+  r: "c";
+  st: PhoneState;
+  cid: string;
+  peer: string;
+  ts: number;
+  boot: string | null;
+}
+
+interface HostAtt {
+  r: "h";
+  boot: string | null;
+}
+
+interface PipeAtt {
+  r: "p";
+  cid: string;
+  boot: string | null;
+}
+
+type Att = PhoneAtt | HostAtt | PipeAtt;
+
+const att = (ws: WebSocket) => ws.deserializeAttachment() as Att;
+
+function close(ws: WebSocket, code: number, reason = ""): void {
+  try {
+    ws.close(code, reason);
+  } catch {
+    // already closed
+  }
+}
+
+function size(msg: string | ArrayBuffer): number {
+  return typeof msg === "string" ? new TextEncoder().encode(msg).length : msg.byteLength;
+}
+
+export class Room extends DurableObject<Env> {
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS pwa(sha TEXT PRIMARY KEY, csp TEXT, gz BLOB)");
+  }
+
+  async fetch(req: Request): Promise<Response> {
+    const [, kind, arg] = new URL(req.url).pathname.split("/");
+    switch (kind) {
+      case "pwa":
+        return this.servePwa(req.method === "HEAD");
+      case "host":
+        return this.acceptHost();
+      case "pipe":
+        return this.acceptPipe(arg);
+      case "phone":
+        return this.acceptPhone(arg);
+      default:
+        return new Response("not found", { status: 404 });
+    }
+  }
+
+  private servePwa(head: boolean): Response {
+    const row = this.ctx.storage.sql
+      .exec<{ sha: string; csp: string; gz: ArrayBuffer }>("SELECT sha, csp, gz FROM pwa LIMIT 1")
+      .toArray()[0];
+    if (!row) {
+      return new Response("the computer has not connected to this relay yet", {
+        status: 503,
+        headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" },
+      });
+    }
+    return new Response(head ? null : row.gz, {
+      encodeBody: "manual",
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "content-encoding": "gzip",
+        "content-security-policy": row.csp,
+        vary: "Accept-Encoding",
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+        etag: `"${row.sha}"`,
+      },
+    });
+  }
+
+  private upgrade(tags: string[], a: Att): Response {
+    const [client, server] = Object.values(new WebSocketPair());
+    this.ctx.acceptWebSocket(server, tags);
+    server.serializeAttachment(a);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  private open(tag: string): WebSocket[] {
+    return this.ctx.getWebSockets(tag).filter((ws) => ws.readyState === WebSocket.OPEN);
+  }
+
+  private phones(st: PhoneState): WebSocket[] {
+    return this.open("c").filter((ws) => (att(ws) as PhoneAtt).st === st);
+  }
+
+  private readyHost(): { ws: WebSocket; boot: string } | null {
+    for (const ws of this.open("host")) {
+      const a = att(ws) as HostAtt;
+      if (a.boot) return { ws, boot: a.boot };
+    }
+    return null;
+  }
+
+  private acceptHost(): Response {
+    for (const old of this.open("host")) close(old, CLOSE.REPLACED, "replaced");
+    return this.upgrade(["host"], { r: "h", boot: null });
+  }
+
+  private acceptPhone(peer: string): Response {
+    if (this.open(`ip:${peer}`).length >= MAX_PHONES_PER_IP) {
+      return new Response("too many connections", { status: 429 });
+    }
+    const cid = b64url(crypto.getRandomValues(new Uint8Array(CONN_ID_LEN)));
+    return this.upgrade(["c", `c:${cid}`, `ip:${peer}`], {
+      r: "c",
+      st: "open",
+      cid,
+      peer,
+      ts: 0,
+      boot: null,
+    });
+  }
+
+  private acceptPipe(cid: string): Response {
+    const phone = this.open(`c:${cid}`)[0];
+    const pa = phone ? (att(phone) as PhoneAtt) : null;
+    const ok = pa?.st === "pending" && this.open("p").length < MAX_BRIDGED;
+    const [client, server] = Object.values(new WebSocketPair());
+    if (!ok || !phone || !pa) {
+      server.accept();
+      server.close(pa?.st === "pending" ? CLOSE.LIMIT : CLOSE.UNKNOWN, "no pending phone");
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    this.ctx.acceptWebSocket(server, ["p", `p:${cid}`]);
+    server.serializeAttachment({ r: "p", cid, boot: pa.boot } satisfies PipeAtt);
+    phone.serializeAttachment({ ...pa, st: "bridged" } satisfies PhoneAtt);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async webSocketMessage(ws: WebSocket, msg: string | ArrayBuffer): Promise<void> {
+    const a = att(ws);
+    if (size(msg) > (a.r === "h" ? CONTROL_FRAME_MAX : PHONE_FRAME_MAX)) {
+      this.closeWithPartner(ws, a, CLOSE.TOO_LARGE, "frame too large");
+      return;
+    }
+    switch (a.r) {
+      case "c":
+        return this.onPhone(ws, a, msg);
+      case "p":
+        return this.onPipe(ws, a, msg);
+      case "h":
+        return this.onHost(ws, a, msg);
+    }
+  }
+
+  private onPhone(ws: WebSocket, a: PhoneAtt, msg: string | ArrayBuffer): void {
+    if (a.st === "bridged") {
+      const pipe = this.open(`p:${a.cid}`)[0];
+      if (pipe) pipe.send(msg);
+      else close(ws, CLOSE.PARTNER_GONE, "partner gone");
+      return;
+    }
+    const isCh =
+      typeof msg !== "string" && msg.byteLength === CH_LEN && new Uint8Array(msg)[0] === CH_TYPE;
+    if (!isCh || a.st === "pending") {
+      close(ws, CLOSE.PROTOCOL, "protocol");
+      return;
+    }
+    const host = this.readyHost();
+    if (!host) {
+      if (a.st !== "waiting" && this.phones("waiting").length >= MAX_WAITING) {
+        close(ws, CLOSE.LIMIT, "room full");
+        return;
+      }
+      ws.serializeAttachment({ ...a, st: "waiting" } satisfies PhoneAtt);
+      ws.send(HOST_DOWN);
+      return;
+    }
+    if (this.open("p").length >= MAX_BRIDGED) {
+      close(ws, CLOSE.LIMIT, "room full");
+      return;
+    }
+    const pending = this.phones("pending");
+    if (pending.length >= MAX_PENDING) {
+      const oldest = pending.reduce((o, p) =>
+        (att(p) as PhoneAtt).ts < (att(o) as PhoneAtt).ts ? p : o,
+      );
+      close(oldest, CLOSE.LIMIT, "evicted");
+    }
+    ws.serializeAttachment({ ...a, st: "pending", ts: Date.now(), boot: host.boot } satisfies PhoneAtt);
+    host.ws.send(encodeIncoming(unb64url(a.cid) as Uint8Array, unhex(a.peer), new Uint8Array(msg as ArrayBuffer)));
+  }
+
+  private onPipe(ws: WebSocket, a: PipeAtt, msg: string | ArrayBuffer): void {
+    const phone = this.open(`c:${a.cid}`)[0];
+    if (phone) phone.send(msg);
+    else close(ws, CLOSE.PARTNER_GONE, "partner gone");
+  }
+
+  private async onHost(ws: WebSocket, a: HostAtt, msg: string | ArrayBuffer): Promise<void> {
+    if (typeof msg === "string") {
+      close(ws, CLOSE.PROTOCOL, "protocol");
+      return;
+    }
+    const b = new Uint8Array(msg);
+    if (!a.boot) {
+      const hello = b[0] === OP_HELLO ? parseHello(b) : null;
+      if (!hello) {
+        close(ws, CLOSE.PROTOCOL, "hello expected");
+        return;
+      }
+      const boot = hex(hello.bootId);
+      ws.serializeAttachment({ r: "h", boot } satisfies HostAtt);
+      this.dropStale(boot);
+      const sha = hex(hello.pwaSha);
+      const have = this.ctx.storage.sql.exec("SELECT 1 FROM pwa WHERE sha = ?", sha).toArray().length;
+      ws.send(encodeReady(have === 0));
+      for (const phone of this.phones("waiting")) phone.send(HOST_UP);
+      return;
+    }
+    switch (b[0]) {
+      case OP_PWA_PUT: {
+        const put = parsePwaPut(b);
+        if (!put || hex(await sha256(put.gzip)) !== hex(put.pwaSha)) {
+          close(ws, CLOSE.PROTOCOL, "bad pwa");
+          return;
+        }
+        const sql = this.ctx.storage.sql;
+        this.ctx.storage.transactionSync(() => {
+          sql.exec("DELETE FROM pwa");
+          sql.exec("INSERT INTO pwa (sha, csp, gz) VALUES (?, ?, ?)", hex(put.pwaSha), put.csp, put.gzip);
+        });
+        return;
+      }
+      case OP_REJECT: {
+        const rej = parseReject(b);
+        if (!rej) {
+          close(ws, CLOSE.PROTOCOL, "bad reject");
+          return;
+        }
+        const phone = this.open(`c:${b64url(rej.connId)}`)[0];
+        if (phone && (att(phone) as PhoneAtt).st === "pending") {
+          close(phone, rejectCloseCode(rej.reason), "rejected");
+        }
+        return;
+      }
+      default:
+        close(ws, CLOSE.PROTOCOL, "protocol");
+    }
+  }
+
+  // A different boot_id means the daemon restarted: its pipes, and the phones it never answered, are dead.
+  private dropStale(boot: string): void {
+    for (const pipe of this.open("p")) {
+      const pa = att(pipe) as PipeAtt;
+      if (pa.boot === boot) continue;
+      close(pipe, CLOSE.HOST_RESTARTED, "host restarted");
+      for (const phone of this.open(`c:${pa.cid}`)) close(phone, CLOSE.HOST_RESTARTED, "host restarted");
+    }
+    for (const phone of this.phones("pending")) {
+      if ((att(phone) as PhoneAtt).boot !== boot) close(phone, CLOSE.HOST_RESTARTED, "host restarted");
+    }
+  }
+
+  private closeWithPartner(ws: WebSocket, a: Att, code: number, reason: string): void {
+    close(ws, code, reason);
+    const partner = this.partner(a);
+    if (partner) close(partner, code, reason);
+  }
+
+  private partner(a: Att): WebSocket | undefined {
+    if (a.r === "c" && a.st === "bridged") return this.open(`p:${a.cid}`)[0];
+    if (a.r === "p") return this.open(`c:${a.cid}`)[0];
+    return undefined;
+  }
+
+  async webSocketClose(ws: WebSocket, code: number): Promise<void> {
+    const partner = this.partner(att(ws));
+    if (partner) close(partner, partnerCloseCode(code), "partner closed");
+    close(ws, partnerCloseCode(code));
+  }
+
+  async webSocketError(ws: WebSocket): Promise<void> {
+    const partner = this.partner(att(ws));
+    if (partner) close(partner, CLOSE.PARTNER_GONE, "partner error");
+  }
+}
