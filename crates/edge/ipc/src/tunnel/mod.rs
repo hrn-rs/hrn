@@ -109,7 +109,7 @@ impl TunnelHost {
             devices,
             pairings,
             info,
-            pwa: crate::auth::sha256_hex(crate::mobile_web::MOBILE_PWA_HTML.as_bytes()),
+            pwa: crate::mobile_web::mobile_pwa_build().to_owned(),
             routes: watch::channel(RouteBook::default()).0,
             tags: Mutex::new(TagCache::default()),
             slots: Arc::new(Mutex::new(SlotTable::default())),

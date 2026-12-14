@@ -6,9 +6,9 @@
 <meta name="theme-color" content="#0b0c10">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<link rel="manifest" href="/manifest.json" crossorigin="use-credentials">
-<link rel="icon" href="/icons/icon-192.png">
-<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="manifest.json" crossorigin="use-credentials">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
 <meta name="apple-mobile-web-app-title" content="hrn">
 <title>hrn remote</title>
 <style>
@@ -442,6 +442,16 @@ select.field-in{appearance:auto}
 .pair-or{display:flex;align-items:center;gap:10px;font:10.5px var(--mono);color:var(--faint)}
 .pair-or::before,.pair-or::after{content:"";flex:1;height:1px;background:var(--border)}
 .pair-err{color:var(--err)}
+.pair-card .lead{font-size:13.5px;line-height:21px;color:var(--ink-2)}
+.sas{margin:4px 0 0;font:500 34px/44px var(--mono);letter-spacing:.08em;color:var(--ink);text-align:center;font-variant-numeric:tabular-nums}
+.sas.dim{color:var(--faint)}
+.code-state{display:flex;align-items:center;justify-content:center;gap:8px;min-height:20px;font-size:12.5px;color:var(--ink-3);text-align:center}
+.code-state .dot{width:6px;height:6px;border-radius:50%;background:currentColor;flex-shrink:0;animation:breathe 1.6s ease-in-out infinite}
+.code-state.ok{color:var(--ok)}
+.code-state.ok .dot,.code-state.err .dot{animation:none}
+.code-state.err{color:var(--err)}
+.link-box{font:12px/18px var(--mono);color:var(--ink-3);user-select:all;-webkit-user-select:all}
+.pair-actions{display:flex;flex-direction:column;gap:8px}
 
 .toast{
   position:fixed;top:max(60px,calc(env(safe-area-inset-top) + 56px));left:50%;transform:translateX(-50%);
@@ -496,14 +506,44 @@ media (max-width:440px){
   <section class="pair-screen hidden" id="pairScreen">
     <div class="pair-card glass">
       <h1><span data-icon="mark"></span>hrn <span class="sub">remote</span></h1>
-      <ol class="pair-steps">
+      <ol class="pair-steps" id="pairSteps">
         <li>On your computer open <b>hrn-desk</b>, then <b>Settings</b>, <b>Remote</b>.</li>
         <li>Scan the pairing code with this phone's camera.</li>
       </ol>
-      <div class="pair-or">or paste the link</div>
+      <p class="lead hidden" id="pairPasteLead">Paste the pairing link you copied in Safari.</p>
+      <div class="pair-or" id="pairOr">or paste the link</div>
       <input class="field-in" id="pairInput" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Pairing code or link">
       <button class="btn primary" id="pairSubmitBtn" type="button">Connect</button>
       <p id="pairErr" class="hidden pair-err"></p>
+      <button class="btn hidden" id="forgetBtn" type="button">Pair again</button>
+    </div>
+  </section>
+
+  <section class="pair-screen hidden" id="codeScreen">
+    <div class="pair-card glass">
+      <h1><span data-icon="mark"></span>hrn <span class="sub">pairing</span></h1>
+      <p class="lead" id="codeLead">Connecting to your computer</p>
+      <div class="sas dim" id="sasEl">--- ---</div>
+      <p id="codeHint">Your computer shows the same code. Tap Allow there if both match.</p>
+      <div class="code-state" id="codeState"><span class="dot"></span><span id="codeStateTxt">Connecting</span></div>
+      <button class="btn quiet" id="codeCancelBtn" type="button">Cancel</button>
+    </div>
+  </section>
+
+  <section class="pair-screen hidden" id="gateScreen">
+    <div class="pair-card glass">
+      <h1><span data-icon="mark"></span>hrn <span class="sub">install</span></h1>
+      <p class="lead">Install hrn first, so this iPhone keeps the pairing.</p>
+      <ol class="pair-steps">
+        <li>Tap <b>Share</b>, then <b>Add to Home Screen</b>.</li>
+        <li>Open <b>hrn</b> from the Home Screen.</li>
+        <li>Tap <b>Paste link</b>.</li>
+      </ol>
+      <div class="pair-actions">
+        <button class="btn primary" id="gateCopyBtn" type="button">Copy link</button>
+        <input class="field-in link-box hidden" id="gateLinkIn" type="text" readonly aria-label="Pairing link">
+        <button class="btn quiet" id="gateSafariBtn" type="button">Use in Safari anyway (unpairs after 7 days unused)</button>
+      </div>
     </div>
   </section>
 
@@ -575,8 +615,11 @@ media (max-width:440px){
 <div class="toast hidden" id="toastEl"></div>
 
 <script>
+/*@NOBLE@*/
+/*@E2EE@*/
 (function(){
 "use strict";
+const PWA_BUILD = "@PWA_BUILD@";
 const MAX_UNSEALED = 16 * 1024 * 1024;
 const TOKEN_KEY = "hrn_mobile_token";
 const THEME_KEY = "hrn_mobile_theme";
@@ -598,6 +641,10 @@ const newTabDriverIn = $("newTabDriverIn"), newTabTitleIn = $("newTabTitleIn"), 
 const toastEl = $("toastEl");
 const queueWrap = $("queueWrap"), drawerFoot = $("drawerFoot"), deviceMeta = $("deviceMeta"), logoutBtn = $("logoutBtn");
 const compDriver = $("compDriver"), compModel = $("compModel"), compHint = $("compHint"), drawerHost = $("drawerHost");
+const codeScreen = $("codeScreen"), sasEl = $("sasEl"), codeLead = $("codeLead"), codeHint = $("codeHint");
+const codeState = $("codeState"), codeStateTxt = $("codeStateTxt"), codeCancelBtn = $("codeCancelBtn");
+const gateScreen = $("gateScreen"), gateCopyBtn = $("gateCopyBtn"), gateLinkIn = $("gateLinkIn"), gateSafariBtn = $("gateSafariBtn");
+const forgetBtn = $("forgetBtn"), pairSteps = $("pairSteps"), pairPasteLead = $("pairPasteLead"), pairOr = $("pairOr");
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 // 16px grid, stroked with currentColor; "f:" marks a filled shape.
@@ -691,6 +738,9 @@ function deviceName() {
 
 const state = {
   transport: null, // "direct" | "relay"
+  e2ee: false, // "direct" API carried by the pq-e2ee-v1 tunnel instead of a bearer
+  e2eeSession: null,
+  turnId: null,
   token: null,
   role: "view", // "control" | "view"
   host: null,
@@ -1929,7 +1979,7 @@ async function sendInterrupt() {
   if (state.role !== "control") return;
   if (state.activeView === "mux_tab" && state.activeTabId) {
     try {
-      await apiJson("POST", "/api/mux/tabs/" + encodeURIComponent(state.activeTabId) + "/cancel");
+      await cancelTurn(state.activeTabId);
       showToast("Stopping", false);
     } catch (err) { showToast(err.message || "Stop failed", true); }
     return;
@@ -1980,8 +2030,494 @@ async function sendAskAnswer(id, answers, named) {
   } catch (err) { showToast(err.message || "Answer failed", true); }
 }
 
+// ---- pq-e2ee-v1 tunnel transport (spec 3.4, 7.2, 8.3, 9.3) ----
+const E2 = typeof HrnE2ee === "undefined" ? null : HrnE2ee;
+const BASE = location.pathname.slice(0, location.pathname.lastIndexOf("/") + 1);
+const SELF_WS = (location.protocol === "https:" ? "wss:" : "ws:") + "//" + location.host + BASE + "ws/c";
+const HOST_KEY = "hrn_e2ee_host:" + BASE;
+const RELOAD_KEY = "hrn_pwa_reload";
+const IS_IOS = /iPhone|iPad|iPod/.test(navigator.userAgent || "")
+  || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+const STANDALONE = navigator.standalone === true
+  || (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches);
+// Methods + paths a reconnect may send again when RES_HEAD never arrived (4.4).
+const RETRY_SAFE = /^\/api\/mux\/tabs\/[^/]+\/(prompt|approve|ask|cancel|close|queue\/[^/]+(\/steer)?)$/;
+
+function idbOpen() {
+  return new Promise((resolve, reject) => {
+    if (!window.indexedDB) { reject(new Error("This browser has no IndexedDB")); return; }
+    const r = indexedDB.open("hrn", 1);
+    r.onupgradeneeded = () => { if (!r.result.objectStoreNames.contains("hosts")) r.result.createObjectStore("hosts"); };
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error || new Error("IndexedDB failed"));
+  });
+}
+async function idbDo(mode, fn) {
+  const db = await idbOpen();
+  try {
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction("hosts", mode);
+      const req = fn(tx.objectStore("hosts"));
+      tx.oncomplete = () => resolve(req ? req.result : undefined);
+      tx.onerror = tx.onabort = () => reject(tx.error || new Error("IndexedDB failed"));
+    });
+  } finally { db.close(); }
+}
+const hostGet = (uuid) => idbDo("readonly", (st) => st.get(uuid));
+const hostPut = (uuid, rec) => idbDo("readwrite", (st) => st.put(rec, uuid));
+const hostDel = (uuid) => idbDo("readwrite", (st) => st.delete(uuid));
+
+const conn = {
+  uuid: null, rec: null, tunnel: null,
+  phase: "idle", // idle | racing | handshaking | waiting | established | backoff | revoked
+  waiters: [], fails: 0, backoffTimer: null, backoffSince: 0, offlineTimer: null,
+  unknownKey: [], pingTimer: null, pongTimer: null,
+};
+
+function connBanner() {
+  if (!state.e2ee) return;
+  const p = conn.phase;
+  const offline = p === "waiting" || (p === "backoff" && Date.now() - conn.backoffSince >= 30000);
+  if (offline) setBanner("Computer is offline", "info");
+  else if (p === "racing" || p === "handshaking" || p === "backoff") setBanner("Reconnecting...", "info");
+  else if (p === "established") setBanner("", "");
+  state.connected = p === "established";
+  updateHeader();
+}
+
+function tunnelReady() {
+  if (conn.tunnel && !conn.tunnel.closed) return Promise.resolve(conn.tunnel);
+  if (conn.phase === "revoked") return Promise.reject(new Error("This computer removed this phone"));
+  return new Promise((resolve, reject) => {
+    conn.waiters.push({ resolve, reject });
+    connKick();
+  });
+}
+
+function routeList() {
+  const book = (conn.rec && Array.isArray(conn.rec.routes)) ? conn.rec.routes : [];
+  const list = book.filter((r) => r && typeof r.url === "string");
+  if (!list.some((r) => r.url === SELF_WS)) list.unshift({ k: "self", url: SELF_WS });
+  return list;
+}
+
+async function connKick() {
+  if (!conn.rec || !E2) return;
+  if (["racing", "handshaking", "waiting", "established", "revoked"].includes(conn.phase)) return;
+  if (document.visibilityState === "hidden" && conn.waiters.length === 0) return;
+  clearTimeout(conn.backoffTimer);
+  conn.phase = "racing";
+  connBanner();
+  const ordered = E2.orderRoutes(routeList(), conn.rec.last_route || SELF_WS, location.protocol);
+  let won;
+  try { won = await E2.raceRoutes(ordered); }
+  catch (_) { connBackoff(); return; }
+  conn.phase = "handshaking";
+  connBanner();
+  let tunnel = null;
+  try {
+    tunnel = await E2.connect(won.ws, E2.MODE_PAIRED, conn.rec.psk, {
+      onWaiting: (w) => { conn.phase = w ? "waiting" : "handshaking"; connBanner(); },
+      onControl: (kind, json) => onTunnelControl(kind, json),
+      onText: (t) => { if (t === "pong") clearTimeout(conn.pongTimer); },
+      onClose: (info) => onTunnelClose(tunnel, info),
+    });
+  } catch (e) {
+    if (e && e.code === "UNKNOWN_KEY" && noteUnknownKey(won.route.url)) return;
+    connBackoff();
+    return;
+  }
+  conn.unknownKey = [];
+  conn.fails = 0;
+  conn.tunnel = tunnel;
+  conn.phase = "established";
+  if (conn.rec.last_route !== won.route.url) {
+    conn.rec.last_route = won.route.url;
+    hostPut(conn.uuid, conn.rec).catch(() => {});
+  }
+  startPings();
+  connBanner();
+  for (const w of conn.waiters.splice(0)) w.resolve(tunnel);
+}
+
+function connBackoff() {
+  if (conn.phase === "revoked") return;
+  if (conn.phase !== "backoff") conn.backoffSince = conn.fails === 0 ? Date.now() : conn.backoffSince;
+  conn.phase = "backoff";
+  const wait = E2.backoffMs(conn.fails++);
+  connBanner();
+  clearTimeout(conn.offlineTimer);
+  conn.offlineTimer = setTimeout(connBanner, Math.max(0, 30000 - (Date.now() - conn.backoffSince)));
+  conn.backoffTimer = setTimeout(() => { conn.phase = "idle"; connKick(); }, wait);
+}
+
+// UNKNOWN_KEY three times in a row, over two routes or at least 60 s, means the desk removed us.
+function noteUnknownKey(url) {
+  conn.unknownKey.push({ ts: Date.now(), url });
+  const k = conn.unknownKey.slice(-3);
+  if (k.length < 3) return false;
+  const routes = new Set(k.map((x) => x.url)).size;
+  if (routes < 2 && k[2].ts - k[0].ts < 60000) return false;
+  showRevoked();
+  return true;
+}
+
+function onTunnelControl(kind, json) {
+  if (kind === E2.K.SESSION && json) {
+    state.e2eeSession = json;
+    if (json.role) state.role = json.role;
+    if (json.pwa && json.pwa !== PWA_BUILD) refreshShell(json.pwa);
+  } else if (kind === E2.K.ROUTES && json && Array.isArray(json.routes) && conn.rec) {
+    conn.rec.routes = json.routes;
+    hostPut(conn.uuid, conn.rec).catch(() => {});
+  }
+}
+
+// The computer runs a newer page: refresh the service worker and reload once per build.
+function refreshShell(build) {
+  if (sessionStorage.getItem(RELOAD_KEY) === build) return;
+  sessionStorage.setItem(RELOAD_KEY, build);
+  const reg = navigator.serviceWorker && window.isSecureContext
+    ? navigator.serviceWorker.getRegistration().then((r) => r && r.update()).catch(() => {})
+    : Promise.resolve();
+  reg.finally(() => location.reload());
+}
+
+function onTunnelClose(tunnel, info) {
+  if (tunnel !== conn.tunnel) return;
+  conn.tunnel = null;
+  stopPings();
+  if (info && info.code === "REVOKED") { showRevoked(); return; }
+  if (conn.phase === "revoked" || !state.e2ee) return;
+  conn.phase = "idle";
+  connBanner();
+  if (document.visibilityState !== "hidden") connKick();
+}
+
+function startPings() {
+  stopPings();
+  conn.pingTimer = setInterval(() => {
+    const t = conn.tunnel;
+    if (!t || document.visibilityState === "hidden") return;
+    try { t.ws.send("ping"); } catch (_) { return; }
+    clearTimeout(conn.pongTimer);
+    conn.pongTimer = setTimeout(() => dropTunnel(t), 10000);
+  }, 25000);
+}
+function stopPings() {
+  clearInterval(conn.pingTimer);
+  clearTimeout(conn.pongTimer);
+  conn.pingTimer = null;
+}
+function dropTunnel(t) {
+  if (!t || t !== conn.tunnel) return;
+  try { t.ws.close(); } catch (_) {}
+  onTunnelClose(t, { code: "PING_TIMEOUT" });
+}
+
+// Back from the background: check the session end to end before trusting it.
+function e2eeResume() {
+  if (!state.e2ee || conn.phase === "revoked") return;
+  const t = conn.tunnel;
+  if (t && !t.closed) { t.ping(5000).catch(() => dropTunnel(t)); return; }
+  if (conn.phase === "backoff") { clearTimeout(conn.backoffTimer); conn.phase = "idle"; }
+  connKick();
+}
+
+async function tunnelFetch(method, path, opts) {
+  const { headers = {}, body, signal } = opts || {};
+  for (let attempt = 0; ; attempt++) {
+    const t = await tunnelReady();
+    try {
+      return await t.request(method, path, { headers, body, signal });
+    } catch (e) {
+      if (signal && signal.aborted) throw e;
+      if (!t.closed) throw new Error((e && e.message) || "Request failed");
+      const retry = method === "GET" || (method !== "POST" && method !== "DELETE") || RETRY_SAFE.test(path.split("?")[0]);
+      if (attempt === 0 && retry) continue;
+      throw new Error("Connection dropped - check the result");
+    }
+  }
+}
+
+// fetch() for the legacy bearer plane, the tunnel for e2ee hosts; both expose chunks().
+async function apiStream(path, signal) {
+  if (state.e2ee) {
+    const resp = await tunnelFetch("GET", path, { headers: { accept: "text/event-stream" }, signal });
+    return { status: resp.status, ok: resp.ok, chunks: () => resp.chunks() };
+  }
+  const resp = await fetch(path, {
+    headers: { Authorization: "Bearer " + state.token, Accept: "text/event-stream" },
+    cache: "no-store", signal,
+  });
+  return {
+    status: resp.status, ok: resp.ok && Boolean(resp.body),
+    chunks: async function* () {
+      const reader = resp.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return;
+        yield value;
+      }
+    },
+  };
+}
+
+function linked() { return state.e2ee || Boolean(state.token); }
+
+// A PTY stream over the tunnel, shaped like the WebSocket the terminal view already drives.
+class PtyTunnel {
+  constructor(path) {
+    this.readyState = 0;
+    this.listeners = { open: [], message: [], close: [] };
+    this.stream = null;
+    this.run(path);
+  }
+  addEventListener(type, fn) { this.listeners[type].push(fn); }
+  emit(type, ev) { for (const fn of this.listeners[type]) fn(ev); }
+  async run(path) {
+    const dec = new TextDecoder();
+    try {
+      const t = await tunnelReady();
+      if (this.readyState === 3) return;
+      this.stream = await t.openPty(path);
+      if (this.readyState === 3) { this.stream.cancel(); return; }
+      this.readyState = 1;
+      this.emit("open", {});
+      for await (const ev of this.stream.events()) {
+        if (ev.type !== "data" || ev.data.length === 0) continue;
+        const body = ev.data.subarray(1);
+        this.emit("message", { data: ev.data[0] === 1 ? dec.decode(body) : body.slice().buffer });
+      }
+    } catch (_) {}
+    if (this.readyState !== 3) { this.readyState = 3; this.emit("close", {}); }
+  }
+  send(data) {
+    if (this.readyState !== 1) return;
+    const body = typeof data === "string" ? new TextEncoder().encode(data) : new Uint8Array(data);
+    const frame = new Uint8Array(body.length + 1);
+    frame[0] = typeof data === "string" ? 1 : 2;
+    frame.set(body, 1);
+    this.stream.write(frame).catch(() => {});
+  }
+  close() {
+    if (this.readyState === 3) return;
+    this.readyState = 3;
+    if (this.stream) this.stream.cancel();
+  }
+}
+
+function platformId() {
+  if (IS_IOS) return "ios-pwa";
+  if (/Android/.test(navigator.userAgent || "")) return "android-pwa";
+  return "web-pwa";
+}
+function pairLabel() {
+  const ua = navigator.userAgent || "";
+  let browser = "Browser";
+  if (IS_IOS) browser = STANDALONE ? "Home Screen" : "Safari";
+  else if (/Edg\//.test(ua)) browser = "Edge";
+  else if (/Firefox\//.test(ua)) browser = "Firefox";
+  else if (/Chrome\//.test(ua)) browser = "Chrome";
+  else if (/Safari\//.test(ua)) browser = "Safari";
+  return deviceName() + " - " + browser;
+}
+
+function showOnly(screen) {
+  for (const s of [pairScreen, codeScreen, gateScreen]) s.classList.toggle("hidden", s !== screen);
+  if (screen && screen !== pairScreen) {
+    titleEl.textContent = "";
+    updateHeader();
+  }
+}
+
+function codeStatus(text, kind) {
+  codeStateTxt.textContent = text;
+  codeState.className = "code-state" + (kind ? " " + kind : "");
+}
+
+const DENY_TEXT = {
+  denied: "Your computer declined this phone.",
+  timeout: "Nobody confirmed on the computer in time. Show a new code there.",
+  contested: "Two devices tried this code. Make a new one on your computer.",
+};
+
+let pairingTunnel = null;
+
+function openSocket(url, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url);
+    ws.binaryType = "arraybuffer";
+    const t = setTimeout(() => { try { ws.close(); } catch (_) {} reject(new Error("Could not reach your computer")); }, timeoutMs);
+    ws.onopen = () => { clearTimeout(t); ws.onopen = ws.onerror = null; resolve(ws); };
+    ws.onerror = () => { clearTimeout(t); reject(new Error("Could not reach your computer")); };
+  });
+}
+
+async function openSocketWithin(url, totalMs) {
+  const end = Date.now() + totalMs;
+  for (;;) {
+    try { return await openSocket(url, Math.min(3000, Math.max(500, end - Date.now()))); }
+    catch (e) {
+      if (Date.now() + 400 >= end) throw e;
+      await new Promise((r) => setTimeout(r, 400));
+    }
+  }
+}
+
+async function pairE2ee(secret) {
+  if (!E2) throw new Error("This page has no e2ee support");
+  showPairing();
+  sasEl.textContent = "--- ---";
+  sasEl.classList.add("dim");
+  codeLead.textContent = "Connecting to your computer";
+  codeHint.classList.add("hidden");
+  codeStatus("Connecting");
+  let grant;
+  try {
+    const ws = await openSocketWithin(SELF_WS, 8000);
+    pairingTunnel = await E2.connect(ws, E2.MODE_PAIRING, secret, {
+      onWaiting: (w) => codeStatus(w ? "Computer is offline. Waiting for it" : "Connecting"),
+    });
+    codeStatus("Exchanging the code");
+    grant = await pairingTunnel.pair({ label: pairLabel(), platform: platformId() }, (_n, text) => {
+      sasEl.textContent = text;
+      sasEl.classList.remove("dim");
+      codeLead.textContent = "Confirm this code on your computer";
+      codeHint.classList.remove("hidden");
+      codeStatus("Waiting for your computer");
+    });
+  } catch (e) {
+    const t = pairingTunnel;
+    pairingTunnel = null;
+    if (t) t.close();
+    secret.fill(0);
+    if (e && e.code === "UNKNOWN_KEY") throw new Error("This code expired or was used. Show a new one.");
+    if (e && e.code === "DENIED") throw new Error(DENY_TEXT[(e.message || "").split(": ")[1]] || DENY_TEXT.denied);
+    if (e && e.code === "PAIR_FAIL") throw new Error("Pairing failed. Show a new code on your computer.");
+    if (e && e.code === "SHUTDOWN") throw new Error("Pairing cancelled.");
+    throw new Error((e && e.message) || "Pairing failed");
+  }
+  pairingTunnel.close();
+  pairingTunnel = null;
+  secret.fill(0);
+  codeStatus("Checking the new key");
+  const rec = {
+    psk: E2.b64decode(grant.psk), dev_id: grant.dev_id, host_name: grant.host_name || "",
+    routes: (grant.routes && Array.isArray(grant.routes.routes)) ? grant.routes.routes : [],
+    last_route: SELF_WS, e2ee: 1, paired_ms: Date.now(),
+  };
+  await hostPut(grant.host_uuid, rec);
+  localStorage.setItem(HOST_KEY, grant.host_uuid);
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+  useHost(grant.host_uuid, rec);
+  await withTimeout(tunnelReady(), 20000, "The computer did not accept the new key");
+  codeStatus("Paired", "ok");
+  await startDirectApp();
+}
+
+function withTimeout(p, ms, msg) {
+  let t;
+  return Promise.race([p, new Promise((_, rej) => { t = setTimeout(() => rej(new Error(msg)), ms); })])
+    .finally(() => clearTimeout(t));
+}
+
+function useHost(uuid, rec) {
+  conn.uuid = uuid;
+  conn.rec = rec;
+  conn.phase = "idle";
+  conn.fails = 0;
+  conn.unknownKey = [];
+  state.e2ee = true;
+  state.token = null;
+  state.transport = "direct";
+  state.role = "view";
+}
+
+async function loadHost() {
+  const uuid = localStorage.getItem(HOST_KEY);
+  if (!uuid || !E2) return false;
+  let rec = null;
+  try { rec = await hostGet(uuid); } catch (_) { return false; }
+  if (!rec || !(rec.psk instanceof Uint8Array)) return false;
+  useHost(uuid, rec);
+  return true;
+}
+
+function showPairing() {
+  showOnly(codeScreen);
+  mainWrap.classList.add("hidden");
+  termWrap.classList.add("hidden");
+  composer.classList.add("hidden");
+}
+
+function showRevoked() {
+  conn.phase = "revoked";
+  stopPings();
+  clearTimeout(conn.backoffTimer);
+  const t = conn.tunnel;
+  conn.tunnel = null;
+  if (t) try { t.close(); } catch (_) {}
+  for (const w of conn.waiters.splice(0)) w.reject(new Error("This computer removed this phone"));
+  showPairScreen("This computer removed this phone.");
+  forgetBtn.classList.remove("hidden");
+}
+
+async function forgetHost() {
+  const uuid = conn.uuid;
+  if (conn.rec && conn.rec.psk) conn.rec.psk.fill(0);
+  conn.uuid = null;
+  conn.rec = null;
+  conn.phase = "idle";
+  state.e2ee = false;
+  localStorage.removeItem(HOST_KEY);
+  if (uuid) await hostDel(uuid).catch(() => {});
+}
+
+// The fragment of a pq-e2ee-v1 pair link: version byte plus 16-byte secret, 23 chars.
+function pairSecretOf(frag) {
+  if (!E2 || !/^[A-Za-z0-9_-]{23}$/.test(frag)) return null;
+  try { return E2.parseFragment(frag); } catch (_) { return null; }
+}
+
+function showGate(frag) {
+  showOnly(gateScreen);
+  const link = location.origin + BASE + "#" + frag;
+  gateLinkIn.value = link;
+  const secure = window.isSecureContext && navigator.clipboard && navigator.clipboard.writeText;
+  gateCopyBtn.classList.toggle("hidden", !secure);
+  gateLinkIn.classList.toggle("hidden", Boolean(secure));
+  gateCopyBtn.onclick = () => {
+    navigator.clipboard.writeText(link).then(() => showToast("Link copied", false), () => {
+      gateCopyBtn.classList.add("hidden");
+      gateLinkIn.classList.remove("hidden");
+    });
+  };
+  gateSafariBtn.onclick = () => {
+    const secret = pairSecretOf(frag);
+    if (secret) runPairing(secret);
+  };
+}
+
+function runPairing(secret) {
+  pairE2ee(secret).catch((err) => {
+    codeStatus(err.message || "Pairing failed", "err");
+    showPairScreen(err.message || "Pairing failed");
+  });
+}
+
 // ---- Direct HTTP + fetch() SSE Transport ----
 async function apiJson(method, path, body) {
+  if (state.e2ee) {
+    const headers = { accept: "application/json" };
+    if (body !== undefined) headers["content-type"] = "application/json";
+    const resp = await tunnelFetch(method, path, { headers, body: body !== undefined ? JSON.stringify(body) : undefined });
+    const text = await resp.text();
+    let parsed = null;
+    try { parsed = text ? JSON.parse(text) : null; } catch (_) {}
+    if (!resp.ok) throw new Error((parsed && parsed.error) || ("HTTP " + resp.status));
+    return parsed;
+  }
   const headers = { Accept: "application/json" };
   if (state.token) headers.Authorization = "Bearer " + state.token;
   if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -2050,7 +2586,7 @@ async function startDirectApp() {
   const info = await apiJson("GET", "/api/info");
   state.host = info;
   if (info.role) state.role = info.role;
-  pairScreen.classList.add("hidden");
+  showOnly(null);
   mainWrap.classList.remove("hidden");
   setBanner("", "");
 
@@ -2301,23 +2837,17 @@ async function openMuxSse() {
   state.muxSseAbort = ctrl;
   try {
     const resume = state.muxSeq > 0 ? "?after_seq=" + state.muxSeq : "";
-    const resp = await fetch("/api/mux/events" + resume, {
-      headers: { Authorization: "Bearer " + state.token, Accept: "text/event-stream" },
-      cache: "no-store", signal: ctrl.signal,
-    });
+    const resp = await apiStream("/api/mux/events" + resume, ctrl.signal);
     if (resp.status === 401 && await tryProxySession()) {
       state.muxSseDelay = 250;
       throw new Error("token refreshed");
     }
-    if (!resp.ok || !resp.body) throw new Error("Mux SSE HTTP " + resp.status);
+    if (!resp.ok) throw new Error("Mux SSE HTTP " + resp.status);
     state.muxSseDelay = 1000;
     if (state.activeView !== "session") { state.connected = true; updateHeader(); }
-    const reader = resp.body.getReader();
     const dec = new TextDecoder();
     let buf = "";
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
+    for await (const value of resp.chunks()) {
       buf += dec.decode(value, { stream: true }).replace(/\r\n/g, "\n");
       let idx;
       while ((idx = buf.indexOf("\n\n")) !== -1) {
@@ -2329,10 +2859,10 @@ async function openMuxSse() {
   } catch (_) {
     if (ctrl.signal.aborted) return;
   }
-  if (ctrl.signal.aborted || !state.token) return;
+  if (ctrl.signal.aborted || !linked()) return;
   const wait = state.muxSseDelay;
   state.muxSseDelay = Math.min(state.muxSseDelay * 2, 8000);
-  setTimeout(() => { if (state.token && state.muxAvailable) openMuxSse(); }, wait);
+  setTimeout(() => { if (linked() && state.muxAvailable && state.muxSseAbort === ctrl) openMuxSse(); }, wait);
 }
 
 function parseSseBlock(block) {
@@ -2373,17 +2903,14 @@ async function openTabSse(tabId) {
   const ctrl = new AbortController();
   state.tabSseAbort = ctrl;
   try {
-    const resp = await fetch("/api/mux/tabs/" + encodeURIComponent(tabId) + "/events?after_seq=" + state.tabSeq, {
-      headers: { Authorization: "Bearer " + state.token, Accept: "text/event-stream" },
-      cache: "no-store", signal: ctrl.signal,
-    });
+    const resp = await apiStream("/api/mux/tabs/" + encodeURIComponent(tabId) + "/events?after_seq=" + state.tabSeq, ctrl.signal);
     if (resp.status === 401) {
       clearToken();
       showPairScreen("This phone was disconnected. Scan a new pairing code on your computer.");
       return;
     }
     if (resp.status === 404 || resp.status === 501 || resp.status === 400) return;
-    if (!resp.ok || !resp.body) throw new Error("Tab SSE HTTP " + resp.status);
+    if (!resp.ok) throw new Error("Tab SSE HTTP " + resp.status);
     if (!state.tabEvents) {
       state.tabEvents = true;
       clearEl(feed);
@@ -2391,12 +2918,9 @@ async function openTabSse(tabId) {
     state.tabSseDelay = 1000;
     state.connected = true;
     updateHeader();
-    const reader = resp.body.getReader();
     const dec = new TextDecoder();
     let buf = "";
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
+    for await (const value of resp.chunks()) {
       buf += dec.decode(value, { stream: true }).replace(/\r\n/g, "\n");
       let idx;
       while ((idx = buf.indexOf("\n\n")) !== -1) {
@@ -2416,13 +2940,13 @@ async function openTabSse(tabId) {
   } catch (_) {
     if (ctrl.signal.aborted) return;
   }
-  if (ctrl.signal.aborted || state.activeTabId !== tabId || !state.token) return;
-  state.connected = false;
+  if (ctrl.signal.aborted || state.activeTabId !== tabId || !linked()) return;
+  if (!state.e2ee) state.connected = false;
   updateHeader();
   const wait = state.tabSseDelay;
   state.tabSseDelay = Math.min(state.tabSseDelay * 2, 10000);
   setTimeout(() => {
-    if (state.activeView === "mux_tab" && state.activeTabId === tabId && state.token) openTabSse(tabId);
+    if (state.activeView === "mux_tab" && state.activeTabId === tabId && linked() && state.tabSseAbort === ctrl) openTabSse(tabId);
   }, wait);
 }
 
@@ -2435,6 +2959,7 @@ function handleTabEvent(ev) {
   switch (ev.type) {
     case "turn_start":
       dropQueued(ev.client_msg_id);
+      state.turnId = ev.turn_id || null;
       state.turnSaid = false;
       state.turnOpen = true;
       handleAgentEvent(ev);
@@ -2471,6 +2996,7 @@ function handleTabEvent(ev) {
     case "turn_done":
     case "turn_error":
       state.turnOpen = false;
+      state.turnId = null;
       handleAgentEvent(state.turnSaid ? Object.assign({}, ev, { text: "" }) : ev);
       drainQueue(state.activeTabId);
       break;
@@ -2561,11 +3087,19 @@ function clearSent(tabId) {
   if (q.length !== before && tabId === state.activeTabId) renderQueueCard();
 }
 
+// The tunnel requires turn_id on cancel, so a retried cancel cannot stop the next turn (4.4).
+async function cancelTurn(tabId) {
+  const path = "/api/mux/tabs/" + encodeURIComponent(tabId) + "/cancel";
+  if (state.turnId) return apiJson("POST", path, { turn_id: state.turnId });
+  if (state.e2ee) throw new Error("Nothing to stop yet");
+  return apiJson("POST", path);
+}
+
 async function steerQueued(item) {
   item.steering = true;
   renderQueueCard();
   try {
-    await apiJson("POST", "/api/mux/tabs/" + encodeURIComponent(state.activeTabId) + "/cancel");
+    await cancelTurn(state.activeTabId);
   } catch (err) {
     item.steering = false;
     renderQueueCard();
@@ -2859,16 +3393,20 @@ function sendPtyText(str) {
 }
 
 function openPtyWs(paneId) {
-  if (!paneId || !state.token) return;
+  if (!paneId || !linked()) return;
   if (state.ptyWs && state.ptyPaneId === paneId && state.ptyWs.readyState <= WebSocket.OPEN) return;
   closePtyWs();
   resetAnsiBuffer();
   state.ptyPaneId = paneId;
   state.ptyDecoder = new TextDecoder("utf-8");
-  const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const url = proto + "//" + location.host + "/ws/pty/" + encodeURIComponent(paneId) + "?token=" + encodeURIComponent(state.token);
-  const ws = new WebSocket(url);
-  ws.binaryType = "arraybuffer";
+  let ws;
+  if (state.e2ee) {
+    ws = new PtyTunnel("/ws/pty/" + encodeURIComponent(paneId));
+  } else {
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    ws = new WebSocket(proto + "//" + location.host + "/ws/pty/" + encodeURIComponent(paneId) + "?token=" + encodeURIComponent(state.token));
+    ws.binaryType = "arraybuffer";
+  }
   state.ptyWs = ws;
   ws.addEventListener("open", () => {
     state.ptyDelay = 1000;
@@ -2902,14 +3440,15 @@ function schedulePtyReconnect(paneId) {
     if (!isTerminalView() || activePaneIdForView() !== paneId) return;
     if (document.visibilityState === "hidden" || !navigator.onLine) return;
     // a 401 here re-mints the session behind the proxy before the socket retries
-    try { await apiJson("GET", "/api/info"); } catch (_) { if (!state.token) return; }
+    try { await apiJson("GET", "/api/info"); } catch (_) { if (!linked()) return; }
     state.ptyPaneId = null;
     openPtyWs(paneId);
   }, wait);
 }
 
 function resumeLiveStreams() {
-  if (!state.token || state.transport !== "direct") return;
+  if (!linked() || state.transport !== "direct") return;
+  e2eeResume();
   if (isTerminalView()) {
     const pane = activePaneIdForView();
     if (!state.ptyWs || state.ptyWs.readyState > WebSocket.OPEN) {
@@ -2968,27 +3507,21 @@ async function openDirectSse(sessionId) {
   const ctrl = new AbortController();
   state.sseAbort = ctrl;
   try {
-    const resp = await fetch("/api/sessions/" + encodeURIComponent(sessionId) + "/events", {
-      headers: { Authorization: "Bearer " + state.token, Accept: "text/event-stream" },
-      cache: "no-store", signal: ctrl.signal,
-    });
+    const resp = await apiStream("/api/sessions/" + encodeURIComponent(sessionId) + "/events", ctrl.signal);
     if (resp.status === 401) {
       clearToken();
       showPairScreen("This phone was disconnected. Scan a new pairing code on your computer.");
       return;
     }
-    if (!resp.ok || !resp.body) throw new Error("SSE HTTP " + resp.status);
+    if (!resp.ok) throw new Error("SSE HTTP " + resp.status);
     state.connected = true;
     state.sseDelay = 1000;
-    setBanner("", "");
+    if (!state.e2ee) setBanner("", "");
     updateHeader();
 
-    const reader = resp.body.getReader();
     const dec = new TextDecoder();
     let buf = "";
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
+    for await (const value of resp.chunks()) {
       buf += dec.decode(value, { stream: true }).replace(/\r\n/g, "\n");
       let idx;
       while ((idx = buf.indexOf("\n\n")) !== -1) {
@@ -3005,7 +3538,7 @@ async function openDirectSse(sessionId) {
   updateHeader();
   const wait = state.sseDelay;
   state.sseDelay = Math.min(state.sseDelay * 2, 8000);
-  setTimeout(() => { if (state.sessionId === sessionId && state.token) openDirectSse(sessionId); }, wait);
+  setTimeout(() => { if (state.sessionId === sessionId && linked()) openDirectSse(sessionId); }, wait);
 }
 
 function processSseBlock(block) {
@@ -3199,6 +3732,23 @@ function showPairScreen(errMsg) {
   closeTabSse();
   closePtyWs();
   state.transport = null;
+  if (state.e2ee) {
+    state.e2ee = false;
+    stopPings();
+    clearTimeout(conn.backoffTimer);
+    const t = conn.tunnel;
+    conn.tunnel = null;
+    if (t) try { t.close(); } catch (_) {}
+    if (conn.phase !== "revoked") conn.phase = "idle";
+  }
+  forgetBtn.classList.add("hidden");
+  const pasteOnly = IS_IOS && STANDALONE;
+  pairSteps.classList.toggle("hidden", pasteOnly);
+  pairOr.classList.toggle("hidden", pasteOnly);
+  pairPasteLead.classList.toggle("hidden", !pasteOnly);
+  pairInput.placeholder = pasteOnly ? "Pairing link" : "Pairing code or link";
+  pairSubmitBtn.textContent = pasteOnly ? "Paste link" : "Connect";
+  setBanner("", "");
   drawerBackdrop.classList.add("hidden");
   queueWrap.classList.add("hidden");
   titleEl.textContent = "";
@@ -3210,7 +3760,7 @@ function showPairScreen(errMsg) {
   composer.classList.add("hidden");
   approvalSheet.classList.add("hidden");
   askSheet.classList.add("hidden");
-  pairScreen.classList.remove("hidden");
+  showOnly(pairScreen);
   if (errMsg) { pairErr.textContent = errMsg; pairErr.classList.remove("hidden"); }
   else { pairErr.classList.add("hidden"); }
   updateHeader();
@@ -3283,12 +3833,32 @@ newTabCreateBtn.addEventListener("click", async () => {
     selectMuxTab(created.id);
   } catch (err) { showToast(err.message || "Launch failed", true); }
 });
+pairInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); pairSubmitBtn.click(); }
+});
+codeCancelBtn.addEventListener("click", () => {
+  if (pairingTunnel) pairingTunnel.close();
+  else showPairScreen("");
+});
+forgetBtn.addEventListener("click", async () => {
+  await forgetHost();
+  showPairScreen("");
+});
 pairSubmitBtn.addEventListener("click", async () => {
   const raw = pairInput.value.trim();
   if (!raw) return;
   pairErr.classList.add("hidden");
   const roomMatch = raw.match(/\/r\/([A-Za-z0-9_-]{8,64})\/?#(.+)$/);
   if (roomMatch) { location.href = "/r/" + roomMatch[1] + "#" + roomMatch[2]; return; }
+  const hashAt = raw.lastIndexOf("#");
+  const e2Secret = pairSecretOf(hashAt >= 0 ? raw.slice(hashAt + 1) : raw);
+  if (e2Secret) {
+    const route = hashAt > 0 ? raw.slice(0, hashAt) : "";
+    if (route && route !== location.origin + BASE) { location.href = raw; return; }
+    pairInput.value = "";
+    runPairing(e2Secret);
+    return;
+  }
   const pairMatch = raw.match(/#pair=([A-Za-z0-9_-]+)$/);
   const code = pairMatch ? pairMatch[1] : raw;
   try { await pairWithCode(code); } catch (err) {
@@ -3299,13 +3869,14 @@ pairSubmitBtn.addEventListener("click", async () => {
 
 logoutBtn.addEventListener("click", async () => {
   try { await apiJson("POST", "/api/me/logout"); } catch (_) {}
+  if (state.e2ee) await forgetHost();
   clearToken();
   state.token = null;
   showPairScreen("This phone is disconnected.");
 });
 
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState !== "visible" || !state.token) return;
+  if (document.visibilityState !== "visible" || !linked()) return;
   if (state.activeView === "mux_tab" && state.activeTabId && !state.tabSseAbort) openTabSse(state.activeTabId);
 });
 
@@ -3313,7 +3884,7 @@ document.addEventListener("visibilitychange", () => {
 async function boot() {
   initTheme();
   if ("serviceWorker" in navigator && window.isSecureContext && !location.pathname.startsWith("/r/")) {
-    navigator.serviceWorker.register("/sw.js").catch(() => {});
+    navigator.serviceWorker.register(BASE + "sw.js", { scope: BASE }).catch(() => {});
   }
   const roomMatch = location.pathname.match(/^\/r\/([A-Za-z0-9_-]{8,64})\/?$/);
   const hash = location.hash.startsWith("#") ? location.hash.slice(1) : "";
@@ -3322,6 +3893,22 @@ async function boot() {
     history.replaceState(null, "", location.pathname);
     await startRelayMode(roomMatch[1], hash);
     return;
+  }
+  const e2Secret = pairSecretOf(hash);
+  if (e2Secret) {
+    history.replaceState(null, "", location.pathname);
+    if (IS_IOS && !STANDALONE) { showGate(hash); return; }
+    runPairing(e2Secret);
+    return;
+  }
+  if (await loadHost()) {
+    pairScreen.classList.add("hidden");
+    mainWrap.classList.remove("hidden");
+    titleEl.textContent = conn.rec.host_name || "hrn remote";
+    connBanner();
+    try { await startDirectApp(); return; } catch (_) {
+      if (conn.phase === "revoked") return;
+    }
   }
   if (hash.startsWith("pair=")) {
     const code = hash.slice(5);
@@ -3342,6 +3929,13 @@ async function boot() {
 }
 
 window.addEventListener("hashchange", () => {
+  const frag = location.hash.slice(1);
+  const e2Secret = pairSecretOf(frag);
+  if (e2Secret) {
+    history.replaceState(null, "", location.pathname);
+    if (IS_IOS && !STANDALONE) showGate(frag); else runPairing(e2Secret);
+    return;
+  }
   if (!location.hash.startsWith("#pair=")) return;
   const code = location.hash.slice(6);
   history.replaceState(null, "", "/");

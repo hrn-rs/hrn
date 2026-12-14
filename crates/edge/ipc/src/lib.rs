@@ -36,7 +36,7 @@ pub use context_window::{infer_context_window, launch_aware_context_window, mode
 pub use cred_proxy::AcpCredProxy;
 pub use hook_sink::{parse_hook_payload, post_hook_sync, read_hook_stdin_json};
 pub use mobile_web::{
-    MOBILE_MANIFEST_JSON, MOBILE_PWA_HTML, MobileApproveRequest, MobileAskAnswerRequest,
+    MOBILE_MANIFEST_JSON, MOBILE_PWA_TEMPLATE, MobileApproveRequest, MobileAskAnswerRequest,
     MobileHostInfo, MobileInfoResponse, MobileWebBackend, MobileWebHandle, MobileWebServer,
     PairRequest, PairResponse, SessionTranscriptDto, TrustedProxyUser,
 };

@@ -40,38 +40,107 @@ use tokio::net::TcpListener;
 use tokio::net::UnixListener;
 use tokio::sync::{Semaphore, broadcast, watch};
 
-/// Single-file Mobile Pocket Supervision PWA HTML, also reusable by `hrn-relay` on `GET /r/<room>`.
-pub const MOBILE_PWA_HTML: &str = include_str!("../data/mobile_pwa.html");
+/// Mobile PWA template: one inline `<script>` holding the `/*@NOBLE@*/`, `/*@E2EE@*/` and
+/// `@PWA_BUILD@` markers that [`mobile_pwa_html`] fills in.
+pub const MOBILE_PWA_TEMPLATE: &str = include_str!("../data/mobile_pwa.html");
+const NOBLE_JS: &str = include_str!("../data/pwa/noble.min.js");
+const E2EE_JS: &str = include_str!("../data/pwa/e2ee.js");
+const NOBLE_MARKER: &str = "/*@NOBLE@*/";
+const E2EE_MARKER: &str = "/*@E2EE@*/";
+const BUILD_MARKER: &str = "@PWA_BUILD@";
 
 const PROFILE: HeaderProfile = HeaderProfile::Web;
 const MAX_CONCURRENT_CONNS: usize = 128;
 const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
-/// Service worker caching the PWA shell (registered only in secure contexts).
-pub const MOBILE_SW_JS: &str = include_str!("../data/mobile_sw.js");
+const MOBILE_SW_TEMPLATE: &str = include_str!("../data/mobile_sw.js");
 
 const ICON_192: &[u8] = include_bytes!("../data/mobile_icons/icon-192.png");
 const ICON_512: &[u8] = include_bytes!("../data/mobile_icons/icon-512.png");
 const ICON_MASKABLE_512: &[u8] = include_bytes!("../data/mobile_icons/maskable-512.png");
 const APPLE_TOUCH_ICON: &[u8] = include_bytes!("../data/mobile_icons/apple-touch-icon.png");
 
-/// PWA web app manifest JSON, also reusable by `hrn-relay` on `GET /manifest.json`.
-pub const MOBILE_MANIFEST_JSON: &str = r##"{"id":"/","name":"hrn remote","short_name":"hrn","start_url":"/","scope":"/","display":"standalone","orientation":"portrait","background_color":"#0a0b11","theme_color":"#0a0b11","icons":[{"src":"/icons/icon-192.png","sizes":"192x192","type":"image/png","purpose":"any"},{"src":"/icons/icon-512.png","sizes":"512x512","type":"image/png","purpose":"any"},{"src":"/icons/maskable-512.png","sizes":"512x512","type":"image/png","purpose":"maskable"}]}"##;
+/// Path-relative PWA manifest, so the same bytes work at `/` and under a relay's `/h/<hid>/`.
+pub const MOBILE_MANIFEST_JSON: &str = r##"{"id":"./","name":"hrn remote","short_name":"hrn","start_url":"./","scope":"./","display":"standalone","orientation":"portrait","background_color":"#0a0b11","theme_color":"#0a0b11","icons":[{"src":"icons/icon-192.png","sizes":"192x192","type":"image/png","purpose":"any"},{"src":"icons/icon-512.png","sizes":"512x512","type":"image/png","purpose":"any"},{"src":"icons/maskable-512.png","sizes":"512x512","type":"image/png","purpose":"maskable"}]}"##;
 
-/// Hash-based CSP for [`MOBILE_PWA_HTML`], whose single inline `<style>` and `<script>` are
-/// allowed by digest instead of `'unsafe-inline'`.
-pub fn mobile_pwa_csp() -> &'static str {
-    static CSP: OnceLock<String> = OnceLock::new();
-    CSP.get_or_init(|| {
-        let style_hash = inline_tag_sha256(MOBILE_PWA_HTML, "<style>", "</style>");
-        let script_hash = inline_tag_sha256(MOBILE_PWA_HTML, "<script>", "</script>");
-        format!(
+struct PwaBundle {
+    html: String,
+    build: String,
+    csp: String,
+    gzip: Bytes,
+    gzip_sha256: [u8; 32],
+    sw: String,
+}
+
+fn pwa_bundle() -> &'static PwaBundle {
+    static BUNDLE: OnceLock<PwaBundle> = OnceLock::new();
+    BUNDLE.get_or_init(|| {
+        let joined = MOBILE_PWA_TEMPLATE
+            .replacen(NOBLE_MARKER, NOBLE_JS, 1)
+            .replacen(E2EE_MARKER, E2EE_JS, 1);
+        // The page cannot embed the hash of bytes that contain it, so the build id hashes the
+        // page with the marker still in place; SESSION and the service worker use the same id.
+        let build = crate::auth::sha256_hex(joined.as_bytes());
+        let html = joined.replacen(BUILD_MARKER, &build, 1);
+        let style_hash = inline_tag_sha256(&html, "<style>", "</style>");
+        let script_hash = inline_tag_sha256(&html, "<script>", "</script>");
+        let csp = format!(
             "default-src 'none'; script-src 'sha256-{script_hash}'; \
              style-src 'sha256-{style_hash}'; connect-src 'self' ws: wss:; \
              img-src 'self' data:; manifest-src 'self'; worker-src 'self'; \
              base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
-        )
+        );
+        let gzip = Bytes::from(gzip_bytes(html.as_bytes()));
+        let gzip_sha256 = crate::auth::sha256(&gzip);
+        let sw = MOBILE_SW_TEMPLATE.replacen(BUILD_MARKER, &build[..8], 1);
+        PwaBundle {
+            html,
+            build,
+            csp,
+            gzip,
+            gzip_sha256,
+            sw,
+        }
     })
+}
+
+fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    // Writing into a Vec cannot fail.
+    let _ = enc.write_all(data);
+    enc.finish().unwrap_or_default()
+}
+
+/// The assembled single-file PWA: template plus vendored noble and `e2ee.js`, build id filled in.
+pub fn mobile_pwa_html() -> &'static str {
+    &pwa_bundle().html
+}
+
+/// Build id of the assembled PWA (SHA-256 hex), embedded in the page and sent in SESSION.
+pub fn mobile_pwa_build() -> &'static str {
+    &pwa_bundle().build
+}
+
+/// The assembled PWA gzip-compressed, as served and as uploaded to a relay (`PWA_PUT`).
+pub fn mobile_pwa_gzip() -> &'static Bytes {
+    &pwa_bundle().gzip
+}
+
+/// `pwa_sha256` for relay HELLO and `PWA_PUT`: SHA-256 of [`mobile_pwa_gzip`].
+pub fn mobile_pwa_sha256() -> [u8; 32] {
+    pwa_bundle().gzip_sha256
+}
+
+/// Service worker for the PWA shell, its cache name keyed by the build id.
+pub fn mobile_sw_js() -> &'static str {
+    &pwa_bundle().sw
+}
+
+/// Hash-based CSP for [`mobile_pwa_html`], whose single inline `<style>` and `<script>` are
+/// allowed by digest instead of `'unsafe-inline'`.
+pub fn mobile_pwa_csp() -> &'static str {
+    &pwa_bundle().csp
 }
 
 /// Base64 SHA-256 of the first `open`...`close` element body, CRLF-normalized like browsers do.
@@ -84,8 +153,6 @@ pub fn inline_tag_sha256(html: &str, open: &str, close: &str) -> String {
     let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
     base64::engine::general_purpose::STANDARD.encode(crate::auth::sha256(normalized.as_bytes()))
 }
-
-const MANIFEST_JSON: &str = MOBILE_MANIFEST_JSON;
 
 /// Host metadata exposed to paired mobile clients via `POST /api/pair` and `GET /api/info`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -597,11 +664,11 @@ async fn handle_request(
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
 
     match (&method, segs.as_slice()) {
-        (&Method::GET, []) => html_response(),
+        (&Method::GET, [] | ["index.html"]) => html_response(req.headers()),
         (&Method::GET, ["manifest.json"]) => manifest_response(),
         (&Method::GET, ["sw.js"]) => static_response(
             "text/javascript; charset=utf-8",
-            Bytes::from_static(MOBILE_SW_JS.as_bytes()),
+            Bytes::from_static(mobile_sw_js().as_bytes()),
             "no-cache",
         ),
         (&Method::GET, ["apple-touch-icon.png"]) => png_response(APPLE_TOUCH_ICON),
@@ -1094,18 +1161,43 @@ fn png_response(bytes: &'static [u8]) -> Response<RespBody> {
     )
 }
 
-fn html_response() -> Response<RespBody> {
-    Response::builder()
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|enc| {
+            let mut parts = enc.split(';');
+            let name = parts.next().unwrap_or("").trim();
+            let q_zero = parts.any(|p| {
+                p.trim()
+                    .strip_prefix("q=")
+                    .and_then(|q| q.trim().parse::<f32>().ok())
+                    .is_some_and(|q| q <= 0.0)
+            });
+            (name.eq_ignore_ascii_case("gzip") || name == "*") && !q_zero
+        })
+}
+
+fn html_response(req_headers: &HeaderMap) -> Response<RespBody> {
+    let gzip = accepts_gzip(req_headers);
+    let mut b = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-store")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::REFERRER_POLICY, "no-referrer")
         .header(header::X_FRAME_OPTIONS, "DENY")
-        .header(header::CONTENT_SECURITY_POLICY, mobile_pwa_csp())
-        .body(RespBody::bytes(Bytes::from_static(
-            MOBILE_PWA_HTML.as_bytes(),
-        )))
+        .header(header::VARY, "Accept-Encoding")
+        .header(header::CONTENT_SECURITY_POLICY, mobile_pwa_csp());
+    let body = if gzip {
+        b = b.header(header::CONTENT_ENCODING, "gzip");
+        mobile_pwa_gzip().clone()
+    } else {
+        Bytes::from_static(mobile_pwa_html().as_bytes())
+    };
+    b.body(RespBody::bytes(body))
         .unwrap_or_else(|_| Response::new(RespBody::empty()))
 }
 
@@ -1119,7 +1211,7 @@ fn manifest_response() -> Response<RespBody> {
         .header(header::CACHE_CONTROL, "no-store")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(RespBody::bytes(Bytes::from_static(
-            MANIFEST_JSON.as_bytes(),
+            MOBILE_MANIFEST_JSON.as_bytes(),
         )))
         .unwrap_or_else(|_| Response::new(RespBody::empty()))
 }

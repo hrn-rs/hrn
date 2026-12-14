@@ -3,7 +3,7 @@
 use super::RelayConfig;
 use super::blobs::BlobStore;
 use super::rooms::{JoinError, PeerRole, RoomHub};
-use crate::{MOBILE_MANIFEST_JSON, MOBILE_PWA_HTML};
+use crate::MOBILE_MANIFEST_JSON;
 use bytes::Bytes;
 use hrn_edge_http::seal::{NONCE_LEN, TAG_LEN, is_valid_id};
 use hrn_edge_http::{WsEvent, split_upgraded_ws, ws_upgrade_response};
@@ -370,7 +370,9 @@ fn viewer_response() -> Response<Full<Bytes>> {
 }
 
 fn mobile_pwa_response() -> Response<Full<Bytes>> {
-    let mut resp = Response::new(Full::new(Bytes::from_static(MOBILE_PWA_HTML.as_bytes())));
+    let mut resp = Response::new(Full::new(Bytes::from_static(
+        crate::mobile_web::mobile_pwa_html().as_bytes(),
+    )));
     *resp.status_mut() = StatusCode::OK;
     add_security_headers(&mut resp);
     resp.headers_mut().insert(
