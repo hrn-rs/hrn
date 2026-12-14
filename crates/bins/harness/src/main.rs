@@ -452,8 +452,34 @@ async fn dispatch_join(config_overlays: &[PathBuf], args: &cli::JoinArgs) -> Res
     collab::run_join_cli(&cfg, store, &std::env::current_dir()?, args).await
 }
 
+/// Upper bound on daemon runtime workers. PTY reads and vt100 parsing run on their own OS
+/// threads, so the default of one worker per core only adds idle threads on big machines.
+const DAEMON_MAX_WORKERS: usize = 4;
+
+fn is_daemon_command(command: Option<&Command>) -> bool {
+    matches!(
+        command,
+        Some(
+            Command::Daemon { .. }
+                | Command::Remote {
+                    command: cli::RemoteCommand::Serve { .. }
+                }
+        )
+    )
+}
+
+fn daemon_worker_threads(available: usize) -> usize {
+    available.clamp(1, DAEMON_MAX_WORKERS)
+}
+
 fn run_async(cli: Cli) -> Result<ExitCode> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    if is_daemon_command(cli.command.as_ref()) && std::env::var_os("TOKIO_WORKER_THREADS").is_none()
+    {
+        let available = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        builder.worker_threads(daemon_worker_threads(available));
+    }
+    let rt = builder
         .enable_all()
         .build()
         .map_err(|err| hrn_kernel::HrnError::Internal(format!("failed to start runtime: {err}")))?;
@@ -493,5 +519,36 @@ fn main() -> ExitCode {
             term::err_line(&line);
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::*;
+
+    fn parsed(args: &[&str]) -> Cli {
+        Cli::try_parse_from(args).expect("parse")
+    }
+
+    #[test]
+    fn only_daemon_commands_get_the_worker_cap() {
+        assert!(is_daemon_command(
+            parsed(&["hrn", "daemon"]).command.as_ref()
+        ));
+        assert!(is_daemon_command(
+            parsed(&["hrn", "remote", "serve"]).command.as_ref()
+        ));
+        assert!(!is_daemon_command(parsed(&["hrn"]).command.as_ref()));
+        assert!(!is_daemon_command(
+            parsed(&["hrn", "exec", "x"]).command.as_ref()
+        ));
+    }
+
+    #[test]
+    fn daemon_workers_stay_small_on_wide_machines() {
+        assert_eq!(daemon_worker_threads(0), 1);
+        assert_eq!(daemon_worker_threads(2), 2);
+        assert_eq!(daemon_worker_threads(32), DAEMON_MAX_WORKERS);
+        assert_eq!(daemon_worker_threads(128), DAEMON_MAX_WORKERS);
     }
 }
