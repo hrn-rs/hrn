@@ -10,7 +10,6 @@ workspace = true
 
 [dependencies]
 aes-gcm.workspace = true
-hkdf.workspace = true
 hmac.workspace = true
 ml-kem.workspace = true
 sha2.workspace = true
@@ -18,4 +17,5 @@ x25519-dalek.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+hkdf.workspace = true
 serde_json.workspace = true
