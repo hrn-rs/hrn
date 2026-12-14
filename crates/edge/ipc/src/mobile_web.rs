@@ -1070,6 +1070,11 @@ async fn route_mux_post(
         }
         ["api", "mux", "tabs", id, "prompt"] => {
             match read_json_body::<SendPromptRequest, _>(body, PROFILE).await {
+                Ok(body) if !body.attachments.is_empty() => json_error(
+                    PROFILE,
+                    StatusCode::BAD_REQUEST,
+                    "attachments are only accepted on the local daemon API",
+                ),
                 Ok(body) => match mux.send_prompt((*id).to_owned(), body).await {
                     Ok(res) => json_ok(PROFILE, StatusCode::ACCEPTED, &res),
                     Err(err) => err_to_response(PROFILE, &err),

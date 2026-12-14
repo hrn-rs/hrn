@@ -6,13 +6,14 @@ use crate::acp_client::{
 };
 use crate::rpc::RPC_METHOD_NOT_FOUND;
 use crate::session::{
-    AgentSession, AgentSessionUpdate, PendingPermission, acp_permission_response,
-    map_acp_session_update, parse_acp_permission_options, parse_acp_permission_request,
+    AgentSession, AgentSessionUpdate, PendingPermission, acp_image_block, acp_permission_response,
+    image_prompt_blocks, map_acp_session_update, parse_acp_permission_options,
+    parse_acp_permission_request,
 };
 use crate::supervise::StderrRing;
 use hrn_edge_ipc::{
-    BackendCaps, DiagnosticSeverity, StructuredProtocol, TabEvent, TabSessionActionKind,
-    TabSessionActionRequest, TabStatus, model_context_window,
+    BackendCaps, DiagnosticSeverity, PromptImage, StructuredProtocol, TabEvent,
+    TabSessionActionKind, TabSessionActionRequest, TabStatus, model_context_window,
 };
 use hrn_edge_proc::ProcessJob;
 use hrn_edge_rt::lock_unpoisoned;
@@ -25,6 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+const MAX_INLINE_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
 const INIT_TIMEOUT: Duration = Duration::from_secs(20);
 const SESSION_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -380,25 +382,13 @@ fn handle_hrn_reverse_request(
     }
 }
 
-impl AgentSession for HrnAcpSession {
-    fn protocol(&self) -> StructuredProtocol {
-        StructuredProtocol::HrnAcp
-    }
-
-    fn capabilities(&self) -> BackendCaps {
-        lock_unpoisoned(&self.inner.caps).clone()
-    }
-
-    fn cli_session_id(&self) -> Option<String> {
-        let sid = lock_unpoisoned(&self.inner.session_id).clone();
-        (!sid.is_empty()).then_some(sid)
-    }
-
-    fn model(&self) -> Option<String> {
-        lock_unpoisoned(&self.inner.model).clone()
-    }
-
-    fn send_prompt(&self, prompt: String, client_msg_id: Option<String>) -> BoxFuture<Result<()>> {
+impl HrnAcpSession {
+    fn start_turn(
+        &self,
+        prompt: String,
+        blocks: Vec<Value>,
+        client_msg_id: Option<String>,
+    ) -> BoxFuture<Result<()>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             let session_id = lock_unpoisoned(&inner.session_id).clone();
@@ -415,7 +405,7 @@ impl AgentSession for HrnAcpSession {
                 "session/prompt",
                 json!({
                     "sessionId": session_id,
-                    "prompt": [{ "type": "text", "text": prompt }],
+                    "prompt": blocks,
                 }),
             )?;
 
@@ -498,6 +488,45 @@ impl AgentSession for HrnAcpSession {
             });
             Ok(())
         })
+    }
+}
+
+impl AgentSession for HrnAcpSession {
+    fn protocol(&self) -> StructuredProtocol {
+        StructuredProtocol::HrnAcp
+    }
+
+    fn capabilities(&self) -> BackendCaps {
+        lock_unpoisoned(&self.inner.caps).clone()
+    }
+
+    fn cli_session_id(&self) -> Option<String> {
+        let sid = lock_unpoisoned(&self.inner.session_id).clone();
+        (!sid.is_empty()).then_some(sid)
+    }
+
+    fn model(&self) -> Option<String> {
+        lock_unpoisoned(&self.inner.model).clone()
+    }
+
+    fn send_prompt(&self, prompt: String, client_msg_id: Option<String>) -> BoxFuture<Result<()>> {
+        let blocks = vec![json!({ "type": "text", "text": prompt })];
+        self.start_turn(prompt, blocks, client_msg_id)
+    }
+
+    fn send_prompt_with_images(
+        &self,
+        prompt: String,
+        client_msg_id: Option<String>,
+        images: Vec<PromptImage>,
+    ) -> BoxFuture<Result<()>> {
+        let inline = self.capabilities().images;
+        let (user_text, blocks) = image_prompt_blocks(&prompt, &images, |img| {
+            inline
+                .then(|| acp_image_block(img, MAX_INLINE_IMAGE_BYTES))
+                .flatten()
+        });
+        self.start_turn(user_text, blocks, client_msg_id)
     }
 
     fn cancel(&self) -> BoxFuture<Result<()>> {

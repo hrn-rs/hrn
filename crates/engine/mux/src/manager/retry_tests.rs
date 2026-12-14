@@ -123,6 +123,7 @@ async fn cancel_with_stale_turn_id_is_a_noop() {
                 notify_tab_id: None,
                 client_msg_id: None,
                 mode: hrn_edge_ipc::PromptMode::Queue,
+                attachments: Vec::new(),
             },
         )
         .await

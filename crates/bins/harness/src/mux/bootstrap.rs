@@ -566,6 +566,7 @@ async fn run_send_subcommand(
         } else {
             PromptMode::Queue
         },
+        attachments: Vec::new(),
     };
     let res = match workspace_id {
         Some(ws) => {
@@ -1712,6 +1713,7 @@ mod tests {
                 client_msg_id: None,
                 queued_at_ms: 1,
                 steer: false,
+                attachments: Vec::new(),
             }),
             position: Some(2),
         };

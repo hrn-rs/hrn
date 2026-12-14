@@ -2,6 +2,7 @@
 //! drivers (`claude`, `codex`, `agy`, `hrn`), dual-channel hook/transcript ingestion, durable
 //! per-tab event storage (`tab_events.sqlite`), and flat (`depth = 1`) leaf subagents.
 
+pub(crate) mod attachments;
 pub mod config_store;
 pub mod drivers;
 pub(crate) mod event_store;

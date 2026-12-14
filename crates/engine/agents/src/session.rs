@@ -2,8 +2,8 @@
 
 use crate::diff::{path_from_diff_header, synth_unified_diff};
 use hrn_edge_ipc::{
-    BackendCaps, DiffState, StructuredProtocol, TabEvent, TabSessionActionRequest, TabStatus,
-    ToolStatus, model_context_window,
+    BackendCaps, DiffState, PromptImage, StructuredProtocol, TabEvent, TabSessionActionRequest,
+    TabStatus, ToolStatus, model_context_window, prompt_with_image_markers,
 };
 use hrn_kernel::{
     ApprovalDecision, BoxFuture, FinishReason, Result, TodoItem, TodoPhase, TodoStatus, Usage,
@@ -69,6 +69,17 @@ pub trait AgentSession: Send + Sync + 'static {
     /// Submit a prompt to the running structured session (used by both UI and orchestrator wakeups).
     fn send_prompt(&self, prompt: String, client_msg_id: Option<String>) -> BoxFuture<Result<()>>;
 
+    /// Submit a prompt with stored image attachments. The default appends `[image: <path>]`
+    /// lines so the agent opens the files with its own tools.
+    fn send_prompt_with_images(
+        &self,
+        prompt: String,
+        client_msg_id: Option<String>,
+        images: Vec<PromptImage>,
+    ) -> BoxFuture<Result<()>> {
+        self.send_prompt(prompt_with_image_markers(&prompt, &images), client_msg_id)
+    }
+
     /// Cancel/interrupt the active turn without terminating the session process.
     fn cancel(&self) -> BoxFuture<Result<()>>;
 
@@ -88,6 +99,54 @@ pub trait AgentSession: Send + Sync + 'static {
 
     /// Shut down the backend process cleanly.
     fn shutdown(&self) -> BoxFuture<Result<()>>;
+}
+
+/// Prompt content blocks for `prompt` and `images`, plus the text the transcript shows.
+///
+/// `inline` turns an image into a block or returns `None`; those images become marker lines in
+/// the text block. The transcript text always lists every image as a marker line.
+pub fn image_prompt_blocks(
+    prompt: &str,
+    images: &[PromptImage],
+    mut inline: impl FnMut(&PromptImage) -> Option<Value>,
+) -> (String, Vec<Value>) {
+    let mut by_path = Vec::new();
+    let mut blocks = Vec::new();
+    for img in images {
+        match inline(img) {
+            Some(block) => blocks.push(block),
+            None => by_path.push(img.clone()),
+        }
+    }
+    let text = prompt_with_image_markers(prompt, &by_path);
+    if !text.is_empty() {
+        blocks.insert(0, serde_json::json!({ "type": "text", "text": text }));
+    }
+    (prompt_with_image_markers(prompt, images), blocks)
+}
+
+/// Claude stream-json `image` block (base64 source), or `None` past `max_bytes`.
+#[must_use]
+pub fn claude_image_block(img: &PromptImage, max_bytes: u64) -> Option<Value> {
+    img.base64_up_to(max_bytes).map(|data| {
+        serde_json::json!({
+            "type": "image",
+            "source": { "type": "base64", "media_type": img.mime, "data": data },
+        })
+    })
+}
+
+/// ACP `image` content block, or `None` past `max_bytes`.
+#[must_use]
+pub fn acp_image_block(img: &PromptImage, max_bytes: u64) -> Option<Value> {
+    img.base64_up_to(max_bytes)
+        .map(|data| serde_json::json!({ "type": "image", "mimeType": img.mime, "data": data }))
+}
+
+/// Codex app-server `localImage` input item.
+#[must_use]
+pub fn codex_image_item(img: &PromptImage) -> Value {
+    serde_json::json!({ "type": "localImage", "path": img.path.display().to_string() })
 }
 
 /// Translated output of one ACP `session/update` notification.
@@ -919,5 +978,81 @@ mod tests {
                 ..
             }]
         ));
+    }
+}
+
+#[cfg(test)]
+mod image_prompt_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn img(dir: &std::path::Path, id: &str, bytes: &[u8]) -> PromptImage {
+        let path = dir.join(format!("{id}.png"));
+        std::fs::write(&path, bytes).expect("write");
+        PromptImage {
+            id: id.to_owned(),
+            mime: "image/png".to_owned(),
+            path,
+        }
+    }
+
+    fn scratch() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hrn-img-blocks-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    #[test]
+    fn claude_acp_and_codex_blocks_have_each_wire_shape() {
+        let dir = scratch();
+        let a = img(&dir, "att_a", b"\x89PNG\r\n\x1a\nabc");
+        assert_eq!(
+            claude_image_block(&a, 1024),
+            Some(json!({
+                "type": "image",
+                "source": { "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgphYmM=" },
+            }))
+        );
+        assert_eq!(
+            acp_image_block(&a, 1024),
+            Some(json!({ "type": "image", "mimeType": "image/png", "data": "iVBORw0KGgphYmM=" }))
+        );
+        assert_eq!(
+            codex_image_item(&a),
+            json!({ "type": "localImage", "path": a.path.display().to_string() })
+        );
+        assert_eq!(claude_image_block(&a, 4), None);
+        assert_eq!(acp_image_block(&a, 4), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn images_that_cannot_inline_become_marker_lines_in_the_text_block() {
+        let dir = scratch();
+        let small = img(&dir, "att_s", b"\x89PNG\r\n\x1a\n");
+        let big = img(&dir, "att_b", &[0u8; 64]);
+        let (shown, blocks) =
+            image_prompt_blocks("what is this", &[small.clone(), big.clone()], |i| {
+                acp_image_block(i, 32)
+            });
+        assert_eq!(
+            shown,
+            format!("what is this\n{}\n{}", small.marker(), big.marker())
+        );
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(
+            blocks[0],
+            json!({ "type": "text", "text": format!("what is this\n{}", big.marker()) })
+        );
+        assert_eq!(blocks[1]["type"], "image");
+
+        let (_, only_images) =
+            image_prompt_blocks("", std::slice::from_ref(&small), |i| acp_image_block(i, 32));
+        assert_eq!(only_images.len(), 1, "no empty text block");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

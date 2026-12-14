@@ -2146,6 +2146,7 @@ impl MuxManager {
                             notify_tab_id,
                             client_msg_id: None,
                             mode: hrn_edge_ipc::PromptMode::Queue,
+                            attachments: Vec::new(),
                         },
                     )
                     .await;
@@ -2185,6 +2186,7 @@ impl MuxManager {
             Structured {
                 runtime: Arc<StructuredTabRuntime>,
                 client_msg_id: Option<String>,
+                images: Vec<hrn_edge_ipc::PromptImage>,
             },
         }
         enum Locked {
@@ -2196,15 +2198,17 @@ impl MuxManager {
         let request = match source {
             PromptSource::Request(req) => {
                 let prompt = req.prompt.trim().to_owned();
-                if prompt.is_empty() {
+                if prompt.is_empty() && req.attachments.is_empty() {
                     return Err(HrnError::Config("prompt cannot be empty".to_owned()));
                 }
+                crate::attachments::resolve(&self.data_dir, &tab_id, &req.attachments)?;
                 let notify = self.validate_notify_observer(req.notify_tab_id.as_deref(), None)?;
                 Some(PromptParts {
                     prompt,
                     client_msg_id: req.client_msg_id,
                     notify,
                     mode: req.mode,
+                    attachments: req.attachments,
                 })
             }
             PromptSource::Drain => None,
@@ -2254,8 +2258,12 @@ impl MuxManager {
                         prompt,
                         client_msg_id,
                         notify,
+                        attachments,
                         ..
                     } = parts;
+                    let images = crate::attachments::resolve(&self.data_dir, &tab_id, &attachments)
+                        .unwrap_or_default();
+                    let marked = hrn_edge_ipc::prompt_with_image_markers(&prompt, &images);
                     tab.initial_prompt_pending = false;
                     tab.agy_waiting_background = false;
                     tab.pending_turn_done = None;
@@ -2273,7 +2281,7 @@ impl MuxManager {
                     } else {
                         let e = ChatTurnEntry {
                             role: "user".to_owned(),
-                            text: prompt.clone(),
+                            text: marked.clone(),
                             timestamp_ms: tab.dto.updated_at_ms,
                         };
                         push_chat_entry(&mut tab.dto.chat_history, e.clone());
@@ -2285,7 +2293,7 @@ impl MuxManager {
                             cwd: tab.cwd.clone(),
                             pane: Arc::clone(pane),
                             cli_session_id: tab.dto.cli_session_id.clone(),
-                            use_codex_queue: use_queue,
+                            use_codex_queue: use_queue && images.is_empty(),
                         },
                         TabBacking::ExternalAcp {
                             pane, control_tx, ..
@@ -2296,11 +2304,17 @@ impl MuxManager {
                         TabBacking::Structured { runtime, .. } => PromptDispatch::Structured {
                             runtime: Arc::clone(runtime),
                             client_msg_id,
+                            images,
                         },
                     };
                     let snap = tab.snapshot_dto();
                     let _ = cancel_pending_turn_done_locked(&mut guard, &tab_id);
-                    Locked::Dispatch(dispatch, snap, entry, prompt)
+                    let text = if matches!(dispatch, PromptDispatch::Structured { .. }) {
+                        prompt
+                    } else {
+                        marked
+                    };
+                    Locked::Dispatch(dispatch, snap, entry, text)
                 }
             }
         };
@@ -2367,8 +2381,17 @@ impl MuxManager {
             PromptDispatch::Structured {
                 runtime,
                 client_msg_id,
+                images,
             } => {
-                if let Err(err) = runtime.session.send_prompt(prompt, client_msg_id).await {
+                let sent = if images.is_empty() {
+                    runtime.session.send_prompt(prompt, client_msg_id).await
+                } else {
+                    runtime
+                        .session
+                        .send_prompt_with_images(prompt, client_msg_id, images)
+                        .await
+                };
+                if let Err(err) = sent {
                     let reverted = {
                         let mut guard = lock_unpoisoned(&self.state);
                         guard.tabs.get_mut(&tab_id).map(|tab| {
@@ -2475,6 +2498,9 @@ impl MuxManager {
             }
         }
         let _ = std::fs::remove_dir_all(&artifacts_dir);
+        if let Ok(dir) = crate::attachments::tab_dir(&self.data_dir, &tab_id) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
         self.forget_transcript_tab(&tab_id);
 
         self.emit(MuxEvent::TabClosed { tab_id });
@@ -6222,6 +6248,25 @@ impl MuxBackend for MuxBackendHandle {
         Box::pin(async move { res })
     }
 
+    fn upload_tab_attachment(
+        &self,
+        tab_id: String,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<Result<hrn_edge_ipc::AttachmentDto>> {
+        let this = Arc::clone(&self.0);
+        Box::pin(async move {
+            if !lock_unpoisoned(&this.state).tabs.contains_key(&tab_id) {
+                return Err(HrnError::NotFound(format!("unknown tab `{tab_id}`")));
+            }
+            let data_dir = this.data_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::attachments::store(&data_dir, &tab_id, &bytes)
+            })
+            .await
+            .map_err(|e| HrnError::Internal(format!("attachment store task: {e}")))?
+        })
+    }
+
     fn read_tab_artifact(
         &self,
         tab_id: String,
@@ -8394,6 +8439,7 @@ Do you want to proceed?\n\
                     notify_tab_id: None,
                     client_msg_id: None,
                     mode: hrn_edge_ipc::PromptMode::Queue,
+                    attachments: Vec::new(),
                 },
             )
             .await
@@ -10084,6 +10130,7 @@ Do you want to proceed?\n\
                     notify_tab_id: None,
                     client_msg_id: None,
                     mode: hrn_edge_ipc::PromptMode::Queue,
+                    attachments: Vec::new(),
                 },
             )
             .await
@@ -10116,6 +10163,7 @@ Do you want to proceed?\n\
                         notify_tab_id: Some("tab_0".to_owned()),
                         client_msg_id: Some("cmsg-1".to_owned()),
                         mode: hrn_edge_ipc::PromptMode::Queue,
+                        attachments: Vec::new(),
                     },
                 )
                 .await

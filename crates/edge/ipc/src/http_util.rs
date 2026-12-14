@@ -377,8 +377,21 @@ where
 
 /// Collect a request body bounded by [`MAX_REQUEST_BODY`].
 pub async fn read_body_bytes<B>(
+    body: B,
+    profile: HeaderProfile,
+) -> std::result::Result<Vec<u8>, Box<Response<RespBody>>>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
+    read_body_bytes_up_to(body, profile, MAX_REQUEST_BODY).await
+}
+
+/// Collect a request body of at most `limit` bytes (413 past it).
+pub async fn read_body_bytes_up_to<B>(
     mut body: B,
     profile: HeaderProfile,
+    limit: usize,
 ) -> std::result::Result<Vec<u8>, Box<Response<RespBody>>>
 where
     B: Body<Data = Bytes> + Unpin,
@@ -394,7 +407,7 @@ where
             ))
         })?;
         if let Some(chunk) = frame.data_ref() {
-            if buf.len().saturating_add(chunk.len()) > MAX_REQUEST_BODY {
+            if buf.len().saturating_add(chunk.len()) > limit {
                 return Err(Box::new(json_error(
                     profile,
                     StatusCode::PAYLOAD_TOO_LARGE,
