@@ -1,5 +1,7 @@
-// One room per hid (spec 6.2). Every bit of state is a socket tag, a socket attachment or the
-// pwa row, so the object can hibernate at any point; it sets no alarms and no timers.
+// One room per hid (spec 6.2). Every bit of state that matters is a socket tag, a socket attachment
+// or the pwa row, so the object can hibernate at any point. Reject strikes live in memory only and
+// are lost on hibernation, which needs 10 s without traffic, so they hold while a peer is busy.
+// The only alarm is a cleanup for phones stuck in open or pending; an idle room has none.
 
 import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./index";
@@ -13,12 +15,19 @@ import {
   HOST_UP,
   MAX_BRIDGED,
   MAX_PENDING,
+  MAX_PHONE_SOCKETS,
   MAX_PHONES_PER_IP,
   MAX_WAITING,
+  OPEN_DEADLINE_MS,
   OP_HELLO,
   OP_PWA_PUT,
   OP_REJECT,
+  PENDING_DEADLINE_MS,
   PHONE_FRAME_MAX,
+  STRIKE_BAN_MS,
+  STRIKE_LRU,
+  STRIKE_WINDOW_MS,
+  STRIKES_PER_WINDOW,
   b64url,
   encodeIncoming,
   encodeReady,
@@ -28,6 +37,7 @@ import {
   parseReject,
   partnerCloseCode,
   rejectCloseCode,
+  rejectStrikes,
   sha256,
   unb64url,
   unhex,
@@ -67,11 +77,29 @@ function close(ws: WebSocket, code: number, reason = ""): void {
   }
 }
 
+interface Strike {
+  n: number;
+  since: number;
+  until: number;
+}
+
+function deadline(a: PhoneAtt): number | null {
+  if (a.st === "open") return a.ts + OPEN_DEADLINE_MS;
+  if (a.st === "pending") return a.ts + PENDING_DEADLINE_MS;
+  return null;
+}
+
+function tooMany(): Response {
+  return new Response("too many connections", { status: 429 });
+}
+
 function size(msg: string | ArrayBuffer): number {
   return typeof msg === "string" ? new TextEncoder().encode(msg).length : msg.byteLength;
 }
 
 export class Room extends DurableObject<Env> {
+  private readonly strikes = new Map<string, Strike>();
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
@@ -82,7 +110,7 @@ export class Room extends DurableObject<Env> {
     const [, kind, arg] = new URL(req.url).pathname.split("/");
     switch (kind) {
       case "pwa":
-        return this.servePwa(req.method === "HEAD");
+        return this.servePwa();
       case "host":
         return this.acceptHost();
       case "pipe":
@@ -94,7 +122,8 @@ export class Room extends DurableObject<Env> {
     }
   }
 
-  private servePwa(head: boolean): Response {
+  // Raw gzip plus metadata; the front builds the page response and caches it.
+  private servePwa(): Response {
     const row = this.ctx.storage.sql
       .exec<{ sha: string; csp: string; gz: ArrayBuffer }>("SELECT sha, csp, gz FROM pwa LIMIT 1")
       .toArray()[0];
@@ -104,16 +133,12 @@ export class Room extends DurableObject<Env> {
         headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" },
       });
     }
-    return new Response(head ? null : row.gz, {
-      encodeBody: "manual",
+    return new Response(row.gz, {
       headers: {
-        "content-type": "text/html; charset=utf-8",
-        "content-encoding": "gzip",
-        "content-security-policy": row.csp,
-        vary: "Accept-Encoding",
+        "content-type": "application/octet-stream",
         "cache-control": "no-store",
-        "x-content-type-options": "nosniff",
-        etag: `"${row.sha}"`,
+        "x-pwa-sha": row.sha,
+        "x-pwa-csp": row.csp,
       },
     });
   }
@@ -146,22 +171,72 @@ export class Room extends DurableObject<Env> {
     return this.upgrade(["host"], { r: "h", boot: null });
   }
 
-  private acceptPhone(peer: string): Response {
-    if (this.open(`ip:${peer}`).length >= MAX_PHONES_PER_IP) {
-      return new Response("too many connections", { status: 429 });
-    }
+  private async acceptPhone(peer: string): Promise<Response> {
+    if (this.banned(peer)) return tooMany();
+    if (this.open("c").length >= MAX_PHONE_SOCKETS) return tooMany();
+    if (this.open(`ip:${peer}`).length >= MAX_PHONES_PER_IP) return tooMany();
     const cid = b64url(crypto.getRandomValues(new Uint8Array(CONN_ID_LEN)));
-    return this.upgrade(["c", `c:${cid}`, `ip:${peer}`], {
+    const res = this.upgrade(["c", `c:${cid}`, `ip:${peer}`], {
       r: "c",
       st: "open",
       cid,
       peer,
-      ts: 0,
+      ts: Date.now(),
       boot: null,
     });
+    await this.syncAlarm();
+    return res;
   }
 
-  private acceptPipe(cid: string): Response {
+  private banned(peer: string): boolean {
+    const s = this.strikes.get(peer);
+    return s !== undefined && s.until > Date.now();
+  }
+
+  private strike(peer: string): void {
+    const now = Date.now();
+    let s = this.strikes.get(peer);
+    this.strikes.delete(peer);
+    if (!s || now - s.since > STRIKE_WINDOW_MS) s = { n: 0, since: now, until: s?.until ?? 0 };
+    s.n += 1;
+    if (s.n >= STRIKES_PER_WINDOW) {
+      s.until = now + STRIKE_BAN_MS;
+      s.n = 0;
+      s.since = now;
+    }
+    this.strikes.set(peer, s);
+    if (this.strikes.size > STRIKE_LRU) this.strikes.delete(this.strikes.keys().next().value as string);
+  }
+
+  private nextDeadline(): number | null {
+    let next: number | null = null;
+    for (const ws of this.open("c")) {
+      const d = deadline(att(ws) as PhoneAtt);
+      if (d !== null && (next === null || d < next)) next = d;
+    }
+    return next;
+  }
+
+  private async syncAlarm(): Promise<void> {
+    const next = this.nextDeadline();
+    const cur = await this.ctx.storage.getAlarm();
+    if (next === null) {
+      if (cur !== null) await this.ctx.storage.deleteAlarm();
+    } else if (cur === null || cur > next) {
+      await this.ctx.storage.setAlarm(next);
+    }
+  }
+
+  async alarm(): Promise<void> {
+    const now = Date.now();
+    for (const ws of this.open("c")) {
+      const d = deadline(att(ws) as PhoneAtt);
+      if (d !== null && d <= now) close(ws, CLOSE.TIMEOUT, "timeout");
+    }
+    await this.syncAlarm();
+  }
+
+  private async acceptPipe(cid: string): Promise<Response> {
     const phone = this.open(`c:${cid}`)[0];
     const pa = phone ? (att(phone) as PhoneAtt) : null;
     const ok = pa?.st === "pending" && this.open("p").length < MAX_BRIDGED;
@@ -174,6 +249,7 @@ export class Room extends DurableObject<Env> {
     this.ctx.acceptWebSocket(server, ["p", `p:${cid}`]);
     server.serializeAttachment({ r: "p", cid, boot: pa.boot } satisfies PipeAtt);
     phone.serializeAttachment({ ...pa, st: "bridged" } satisfies PhoneAtt);
+    await this.syncAlarm();
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -193,7 +269,7 @@ export class Room extends DurableObject<Env> {
     }
   }
 
-  private onPhone(ws: WebSocket, a: PhoneAtt, msg: string | ArrayBuffer): void {
+  private async onPhone(ws: WebSocket, a: PhoneAtt, msg: string | ArrayBuffer): Promise<void> {
     if (a.st === "bridged") {
       const pipe = this.open(`p:${a.cid}`)[0];
       if (pipe) pipe.send(msg);
@@ -204,20 +280,22 @@ export class Room extends DurableObject<Env> {
       typeof msg !== "string" && msg.byteLength === CH_LEN && new Uint8Array(msg)[0] === CH_TYPE;
     if (!isCh || a.st === "pending") {
       close(ws, CLOSE.PROTOCOL, "protocol");
+      await this.syncAlarm();
       return;
     }
     const host = this.readyHost();
     if (!host) {
-      if (a.st !== "waiting" && this.phones("waiting").length >= MAX_WAITING) {
-        close(ws, CLOSE.LIMIT, "room full");
-        return;
+      if (a.st !== "waiting" && this.phones("waiting").length >= MAX_WAITING) close(ws, CLOSE.LIMIT, "room full");
+      else {
+        ws.serializeAttachment({ ...a, st: "waiting" } satisfies PhoneAtt);
+        ws.send(HOST_DOWN);
       }
-      ws.serializeAttachment({ ...a, st: "waiting" } satisfies PhoneAtt);
-      ws.send(HOST_DOWN);
+      await this.syncAlarm();
       return;
     }
     if (this.open("p").length >= MAX_BRIDGED) {
       close(ws, CLOSE.LIMIT, "room full");
+      await this.syncAlarm();
       return;
     }
     const pending = this.phones("pending");
@@ -229,6 +307,7 @@ export class Room extends DurableObject<Env> {
     }
     ws.serializeAttachment({ ...a, st: "pending", ts: Date.now(), boot: host.boot } satisfies PhoneAtt);
     host.ws.send(encodeIncoming(unb64url(a.cid) as Uint8Array, unhex(a.peer), new Uint8Array(msg as ArrayBuffer)));
+    await this.syncAlarm();
   }
 
   private onPipe(ws: WebSocket, a: PipeAtt, msg: string | ArrayBuffer): void {
@@ -279,8 +358,11 @@ export class Room extends DurableObject<Env> {
           return;
         }
         const phone = this.open(`c:${b64url(rej.connId)}`)[0];
-        if (phone && (att(phone) as PhoneAtt).st === "pending") {
+        const pa = phone ? (att(phone) as PhoneAtt) : null;
+        if (phone && pa?.st === "pending") {
           close(phone, rejectCloseCode(rej.reason), "rejected");
+          if (rejectStrikes(rej.reason)) this.strike(pa.peer);
+          await this.syncAlarm();
         }
         return;
       }
@@ -315,9 +397,11 @@ export class Room extends DurableObject<Env> {
   }
 
   async webSocketClose(ws: WebSocket, code: number): Promise<void> {
-    const partner = this.partner(att(ws));
+    const a = att(ws);
+    const partner = this.partner(a);
     if (partner) close(partner, partnerCloseCode(code), "partner closed");
     close(ws, partnerCloseCode(code));
+    if (a.r === "c" && deadline(a) !== null) await this.syncAlarm();
   }
 
   async webSocketError(ws: WebSocket): Promise<void> {

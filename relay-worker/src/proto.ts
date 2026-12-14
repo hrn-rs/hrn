@@ -18,6 +18,15 @@ export const MAX_WAITING = 16;
 export const MAX_PENDING = 8;
 export const MAX_BRIDGED = 64;
 export const MAX_PHONES_PER_IP = 8;
+export const MAX_PHONE_SOCKETS = MAX_BRIDGED + MAX_PENDING + MAX_WAITING + 16;
+
+export const STRIKES_PER_WINDOW = 5;
+export const STRIKE_WINDOW_MS = 60_000;
+export const STRIKE_BAN_MS = 600_000;
+export const STRIKE_LRU = 4096;
+
+export const OPEN_DEADLINE_MS = 5_000;
+export const PENDING_DEADLINE_MS = 10_000;
 
 export const OP_HELLO = 0x01;
 export const OP_PWA_PUT = 0x02;
@@ -57,6 +66,11 @@ const REJECT_CLOSE: Record<number, number> = {
 /** Phone close code for a host REJECT reason; unknown reasons read as UNKNOWN_KEY. */
 export function rejectCloseCode(reason: number): number {
   return REJECT_CLOSE[reason] ?? CLOSE.REJECTED;
+}
+
+/** BUSY and DUPLICATE are the host's own load, so a well-behaved phone retrying them is no strike. */
+export function rejectStrikes(reason: number): boolean {
+  return reason !== 3 && reason !== 5;
 }
 
 /** Bridge partner close: 1000 stays 1000, everything else is 4410. */
@@ -195,6 +209,27 @@ export function ipBytes(ip: string): Uint8Array {
   }
   const v6 = parseIpv6(ip);
   return v6 ?? enc.encode(ip);
+}
+
+/**
+ * The bytes a client is keyed by for peer ids and rate limits. IPv6 keeps its /64, since one
+ * subscriber usually holds a whole /64; IPv4-mapped IPv6 reads as plain IPv4.
+ */
+export function clientKey(ip: string): Uint8Array {
+  const b = ipBytes(ip);
+  if (b.length !== 16) return b;
+  if (b.subarray(0, 10).every((x) => x === 0) && b[10] === 0xff && b[11] === 0xff) return b.slice(12);
+  const out = new Uint8Array(16);
+  out.set(b.subarray(0, 8));
+  return out;
+}
+
+/** `clientKey` as text, for the RL binding. */
+export function clientLabel(ip: string): string {
+  const k = clientKey(ip);
+  if (k.length === 4) return k.join(".");
+  if (k.length === 16) return `${hex(k.subarray(0, 8))}::/64`;
+  return ip;
 }
 
 function parseIpv6(ip: string): Uint8Array | null {
