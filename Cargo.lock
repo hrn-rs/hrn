@@ -1377,6 +1377,7 @@ dependencies = [
  "getrandom 0.2.17",
  "hrn-edge-http",
  "hrn-edge-proc",
+ "hrn-edge-seal",
  "hrn-kernel",
  "http",
  "http-body",
@@ -1388,6 +1389,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
