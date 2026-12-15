@@ -684,12 +684,26 @@ impl MuxManager {
         if cfg.persist_sessions {
             self.persist_live_sessions();
         }
+        let mgr = Arc::clone(&self);
+        let _ = tokio::task::spawn_blocking(move || mgr.prune_and_compact_event_store()).await;
     }
 
     /// Restored tabs get fresh ids, so only tabs already live keep their attachments.
     fn sweep_stale_attachments(&self) {
         let live: HashSet<String> = lock_unpoisoned(&self.state).tabs.keys().cloned().collect();
         crate::attachments::sweep(&self.data_dir, &|name| live.contains(name));
+    }
+
+    /// Prune orphaned dead tabs from `tab_events.sqlite` (preserving every active/restored tab)
+    /// and compact active tabs to the configured per-tab retention cap.
+    fn prune_and_compact_event_store(&self) {
+        let Some(store) = &self.event_store else {
+            return;
+        };
+        let active_tabs: HashSet<String> =
+            lock_unpoisoned(&self.state).tabs.keys().cloned().collect();
+        let _ = store.prune_orphaned_tabs(&active_tabs);
+        let _ = store.compact_all_tabs();
     }
 
     async fn restore_director(
@@ -2535,6 +2549,11 @@ impl MuxManager {
         let _ = std::fs::remove_dir_all(&artifacts_dir);
         crate::attachments::remove_tab_dir(&self.data_dir, &tab_id);
         self.forget_transcript_tab(&tab_id);
+        if !self.shutting_down.load(Ordering::Acquire)
+            && let Some(store) = &self.event_store
+        {
+            let _ = store.delete_tab(&tab_id);
+        }
 
         self.emit(MuxEvent::TabClosed { tab_id });
         self.persist_live_sessions();
@@ -4516,17 +4535,9 @@ impl MuxManager {
         let Some(store) = &self.event_store else {
             return Ok(Vec::new());
         };
-        // The live receiver only sees events sent after it subscribed, so the replay has to reach
-        // the end of the table.
-        let mut out = store.read_after(tab_id, after_seq, DEFAULT_REPLAY_LIMIT)?;
-        let mut page_len = out.len();
-        while page_len == DEFAULT_REPLAY_LIMIT {
-            let last = out.last().map_or(after_seq, |e| e.seq);
-            let page = store.read_after(tab_id, last, DEFAULT_REPLAY_LIMIT)?;
-            page_len = page.len();
-            out.extend(page);
-        }
-        Ok(out)
+        // Bound replay to the latest `DEFAULT_REPLAY_LIMIT` events so startup replay stays
+        // fast and bounded while always reaching the live tail with zero gap before live events.
+        store.read_latest_after(tab_id, after_seq, DEFAULT_REPLAY_LIMIT)
     }
 
     fn emit_structured_subagent_activity(&self, tab_id: &str, sub: &SubagentPaneDto) {
@@ -10087,8 +10098,8 @@ Do you want to proceed?\n\
     }
 
     #[tokio::test]
-    async fn replay_returns_every_event_past_the_page_size() {
-        let (mgr, base) = make_test_manager("replay-pages", MuxConfigDto::default());
+    async fn replay_bounds_to_latest_events_and_reaches_tail() {
+        let (mgr, base) = make_test_manager("replay-bounded", MuxConfigDto::default());
         let work_dir = base.join("work");
         insert_virtual_tab(
             &mgr,
@@ -10099,7 +10110,7 @@ Do you want to proceed?\n\
             AgentDriverKind::Shell,
             &work_dir,
         );
-        let total = DEFAULT_REPLAY_LIMIT as u64 + 3;
+        let total = DEFAULT_REPLAY_LIMIT as u64 + 300;
         for _ in 0..total {
             mgr.append_tab_event(
                 "tab_1",
@@ -10112,12 +10123,95 @@ Do you want to proceed?\n\
             );
         }
         let replay = MuxBackendHandle(Arc::clone(&mgr))
-            .subscribe_tab_events("tab_1".to_owned(), 1)
+            .subscribe_tab_events("tab_1".to_owned(), 0)
             .await
             .expect("subscribe")
             .replay;
-        assert_eq!(replay.len() as u64, total - 1);
+        assert_eq!(replay.len(), DEFAULT_REPLAY_LIMIT);
+        assert_eq!(
+            replay.first().map(|e| e.seq),
+            Some(total - DEFAULT_REPLAY_LIMIT as u64 + 1)
+        );
         assert_eq!(replay.last().map(|e| e.seq), Some(total));
+
+        // Incremental cursor reconnect returns the exact suffix and next append stays monotonic.
+        let suffix = MuxBackendHandle(Arc::clone(&mgr))
+            .subscribe_tab_events("tab_1".to_owned(), total - 2)
+            .await
+            .expect("subscribe suffix")
+            .replay;
+        assert_eq!(
+            suffix.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![total - 1, total]
+        );
+        let next = mgr.append_tab_event(
+            "tab_1",
+            EventMeta::default(),
+            TabEvent::Diagnostic {
+                severity: DiagnosticSeverity::Info,
+                message: "next".to_owned(),
+                artifact: None,
+            },
+        );
+        assert_eq!(next.seq, total + 1);
+        drop(mgr);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn close_tab_prunes_events_and_startup_prune_preserves_active_tabs() {
+        let (mgr, base) = make_test_manager("prune-orphans", MuxConfigDto::default());
+        let work_dir = base.join("work");
+        insert_virtual_tab(
+            &mgr,
+            "tab_0",
+            0,
+            None,
+            TabRole::Director,
+            AgentDriverKind::Shell,
+            &work_dir,
+        );
+        insert_virtual_tab(
+            &mgr,
+            "tab_1",
+            1,
+            None,
+            TabRole::Session,
+            AgentDriverKind::Shell,
+            &work_dir,
+        );
+        let diag = || TabEvent::Diagnostic {
+            severity: DiagnosticSeverity::Info,
+            message: "m".to_owned(),
+            artifact: None,
+        };
+        for tab in ["tab_0", "tab_1", "tab_orphan_99"] {
+            mgr.append_tab_event(tab, EventMeta::default(), diag());
+        }
+        assert_eq!(mgr.last_tab_event_seq("tab_0"), 1);
+        assert_eq!(mgr.last_tab_event_seq("tab_1"), 1);
+        assert_eq!(mgr.last_tab_event_seq("tab_orphan_99"), 1);
+
+        // Startup orphan prune drops dead tabs while preserving live/restored tabs.
+        mgr.prune_and_compact_event_store();
+        assert_eq!(mgr.last_tab_event_seq("tab_0"), 1);
+        assert_eq!(mgr.last_tab_event_seq("tab_1"), 1);
+        assert_eq!(mgr.last_tab_event_seq("tab_orphan_99"), 0);
+
+        // Explicit close deletes the closed tab's persisted events.
+        mgr.close_tab_inner("tab_1".to_owned(), TabCloseReason::ExternalClose)
+            .await
+            .expect("close tab_1");
+        assert_eq!(mgr.last_tab_event_seq("tab_1"), 0);
+        assert_eq!(mgr.last_tab_event_seq("tab_0"), 1);
+
+        // Shutdown preserves Director's persisted events for the next daemon boot.
+        mgr.shutting_down.store(true, Ordering::Release);
+        mgr.close_tab_inner("tab_0".to_owned(), TabCloseReason::Shutdown)
+            .await
+            .expect("shutdown tab_0");
+        assert_eq!(mgr.last_tab_event_seq("tab_0"), 1);
+
         drop(mgr);
         let _ = std::fs::remove_dir_all(&base);
     }

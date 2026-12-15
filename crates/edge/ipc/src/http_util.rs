@@ -240,6 +240,59 @@ where
     replay_then_live(lead, initial, rx, opts, seq_fn, false)
 }
 
+/// Target byte threshold for coalescing replayed SSE frames into a single HTTP chunk before
+/// switching to 0-latency per-event live streaming.
+const SSE_REPLAY_COALESCE_BYTES: usize = 32 * 1024;
+
+/// Serialize `initial` replay items into coalesced [`SSE_REPLAY_COALESCE_BYTES`] chunks and send
+/// them over `body_tx`. Returns `Some(last_persisted_seq)` on success, or `None` if the receiver
+/// closed mid-replay.
+async fn send_coalesced_replay<T, F>(
+    body_tx: &mpsc::Sender<Bytes>,
+    initial: Vec<T>,
+    event_name: &str,
+    seq_fn: F,
+) -> Option<(u64, F)>
+where
+    T: Serialize,
+    F: Fn(&T) -> u64,
+{
+    use std::fmt::Write as _;
+
+    let mut last_persisted_seq = 0u64;
+    if initial.is_empty() {
+        return Some((last_persisted_seq, seq_fn));
+    }
+    let mut replay_buf = String::with_capacity(SSE_REPLAY_COALESCE_BYTES);
+    for item in initial {
+        let seq = seq_fn(&item);
+        if seq > last_persisted_seq {
+            last_persisted_seq = seq;
+        }
+        if let Ok(json) = serde_json::to_string(&item) {
+            if seq > 0 {
+                let _ = write!(
+                    replay_buf,
+                    "id: {seq}\nevent: {event_name}\ndata: {json}\n\n"
+                );
+            } else {
+                let _ = write!(replay_buf, "event: {event_name}\ndata: {json}\n\n");
+            }
+            if replay_buf.len() >= SSE_REPLAY_COALESCE_BYTES {
+                let chunk = std::mem::replace(
+                    &mut replay_buf,
+                    String::with_capacity(SSE_REPLAY_COALESCE_BYTES),
+                );
+                body_tx.send(Bytes::from(chunk)).await.ok()?;
+            }
+        }
+    }
+    if !replay_buf.is_empty() {
+        body_tx.send(Bytes::from(replay_buf)).await.ok()?;
+    }
+    Some((last_persisted_seq, seq_fn))
+}
+
 fn replay_then_live<T, F>(
     lead: Vec<Bytes>,
     initial: Vec<T>,
@@ -259,23 +312,11 @@ where
                 return;
             }
         }
-        let mut last_persisted_seq = 0u64;
-        for item in initial {
-            let seq = seq_fn(&item);
-            if seq > last_persisted_seq {
-                last_persisted_seq = seq;
-            }
-            if let Ok(json) = serde_json::to_string(&item) {
-                let frame = if seq > 0 {
-                    format!("id: {seq}\nevent: {}\ndata: {json}\n\n", opts.event_name)
-                } else {
-                    format!("event: {}\ndata: {json}\n\n", opts.event_name)
-                };
-                if body_tx.send(Bytes::from(frame)).await.is_err() {
-                    return;
-                }
-            }
-        }
+        let Some((mut last_persisted_seq, seq_fn)) =
+            send_coalesced_replay(&body_tx, initial, opts.event_name, seq_fn).await
+        else {
+            return;
+        };
         let mut shutdown_rx = opts.shutdown_rx;
         let mut ping = opts.keepalive.map(tokio::time::interval);
         if let Some(ref mut iv) = ping {
@@ -739,5 +780,75 @@ mod tests {
             ErrorKind::of(&HrnError::NotFound("unknown tab `t`".into())),
             ErrorKind::NotFound
         );
+    }
+
+    #[derive(Clone, Serialize)]
+    struct TestSseItem {
+        seq: u64,
+        payload: String,
+    }
+
+    #[tokio::test]
+    async fn sse_replay_coalesces_into_32k_chunks_then_streams_live_immediately() {
+        let (tx, rx) = broadcast::channel::<TestSseItem>(32);
+        let initial: Vec<TestSseItem> = (1..=500)
+            .map(|seq| TestSseItem {
+                seq,
+                payload: "x".repeat(200),
+            })
+            .collect();
+        let resp = sse_stream_response_with_replay(
+            initial,
+            rx,
+            SseOptions {
+                event_name: "tab",
+                keepalive: None,
+                shutdown_rx: None,
+                profile: HeaderProfile::Loopback,
+                resync_on_lag: false,
+            },
+            |item| item.seq,
+        );
+        let mut body = resp.into_body();
+        let mut replay_chunks = 0usize;
+        let mut combined = String::new();
+        while combined.matches("\n\n").count() < 500 {
+            let frame = body
+                .frame()
+                .await
+                .expect("stream frame")
+                .expect("infallible");
+            let bytes = frame.into_data().expect("data frame");
+            replay_chunks += 1;
+            combined.push_str(std::str::from_utf8(&bytes).expect("utf-8 sse"));
+        }
+        // 500 items of ~240 bytes (~120 KiB total) should coalesce into ~4 chunks, not 500.
+        assert!(
+            replay_chunks <= 8,
+            "expected coalesced 32 KiB chunks, got {replay_chunks}"
+        );
+        assert!(combined.contains("id: 1\nevent: tab\n"));
+        assert!(combined.contains("id: 500\nevent: tab\n"));
+
+        // Duplicate seq <= 500 on live channel is deduplicated; seq 501 flushes immediately
+        // as its own chunk without waiting for 32 KiB.
+        let _ = tx.send(TestSseItem {
+            seq: 500,
+            payload: "dup".into(),
+        });
+        let _ = tx.send(TestSseItem {
+            seq: 501,
+            payload: "live".into(),
+        });
+        let live_frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
+            .await
+            .expect("live event must flush immediately")
+            .expect("frame")
+            .expect("infallible");
+        let live_bytes = live_frame.into_data().expect("data");
+        let live_text = std::str::from_utf8(&live_bytes).expect("utf-8");
+        assert!(live_text.contains("id: 501\nevent: tab\n"), "{live_text}");
+        assert!(live_text.contains("\"live\""), "{live_text}");
+        assert!(!live_text.contains("\"dup\""), "{live_text}");
     }
 }

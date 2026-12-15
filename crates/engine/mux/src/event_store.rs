@@ -17,7 +17,7 @@ use hrn_edge_ipc::{ArtifactRef, TabEvent, TabEventEnvelope};
 use hrn_edge_rt::lock_unpoisoned;
 use hrn_kernel::{HrnError, Result};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,8 +34,12 @@ pub(crate) const MAX_TAB_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) const ARTIFACT_TTL: std::time::Duration = std::time::Duration::from_hours(24);
 /// File name prefixes produced by [`spill_content`] (only these are subject to pruning).
 const SPILL_PREFIXES: &[&str] = &["tool-", "diff-"];
-/// Default maximum rows returned in a single `read_after` replay batch.
+/// Default maximum rows returned in a single `read_after` / `read_latest_after` replay batch.
 pub(crate) const DEFAULT_REPLAY_LIMIT: usize = 5_000;
+/// Default maximum persisted events retained per tab in `tab_events.sqlite`.
+pub(crate) const DEFAULT_MAX_EVENTS_PER_TAB: usize = 5_000;
+/// Amortize per-tab compaction on write so `append` does not run a `DELETE` on every row.
+const MAX_COMPACT_STRIDE: u64 = 250;
 
 static ARTIFACT_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -52,28 +56,39 @@ pub(crate) struct EventMeta<'a> {
 pub(crate) struct TabEventStore {
     conn: Mutex<Connection>,
     seq_cache: Mutex<HashMap<String, u64>>,
+    max_events_per_tab: usize,
 }
 
 impl TabEventStore {
     /// Open or create `<data_dir>/tab_events.sqlite` in WAL mode.
     pub(crate) fn open(data_dir: &Path) -> Result<Self> {
+        Self::open_with_retention(data_dir, DEFAULT_MAX_EVENTS_PER_TAB)
+    }
+
+    /// Open or create `<data_dir>/tab_events.sqlite` with a custom per-tab retention limit.
+    pub(crate) fn open_with_retention(data_dir: &Path, max_events_per_tab: usize) -> Result<Self> {
         std::fs::create_dir_all(data_dir).map_err(|e| {
             HrnError::Store(format!("create data dir `{}`: {e}", data_dir.display()))
         })?;
         let path = data_dir.join(TAB_EVENTS_FILENAME);
         let conn = Connection::open(&path)
             .map_err(|e| HrnError::Store(format!("open `{}`: {e}", path.display())))?;
-        Self::init_conn(conn)
+        Self::init_conn(conn, max_events_per_tab)
     }
 
     /// Open an isolated in-memory store (fallback if disk open fails and for unit tests).
     pub(crate) fn open_in_memory() -> Result<Self> {
-        let conn = Connection::open_in_memory()
-            .map_err(|e| HrnError::Store(format!("open in-memory tab_events store: {e}")))?;
-        Self::init_conn(conn)
+        Self::open_in_memory_with_retention(DEFAULT_MAX_EVENTS_PER_TAB)
     }
 
-    fn init_conn(conn: Connection) -> Result<Self> {
+    /// Open an isolated in-memory store with a custom per-tab retention limit.
+    pub(crate) fn open_in_memory_with_retention(max_events_per_tab: usize) -> Result<Self> {
+        let conn = Connection::open_in_memory()
+            .map_err(|e| HrnError::Store(format!("open in-memory tab_events store: {e}")))?;
+        Self::init_conn(conn, max_events_per_tab)
+    }
+
+    fn init_conn(conn: Connection, max_events_per_tab: usize) -> Result<Self> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -98,7 +113,14 @@ impl TabEventStore {
         Ok(Self {
             conn: Mutex::new(conn),
             seq_cache: Mutex::new(HashMap::new()),
+            max_events_per_tab: max_events_per_tab.max(1),
         })
+    }
+
+    fn compact_stride(&self) -> u64 {
+        u64::try_from(self.max_events_per_tab / 10)
+            .unwrap_or(MAX_COMPACT_STRIDE)
+            .clamp(1, MAX_COMPACT_STRIDE)
     }
 
     /// Return the highest persisted sequence number for `tab_id` (`0` if none).
@@ -150,6 +172,11 @@ impl TabEventStore {
             ],
         )
         .map_err(|e| HrnError::Store(format!("insert tab_event ({tab_id} seq={seq}): {e}")))?;
+        let max_u64 = u64::try_from(self.max_events_per_tab).unwrap_or(u64::MAX);
+        let stride = self.compact_stride();
+        if seq > max_u64 && seq % stride == 0 {
+            let _ = compact_tab_conn(&conn, tab_id, self.max_events_per_tab);
+        }
         cache.insert(tab_id.to_owned(), seq);
 
         Ok(TabEventEnvelope {
@@ -165,6 +192,7 @@ impl TabEventStore {
     }
 
     /// Read persisted events for `tab_id` with `seq > after_seq`, ordered ascending by `seq`.
+    #[cfg(test)]
     pub(crate) fn read_after(
         &self,
         tab_id: &str,
@@ -230,6 +258,77 @@ impl TabEventStore {
         Ok(out)
     }
 
+    /// Read at most `limit` of the *latest* persisted events for `tab_id` with `seq > after_seq`,
+    /// ordered ascending by `seq` so replay always reaches the live tail without unbounded growth.
+    pub(crate) fn read_latest_after(
+        &self,
+        tab_id: &str,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<TabEventEnvelope>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = lock_unpoisoned(&self.conn);
+        let mut stmt = conn
+            .prepare(
+                "SELECT generation, seq, ts_ms, turn_id, step_id, sub_id, payload_json
+                 FROM tab_events
+                 WHERE tab_id = ?1 AND seq > ?2
+                 ORDER BY seq DESC
+                 LIMIT ?3",
+            )
+            .map_err(|e| HrnError::Store(format!("prepare tab_events tail replay: {e}")))?;
+
+        let rows = stmt
+            .query_map(
+                params![
+                    tab_id,
+                    i64::try_from(after_seq).unwrap_or(i64::MAX),
+                    i64::try_from(limit).unwrap_or(i64::MAX),
+                ],
+                |row| {
+                    let generation = u64::try_from(row.get::<_, i64>(0)?).unwrap_or(0);
+                    let seq = u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0);
+                    let ts_ms = u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0);
+                    let turn_id: Option<String> = row.get(3)?;
+                    let step_id: Option<String> = row.get(4)?;
+                    let sub_id: Option<String> = row.get(5)?;
+                    let payload_json: String = row.get(6)?;
+                    Ok((
+                        generation,
+                        seq,
+                        ts_ms,
+                        turn_id,
+                        step_id,
+                        sub_id,
+                        payload_json,
+                    ))
+                },
+            )
+            .map_err(|e| HrnError::Store(format!("query tab_events tail replay: {e}")))?;
+
+        let mut out = Vec::new();
+        for item in rows {
+            let (generation, seq, ts_ms, turn_id, step_id, sub_id, payload_json) =
+                item.map_err(|e| HrnError::Store(format!("decode tab_events row: {e}")))?;
+            let event =
+                serde_json::from_str::<TabEvent>(&payload_json).unwrap_or(TabEvent::Unknown);
+            out.push(TabEventEnvelope {
+                tab_id: tab_id.to_owned(),
+                seq,
+                generation,
+                timestamp_ms: ts_ms,
+                turn_id,
+                step_id,
+                sub_id,
+                event,
+            });
+        }
+        out.reverse();
+        Ok(out)
+    }
+
     /// Load the persisted PTY transcript tail cursor for `tab_id`.
     pub(crate) fn load_transcript_cursor(&self, tab_id: &str) -> Option<TranscriptCursor> {
         let conn = lock_unpoisoned(&self.conn);
@@ -269,6 +368,7 @@ impl TabEventStore {
             Some(&v) => v,
             None => query_max_seq(&conn, tab_id)?,
         };
+        let initial_seq = seq;
         let generation = i64::try_from(cursor.generation).unwrap_or(i64::MAX);
         let tx = conn.transaction().map_err(|e| store_err("begin", e))?;
         let mut out = Vec::new();
@@ -331,6 +431,11 @@ impl TabEventStore {
             ],
         )
         .map_err(|e| store_err("save cursor", e))?;
+        let max_u64 = u64::try_from(self.max_events_per_tab).unwrap_or(u64::MAX);
+        let stride = self.compact_stride();
+        if seq > max_u64 && (initial_seq / stride) < (seq / stride) {
+            let _ = compact_tab_conn(&tx, tab_id, self.max_events_per_tab);
+        }
         tx.commit().map_err(|e| store_err("commit", e))?;
         cache.insert(tab_id.to_owned(), seq);
         Ok(out)
@@ -368,15 +473,134 @@ impl TabEventStore {
             .unwrap_or(0)
     }
 
-    /// Delete persisted events for `tab_id` (used when cleaning up closed ephemeral tabs if desired).
-    #[cfg(test)]
+    /// Delete persisted events and transcript state for `tab_id` (used when closing a tab).
     pub(crate) fn delete_tab(&self, tab_id: &str) -> Result<()> {
-        let conn = lock_unpoisoned(&self.conn);
-        conn.execute("DELETE FROM tab_events WHERE tab_id = ?1", params![tab_id])
+        let mut conn = lock_unpoisoned(&self.conn);
+        let tx = conn
+            .transaction()
+            .map_err(|e| HrnError::Store(format!("begin delete tab `{tab_id}`: {e}")))?;
+        tx.execute("DELETE FROM tab_events WHERE tab_id = ?1", params![tab_id])
             .map_err(|e| HrnError::Store(format!("delete tab_events for `{tab_id}`: {e}")))?;
+        tx.execute(
+            "DELETE FROM pty_transcript_cursors WHERE tab_id = ?1",
+            params![tab_id],
+        )
+        .map_err(|e| {
+            HrnError::Store(format!("delete pty_transcript_cursors for `{tab_id}`: {e}"))
+        })?;
+        tx.execute(
+            "DELETE FROM pty_transcript_seen WHERE tab_id = ?1",
+            params![tab_id],
+        )
+        .map_err(|e| HrnError::Store(format!("delete pty_transcript_seen for `{tab_id}`: {e}")))?;
+        tx.commit()
+            .map_err(|e| HrnError::Store(format!("commit delete tab `{tab_id}`: {e}")))?;
         lock_unpoisoned(&self.seq_cache).remove(tab_id);
         Ok(())
     }
+
+    /// Delete persisted event rows and transcript state for every `tab_id` not in `active_tabs`.
+    /// Returns the number of orphaned tabs removed.
+    pub(crate) fn prune_orphaned_tabs(&self, active_tabs: &HashSet<String>) -> Result<usize> {
+        let mut conn = lock_unpoisoned(&self.conn);
+        let stored: Vec<String> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT DISTINCT tab_id FROM tab_events
+                     UNION SELECT tab_id FROM pty_transcript_cursors
+                     UNION SELECT DISTINCT tab_id FROM pty_transcript_seen",
+                )
+                .map_err(|e| HrnError::Store(format!("list stored tab ids: {e}")))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| HrnError::Store(format!("query stored tab ids: {e}")))?;
+            rows.flatten().collect()
+        };
+        let orphans: Vec<String> = stored
+            .into_iter()
+            .filter(|id| !active_tabs.contains(id))
+            .collect();
+        if orphans.is_empty() {
+            return Ok(0);
+        }
+        let tx = conn
+            .transaction()
+            .map_err(|e| HrnError::Store(format!("begin orphan tab prune: {e}")))?;
+        {
+            let mut del_events = tx
+                .prepare("DELETE FROM tab_events WHERE tab_id = ?1")
+                .map_err(|e| HrnError::Store(format!("prepare prune tab_events: {e}")))?;
+            let mut del_cursors = tx
+                .prepare("DELETE FROM pty_transcript_cursors WHERE tab_id = ?1")
+                .map_err(|e| HrnError::Store(format!("prepare prune cursors: {e}")))?;
+            let mut del_seen = tx
+                .prepare("DELETE FROM pty_transcript_seen WHERE tab_id = ?1")
+                .map_err(|e| HrnError::Store(format!("prepare prune seen: {e}")))?;
+            for tab_id in &orphans {
+                del_events
+                    .execute(params![tab_id])
+                    .map_err(|e| HrnError::Store(format!("prune tab_events `{tab_id}`: {e}")))?;
+                del_cursors
+                    .execute(params![tab_id])
+                    .map_err(|e| HrnError::Store(format!("prune cursor `{tab_id}`: {e}")))?;
+                del_seen
+                    .execute(params![tab_id])
+                    .map_err(|e| HrnError::Store(format!("prune seen `{tab_id}`: {e}")))?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| HrnError::Store(format!("commit orphan tab prune: {e}")))?;
+        let mut cache = lock_unpoisoned(&self.seq_cache);
+        for tab_id in &orphans {
+            cache.remove(tab_id);
+        }
+        Ok(orphans.len())
+    }
+
+    /// Compact `tab_id` in place to keep at most `keep_latest` most-recent rows (at least 1 so
+    /// `MAX(seq)` stays monotonic across restarts). Returns the number of deleted rows.
+    #[cfg(test)]
+    pub(crate) fn compact_tab(&self, tab_id: &str, keep_latest: usize) -> Result<usize> {
+        let conn = lock_unpoisoned(&self.conn);
+        compact_tab_conn(&conn, tab_id, keep_latest)
+    }
+
+    /// Compact every tab currently in `tab_events` down to the configured retention limit.
+    /// Returns the total number of deleted rows.
+    pub(crate) fn compact_all_tabs(&self) -> Result<usize> {
+        let conn = lock_unpoisoned(&self.conn);
+        let tab_ids: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT DISTINCT tab_id FROM tab_events")
+                .map_err(|e| HrnError::Store(format!("list tabs for compaction: {e}")))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| HrnError::Store(format!("query tabs for compaction: {e}")))?;
+            rows.flatten().collect()
+        };
+        let mut deleted = 0usize;
+        for tab_id in &tab_ids {
+            deleted =
+                deleted.saturating_add(compact_tab_conn(&conn, tab_id, self.max_events_per_tab)?);
+        }
+        Ok(deleted)
+    }
+}
+
+fn compact_tab_conn(conn: &Connection, tab_id: &str, keep_latest: usize) -> Result<usize> {
+    let keep = keep_latest.max(1);
+    conn.execute(
+        "DELETE FROM tab_events
+         WHERE tab_id = ?1
+           AND seq <= (
+               SELECT seq FROM tab_events
+               WHERE tab_id = ?1
+               ORDER BY seq DESC
+               LIMIT 1 OFFSET ?2
+           )",
+        params![tab_id, i64::try_from(keep).unwrap_or(i64::MAX)],
+    )
+    .map_err(|e| HrnError::Store(format!("compact tab_events for `{tab_id}`: {e}")))
 }
 
 /// Persisted resume point for a PTY tab's JSONL transcript tail.
@@ -747,6 +971,117 @@ mod tests {
             }
             other => panic!("expected spilled ToolDone, got {other:?}"),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_orphaned_tabs_removes_dead_tabs_and_preserves_active_tabs() {
+        let store = TabEventStore::open_in_memory().expect("open store");
+        let diag = |msg: &str| TabEvent::Diagnostic {
+            severity: DiagnosticSeverity::Info,
+            message: msg.to_owned(),
+            artifact: None,
+        };
+        for tab in ["tab_0", "tab_1", "tab_2", "tab_dead_a", "tab_dead_b"] {
+            store
+                .append(tab, EventMeta::default(), diag(tab))
+                .expect("append");
+        }
+        // Also seed a transcript cursor for a dead tab to verify full cleanup.
+        store
+            .commit_transcript_batch(
+                "tab_dead_b",
+                vec![TranscriptEntry {
+                    uuid: Some("u1".into()),
+                    events: vec![(None, diag("tr"))],
+                }],
+                &TranscriptCursor {
+                    path: "/tmp/t.jsonl".into(),
+                    offset: 10,
+                    generation: 1,
+                    state_json: "{}".into(),
+                },
+            )
+            .expect("commit cursor");
+
+        let active: HashSet<String> = ["tab_0".to_owned(), "tab_2".to_owned()].into();
+        let pruned = store.prune_orphaned_tabs(&active).expect("prune");
+        assert_eq!(pruned, 3);
+
+        assert_eq!(store.last_seq("tab_0"), 1);
+        assert_eq!(store.last_seq("tab_2"), 1);
+        assert_eq!(store.last_seq("tab_1"), 0);
+        assert_eq!(store.last_seq("tab_dead_a"), 0);
+        assert_eq!(store.last_seq("tab_dead_b"), 0);
+        assert!(store.load_transcript_cursor("tab_dead_b").is_none());
+        assert_eq!(
+            store
+                .read_latest_after("tab_0", 0, DEFAULT_REPLAY_LIMIT)
+                .expect("read tab_0")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn bounded_compaction_and_tail_replay_preserve_monotonic_seq() {
+        let dir = std::env::temp_dir().join(format!(
+            "hrn-tab-compact-test-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = TabEventStore::open_with_retention(&dir, 50).expect("open store");
+        for i in 1..=120u64 {
+            let env = store
+                .append(
+                    "tab_0",
+                    EventMeta::default(),
+                    TabEvent::Diagnostic {
+                        severity: DiagnosticSeverity::Info,
+                        message: format!("ev-{i}"),
+                        artifact: None,
+                    },
+                )
+                .expect("append");
+            assert_eq!(env.seq, i);
+        }
+        assert_eq!(store.last_seq("tab_0"), 120);
+
+        // Tail replay returns only the latest 50 rows in ascending seq order.
+        let latest = store
+            .read_latest_after("tab_0", 0, 50)
+            .expect("read latest");
+        assert_eq!(latest.len(), 50);
+        assert_eq!(latest.first().map(|e| e.seq), Some(71));
+        assert_eq!(latest.last().map(|e| e.seq), Some(120));
+
+        // Incremental cursor resume still returns the exact suffix.
+        let suffix = store
+            .read_latest_after("tab_0", 115, 50)
+            .expect("read suffix");
+        assert_eq!(
+            suffix.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![116, 117, 118, 119, 120]
+        );
+
+        // Reopen from disk after compaction: MAX(seq) stays 120 and next append is 121.
+        let _ = store.compact_tab("tab_0", 50).expect("compact");
+        drop(store);
+        let reopened = TabEventStore::open_with_retention(&dir, 50).expect("reopen");
+        assert_eq!(reopened.last_seq("tab_0"), 120);
+        let next = reopened
+            .append(
+                "tab_0",
+                EventMeta::default(),
+                TabEvent::Diagnostic {
+                    severity: DiagnosticSeverity::Info,
+                    message: "ev-121".into(),
+                    artifact: None,
+                },
+            )
+            .expect("append after reopen");
+        assert_eq!(next.seq, 121);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
