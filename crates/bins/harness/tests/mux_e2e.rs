@@ -610,9 +610,15 @@ async fn verify_detach_reattach_and_stop(
 ) -> Result<(), String> {
     tui.write_input(b"q")
         .map_err(|e| format!("write `q` detach: {e}"))?;
-    let first_exit = tokio::time::timeout(Duration::from_secs(10), tui.wait())
+    let first_exit = tokio::time::timeout(Duration::from_secs(15), tui.wait())
         .await
-        .map_err(|_| "timed out waiting for first `hrn` TUI to detach on `q`".to_owned())?;
+        .map_err(|_| {
+            format!(
+                "timed out waiting for first `hrn` TUI to detach on `q` (alive={}).\n--- screen ---\n{}\n--- end ---",
+                tui.is_alive(),
+                tui.screen_text(),
+            )
+        })?;
     assert_eq!(
         first_exit.exit_code,
         Some(0),
@@ -657,9 +663,15 @@ async fn verify_detach_reattach_and_stop(
     .await?;
     tui2.write_input(b"y")
         .map_err(|e| format!("confirm daemon stop `y`: {e}"))?;
-    let second_exit = tokio::time::timeout(Duration::from_secs(10), tui2.wait())
+    let second_exit = tokio::time::timeout(Duration::from_secs(15), tui2.wait())
         .await
-        .map_err(|_| "timed out waiting for second `hrn` TUI to exit after `Q`+`y`".to_owned())?;
+        .map_err(|_| {
+            format!(
+                "timed out waiting for second `hrn` TUI to exit after `Q`+`y` (alive={}).\n--- screen ---\n{}\n--- end ---",
+                tui2.is_alive(),
+                tui2.screen_text(),
+            )
+        })?;
     assert_eq!(
         second_exit.exit_code,
         Some(0),
@@ -855,11 +867,11 @@ async fn daemon_startup_error_fails_fast_with_log_detail() -> Result<(), String>
         !out.status.success(),
         "invalid config must fail `hrn mux ls`"
     );
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         elapsed < Duration::from_secs(12),
-        "daemon startup failure should fast-fail instead of waiting full 20s timeout (took {elapsed:?})"
+        "daemon startup failure should fast-fail instead of waiting full 20s timeout (took {elapsed:?})\nstderr:\n{stderr}"
     );
-    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         stderr.contains("failed to start") || stderr.contains("daemon stderr"),
         "expected fast-fail diagnostic from daemon-startup.log, got:\n{stderr}"

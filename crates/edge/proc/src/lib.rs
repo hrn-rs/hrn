@@ -7,6 +7,8 @@ mod ansi;
 mod capture;
 pub mod cluster_width;
 pub mod cursor_fix;
+#[cfg(any(windows, test))]
+mod detached;
 pub mod git;
 mod jobs;
 mod jobs_proc;
@@ -29,6 +31,8 @@ pub mod vt;
 pub mod worktree;
 
 use capture::{Capture, Utf8Chunker};
+#[cfg(windows)]
+pub use detached::spawn_detached_windows;
 use hrn_kernel::{CancelFlag, HrnError, Result};
 use process_wrap::tokio::CommandWrap;
 use std::collections::BTreeMap;

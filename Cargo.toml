@@ -95,7 +95,7 @@ toml_edit = "0.25.20"
 unicode-width = "0.2.2"
 vt100 = "0.18"
 win32job = "2.1.0"
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Threading"] }
 x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
 zeroize = "1.9.2"
 

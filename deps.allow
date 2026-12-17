@@ -46,7 +46,7 @@ toml_edit comment-preserving TOML editor for hrn config set/reset, preset saves,
 unicode-width terminal display width of text for TUI wrapping, truncation and cursor placement
 vt100 virtual terminal screen emulator for ConPTY/PTY panes and cursor-position tracking
 win32job safe Win32 job objects: per-tree kill-on-close job and hrn-wide kill-on-close job without unsafe and without process-wrap's all-threads snapshot
-windows-sys DPAPI CryptProtectData/CryptUnprotectData FFI for the sealed remote device store, nothing else
+windows-sys DPAPI CryptProtectData/CryptUnprotectData FFI for the sealed remote device store and handle-leak-free CreateProcessW for detached daemon spawn
 x25519-dalek pure-Rust X25519 (RFC 7748) classical KEM for pq-e2ee-v1, no IO
 zeroize wiping key material on drop in pq-e2ee-v1 and the sealed store
 ast-grep-core AST pattern matching and rewriting engine behind `ast_grep` / `ast_edit`

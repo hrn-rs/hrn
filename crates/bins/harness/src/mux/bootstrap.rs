@@ -17,11 +17,10 @@ use hrn_edge_ipc::{
 use hrn_kernel::{HrnError, Result};
 use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(20);
 const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const DAEMON_POLL_FAST: Duration = Duration::from_millis(25);
@@ -149,91 +148,13 @@ fn spawn_detached_daemon_windows(
     active_profile: Option<&str>,
     log_path: &Path,
 ) -> Result<()> {
-    use std::os::windows::process::CommandExt as _;
-
-    // `CREATE_BREAKAWAY_FROM_JOB` detaches from `guard_process_tree()`; `CREATE_NO_WINDOW`
-    // ensures the daemon never attaches to the parent's console / ConPTY.
-    let flags_breakaway = hrn_edge_proc::CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW;
-    let all_tty = std::io::stdin().is_terminal()
-        && std::io::stdout().is_terminal()
-        && std::io::stderr().is_terminal();
-
-    // When all three standard streams are terminals (interactive `hrn` / ConPTY launch), there
-    // are no parent stdout/stderr pipes whose EOF could block on `bInheritHandles = TRUE`. Spawn
-    // directly to avoid PowerShell's ~850ms cold-start penalty.
-    if all_tty && try_spawn_direct_windows(exe, active_profile, log_path, flags_breakaway) {
-        return Ok(());
+    let mut env_set: Vec<(&str, &std::ffi::OsStr)> =
+        vec![("HRN_DAEMON_STARTUP_LOG", log_path.as_os_str())];
+    if let Some(profile) = active_profile {
+        env_set.push(("HRN_PROFILE", std::ffi::OsStr::new(profile)));
     }
-
-    // When any stdio stream is piped/redirected (e.g. `hrn mux ls` captured by a caller),
-    // `std::process::Command::spawn` passes `bInheritHandles = TRUE` on Windows, which duplicates
-    // parent pipe handles into the detached daemon and blocks callers waiting for EOF. PowerShell
-    // `Start-Process` without `-RedirectStandardError` uses `ShellExecuteExW` (`UseShellExecute`),
-    // inheriting zero handles while forwarding the environment block (`HRN_DAEMON_STARTUP_LOG`).
-    let ps_cmd =
-        "Start-Process -FilePath $env:HRN_DAEMON_EXE -ArgumentList 'daemon' -WindowStyle Hidden";
-    for flags in [flags_breakaway, CREATE_NO_WINDOW] {
-        let mut ps = Command::new("powershell.exe");
-        ps.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            ps_cmd,
-        ])
-        .env("HRN_DAEMON_EXE", exe)
-        .env("HRN_DAEMON_STARTUP_LOG", log_path)
-        .env_remove("HRN_MUX_NATIVE_HOOKS")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(flags);
-        if let Some(profile) = active_profile {
-            ps.env("HRN_PROFILE", profile);
-        }
-        if let Ok(status) = ps.status()
-            && status.success()
-        {
-            return Ok(());
-        }
-    }
-
-    // Defensive fallback if `powershell.exe` is unavailable in the environment.
-    if !all_tty && try_spawn_direct_windows(exe, active_profile, log_path, flags_breakaway) {
-        return Ok(());
-    }
-    Err(HrnError::Io(
-        "spawn detached `hrn daemon` failed".to_owned(),
-    ))
-}
-
-#[cfg(windows)]
-fn try_spawn_direct_windows(
-    exe: &Path,
-    active_profile: Option<&str>,
-    log_path: &Path,
-    flags_breakaway: u32,
-) -> bool {
-    use std::os::windows::process::CommandExt as _;
-
-    for flags in [flags_breakaway, CREATE_NO_WINDOW] {
-        let mut cmd = Command::new(exe);
-        cmd.arg("daemon")
-            .env("HRN_DAEMON_STARTUP_LOG", log_path)
-            .env_remove("HRN_MUX_NATIVE_HOOKS")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(flags);
-        if let Some(profile) = active_profile {
-            cmd.env("HRN_PROFILE", profile);
-        }
-        if cmd.spawn().is_ok() {
-            return true;
-        }
-    }
-    false
+    hrn_edge_proc::spawn_detached_windows(exe, &["daemon"], &env_set, &["HRN_MUX_NATIVE_HOOKS"])
+        .map_err(|e| HrnError::Io(format!("spawn detached `hrn daemon`: {e}")))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
