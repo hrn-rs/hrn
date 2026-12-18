@@ -435,6 +435,7 @@ fn harness_config(
         auto_title: cfg.auto_title,
         title_refresh_on_replan: cfg.title_refresh_on_replan,
         max_steps: cfg.max_steps,
+        side_query_model: cfg.side_query_model.clone(),
         ..HarnessConfig::default()
     }
 }

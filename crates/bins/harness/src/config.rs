@@ -82,6 +82,9 @@ struct SessionFile {
     /// Per-turn LLM + tool step cap of the main agent; `0` (default) means unlimited.
     #[serde(default)]
     max_steps: usize,
+    /// Optional model/alias override for read-only `side-query` runs (e.g. `gemini-helium-medium`).
+    #[serde(default)]
+    side_query_model: Option<String>,
 }
 
 impl Default for SessionFile {
@@ -92,6 +95,7 @@ impl Default for SessionFile {
             auto_title: true,
             title_refresh_on_replan: true,
             max_steps: 0,
+            side_query_model: None,
         }
     }
 }
@@ -284,6 +288,8 @@ pub(crate) struct Config {
     pub(crate) title_refresh_on_replan: bool,
     /// Per-turn step cap of the main agent (`[session] max_steps`, `0` = unlimited).
     pub(crate) max_steps: usize,
+    /// Optional model/alias override for read-only `side-query` runs (`[session] side_query_model`).
+    pub(crate) side_query_model: Option<String>,
     /// Double-Esc action on empty editor (`[interaction] double_escape_action`).
     pub(crate) double_escape_action: hrn_tui::DoubleEscapeAction,
     /// Enable `/btw` `<inject>` rail and `Alt+I` send-once (`[interaction] btw_inject`).
@@ -574,6 +580,11 @@ impl Config {
             auto_title: file.session.auto_title,
             title_refresh_on_replan: file.session.title_refresh_on_replan,
             max_steps: file.session.max_steps,
+            side_query_model: file
+                .session
+                .side_query_model
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
             double_escape_action,
             btw_inject: file.interaction.btw_inject,
             pinned_agents: tui.pinned_agents,

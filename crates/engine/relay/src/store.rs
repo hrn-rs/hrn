@@ -610,6 +610,20 @@ impl RelayStore {
         Ok(())
     }
 
+    /// Atomically update the body of a `pending` draft. Returns `Ok(true)` if transitioned.
+    pub fn edit_draft(&self, id: &str, answer: &str, redacted: bool) -> Result<bool> {
+        let conn = lock_unpoisoned(&self.conn);
+        let updated = conn
+            .execute(
+                "UPDATE relay_drafts
+                 SET answer = ?2, redacted = ?3
+                 WHERE id = ?1 AND status = 'pending'",
+                params![id, answer, i64::from(redacted)],
+            )
+            .map_err(|e| HrnError::Store(format!("edit draft `{id}`: {e}")))?;
+        Ok(updated == 1)
+    }
+
     /// Atomically reject a `pending` draft. Returns `Ok(true)` if transitioned.
     pub fn reject_draft(
         &self,

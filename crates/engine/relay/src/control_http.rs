@@ -1,5 +1,6 @@
 //! Loopback HTTP/1.1 control server for `hrn-desk` (`GET /v1/relay/status`,
-//! `GET /v1/relay/drafts`, `POST /v1/relay/drafts/{id}/approve`, `POST /v1/relay/drafts/{id}/reject`).
+//! `GET /v1/relay/drafts`, `POST /v1/relay/drafts/{id}/approve`, `POST /v1/relay/drafts/{id}/edit`,
+//! `POST /v1/relay/drafts/{id}/reject`).
 //!
 //! Enforces the same security invariants as `hrn daemon`:
 //! - Loopback bind only (`127.0.0.1` / `::1`).
@@ -32,6 +33,11 @@ const PROFILE: HeaderProfile = HeaderProfile::Loopback;
 struct RejectDraftBody {
     #[serde(default)]
     reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EditDraftBody {
+    answer: String,
 }
 
 struct ControlState {
@@ -153,6 +159,16 @@ async fn handle_req(state: Arc<ControlState>, req: Request<Incoming>) -> Respons
         }
         (Method::POST, ["v1", "relay", "drafts", id, "approve"]) => {
             match state.engine.approve_draft(id).await {
+                Ok(draft) => json_ok(PROFILE, StatusCode::OK, &draft),
+                Err(err) => err_to_response(PROFILE, &err),
+            }
+        }
+        (Method::POST, ["v1", "relay", "drafts", id, "edit"]) => {
+            let body = match read_json::<EditDraftBody>(req, PROFILE).await {
+                Ok(body) => body,
+                Err(resp) => return *resp,
+            };
+            match state.engine.edit_draft(id, &body.answer) {
                 Ok(draft) => json_ok(PROFILE, StatusCode::OK, &draft),
                 Err(err) => err_to_response(PROFILE, &err),
             }

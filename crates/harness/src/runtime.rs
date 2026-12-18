@@ -55,6 +55,9 @@ pub struct HarnessConfig {
     /// Role alias used for Tier 3 summarization (default `"fast"`); falls back to the session
     /// model when the router does not know the alias.
     pub fast_model_role: String,
+    /// Optional model/alias override for read-only `side-query` runs (`[session] side_query_model`).
+    /// When unset, `agy` tabs prefer `gemini-helium-medium` if available in the router.
+    pub side_query_model: Option<String>,
     /// Context compaction policy (`context_window_tokens` is overridden by the provider's
     /// reported capabilities for the session model).
     pub compaction: CompactionPolicy,
@@ -89,6 +92,7 @@ impl Default for HarnessConfig {
             subagent_tier: None,
             max_steps: 0,
             fast_model_role: "fast".to_owned(),
+            side_query_model: None,
             compaction: CompactionPolicy::default(),
             context_promotion: false,
             advisor: AdvisorConfig::default(),
@@ -328,6 +332,12 @@ impl AgentRuntime {
     #[must_use]
     pub fn isolator(&self) -> Option<&Arc<dyn WorktreeIsolator>> {
         self.isolator.as_ref()
+    }
+
+    /// Optional configured model/alias override for read-only `side-query` runs.
+    #[must_use]
+    pub fn side_query_model(&self) -> Option<&str> {
+        self.config.side_query_model.as_deref()
     }
 
     /// Clone this runtime sharing an explicit approval [`GrantCache`] (preserves session grants
