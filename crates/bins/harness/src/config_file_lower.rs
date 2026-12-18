@@ -590,4 +590,23 @@ impl super::Config {
         let cfg = Self::lower_file(file, input.home.as_deref(), catalogs)?;
         Ok((cfg, merged))
     }
+
+    /// Load and validate all 6 layers without requiring `[roles].default`, so `hrn daemon` and
+    /// `hrn mux` can run in mux-only mode (`agy`/`claude`/`codex`/`shell` tabs) without a native
+    /// `hrn` LLM provider configured.
+    pub(crate) fn load_layered_mux_only(
+        input: &crate::config_layers::LayerInput,
+    ) -> Result<(Self, crate::config_layers::MergedConfig)> {
+        let merged = crate::config_layers::load_layers(input)?;
+        let file: super::ConfigFile = toml::Value::Table(merged.root.clone())
+            .try_into()
+            .map_err(|e| bad(e.to_string()))?;
+        let cfg = Self::lower_file_with_options(
+            file,
+            input.home.as_deref(),
+            super::model_catalogs(input.home.as_deref()),
+            false,
+        )?;
+        Ok((cfg, merged))
+    }
 }

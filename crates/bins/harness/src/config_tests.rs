@@ -442,3 +442,49 @@ fn example_toml_parses_and_matches_builtin_catalog() {
         flash_builtin.context_window
     );
 }
+
+#[test]
+fn load_layered_mux_only_succeeds_without_config_or_default_role() {
+    let root = std::env::temp_dir().join(format!("hrn-mux-only-cfg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("mkdir");
+
+    // 1. No config.toml at all.
+    let empty_input = crate::config_layers::LayerInput {
+        global_path: Some(root.join("missing-config.toml")),
+        project_path: None,
+        overlays: Vec::new(),
+        cwd: root.clone(),
+        home: Some(root.clone()),
+        env: BTreeMap::new(),
+        runtime: toml::Table::new(),
+    };
+    let (cfg, _) = Config::load_layered_mux_only(&empty_input).expect("mux-only without config");
+    assert!(!cfg.llm.roles.contains_key("default"));
+    assert!(
+        Config::load_layered(&empty_input).is_err(),
+        "strict load_layered must still require [roles].default"
+    );
+
+    // 2. Partial config.toml with [mux] but no [roles].default.
+    let partial = root.join("config.toml");
+    std::fs::write(&partial, "[mux]\nmax_tabs_per_workspace = 12\n").expect("write partial");
+    let partial_input = crate::config_layers::LayerInput {
+        global_path: Some(partial),
+        ..empty_input.clone()
+    };
+    let (cfg2, _) = Config::load_layered_mux_only(&partial_input).expect("mux-only partial config");
+    assert!(!cfg2.llm.roles.contains_key("default"));
+    assert_eq!(cfg2.mux.max_tabs_per_workspace, 12);
+
+    // 3. Malformed TOML must still fail even in mux-only mode.
+    let broken = root.join("broken.toml");
+    std::fs::write(&broken, "[[providers]\nbroken = ").expect("write broken");
+    let broken_input = crate::config_layers::LayerInput {
+        global_path: Some(broken),
+        ..empty_input
+    };
+    assert!(Config::load_layered_mux_only(&broken_input).is_err());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
