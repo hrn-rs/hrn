@@ -361,6 +361,9 @@ pub struct MuxConfigDto {
     /// Default driver pre-selected for new L1 Main Agent sessions.
     #[serde(default = "default_session_driver")]
     pub default_session_driver: AgentDriverKind,
+    /// Default auto-approve (YOLO) setting for newly created agent tabs.
+    #[serde(default)]
+    pub auto_approve: bool,
     /// Whether workspace create/rename/close updates `[[mux.workspaces]]` in `config.toml`.
     #[serde(default = "default_persist_workspaces")]
     pub persist_workspaces: bool,
@@ -398,6 +401,7 @@ impl Default for MuxConfigDto {
             director: RoleAgentConfigDto::default_director(),
             subdirector: RoleAgentConfigDto::default_subdirector(),
             default_session_driver: default_session_driver(),
+            auto_approve: false,
             persist_workspaces: default_persist_workspaces(),
             persist_sessions: default_persist_sessions(),
             max_tabs_per_workspace: default_max_tabs_per_workspace(),
@@ -1827,6 +1831,10 @@ pub struct CreateTabRequest {
     /// daemon selects the driver's configured default transport.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<TabTransport>,
+    /// Optional per-tab auto-approve (YOLO) override. When `None`, falls back to
+    /// `MuxConfigDto::auto_approve`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_approve: Option<bool>,
 }
 
 impl CreateTabRequest {

@@ -982,6 +982,7 @@ async fn workspace_token_enforces_subdirector_isolation() {
                 resume_session_id: None,
                 fresh: false,
                 transport: None,
+                auto_approve: None,
             },
         )
         .await
@@ -1080,6 +1081,7 @@ async fn assert_ws1_isolation_denials(ws1: &IpcClient) {
                 resume_session_id: None,
                 fresh: false,
                 transport: None,
+                auto_approve: None,
             },
         )
         .await,

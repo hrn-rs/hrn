@@ -54,6 +54,7 @@ fn build_mux_toml_table(cfg: &MuxConfigDto) -> Table {
         "default_session_driver",
         value(cfg.default_session_driver.as_str()),
     );
+    mux.insert("auto_approve", value(cfg.auto_approve));
     mux.insert("persist_workspaces", value(cfg.persist_workspaces));
     mux.insert("persist_sessions", value(cfg.persist_sessions));
     mux.insert(
@@ -174,6 +175,7 @@ theme = \"titanium\"
                 auto_start: false,
             },
             default_session_driver: AgentDriverKind::Hrn,
+            auto_approve: false,
             persist_workspaces: true,
             persist_sessions: false,
             max_tabs_per_workspace: 6,

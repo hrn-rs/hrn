@@ -372,6 +372,7 @@ impl DaemonConfigForm {
                 auto_start: self.subdirector_auto_start,
             },
             default_session_driver: self.default_session_driver(),
+            auto_approve: false,
             persist_workspaces: self.persist_workspaces,
             persist_sessions: self.persist_sessions,
             max_tabs_per_workspace: self.max_tabs_per_workspace,

@@ -101,6 +101,25 @@ impl MuxManager {
         }
     }
 
+    /// Persist (when an event store is configured) and broadcast a synthetic PTY lifecycle event
+    /// such as an AGY screen-detected tool permission prompt.
+    pub(super) fn publish_pty_event(&self, tab_id: &str, generation: u64, event: TabEvent) {
+        let meta = crate::event_store::EventMeta {
+            generation,
+            ..Default::default()
+        };
+        let env = self.append_tab_event(tab_id, meta, event);
+        let max_seq = env.seq;
+        let tx = lock_unpoisoned(&self.pty_event_txs).get(tab_id).cloned();
+        if let Some(tx) = tx {
+            let _ = tx.send(env);
+        }
+        let mut guard = lock_unpoisoned(&self.state);
+        if let Some(tab) = guard.tabs.get_mut(tab_id) {
+            tab.dto.last_seq = tab.dto.last_seq.max(max_seq);
+        }
+    }
+
     fn track_pty_turns(&self, tab_id: &str, envs: &[TabEventEnvelope]) {
         let mut running = lock_unpoisoned(&self.pty_running_turns);
         for env in envs {

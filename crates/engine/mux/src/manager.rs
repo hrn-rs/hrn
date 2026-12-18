@@ -56,7 +56,10 @@ use hrn_edge_ipc::{
 use hrn_edge_proc::{ProcessJob, PtyPane, VirtualPane, remove_worktree};
 use hrn_edge_rt::lock_unpoisoned;
 use hrn_harness::{AgentRuntime, ScopePolicy};
-use hrn_kernel::{ApprovalDecision, BoxFuture, CancelFlag, HrnError, Result};
+use hrn_kernel::{
+    ApprovalDecision, ApprovalGrantScope, ApprovalRequest, BoxFuture, CancelFlag, HrnError, Result,
+    SessionId,
+};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -276,6 +279,10 @@ struct PersistedWatchRoles {
     director: bool,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "tracks independent per-tab lifecycle flags (prompt, hook, agy bg wait, auto_approve)"
+)]
 struct TabEntry {
     dto: TabDto,
     cwd: PathBuf,
@@ -293,6 +300,8 @@ struct TabEntry {
     seen_hook: bool,
     agy_waiting_background: bool,
     pending_turn_done: Option<PendingTurnDone>,
+    auto_approve: bool,
+    pending_pty_approval_id: Option<String>,
     /// `notify_tab_id` of queued prompts, keyed by queue item id.
     queued_notify: HashMap<String, String>,
     watchers: HashMap<String, TabWatch>,
@@ -755,6 +764,7 @@ impl MuxManager {
                 notify_tab_id: None,
                 resume_session_id,
                 fresh: false,
+                auto_approve: None,
             })
             .await
             && resumed
@@ -822,6 +832,7 @@ impl MuxManager {
                     notify_tab_id: None,
                     resume_session_id,
                     fresh: false,
+                    auto_approve: None,
                 })
                 .await
                 && resumed
@@ -887,6 +898,7 @@ impl MuxManager {
                     notify_tab_id: None,
                     resume_session_id,
                     fresh: false,
+                    auto_approve: None,
                 })
                 .await
             {
@@ -1743,11 +1755,15 @@ impl MuxManager {
                 }
             }
         }
+        let auto_approve = req
+            .auto_approve
+            .unwrap_or_else(|| lock_unpoisoned(&self.mux_config).auto_approve);
         let (job, pane, cleanup_guards) = match spawn_tab_pane_and_job(TabSpawnSpec {
             tab_id: &tab_id,
             driver: req.driver,
             cwd: &cwd,
             model: model.clone(),
+            auto_approve,
             resume_session_id: resume_session_id.clone(),
             cols,
             rows,
@@ -1809,6 +1825,7 @@ impl MuxManager {
             tool_publication,
             has_initial_prompt,
             notify_observer.as_deref(),
+            auto_approve,
         );
         self.register_spawned_tab(pane_id, pane, tab_id, entry, &dto, req.initial_prompt);
         Ok(dto)
@@ -1915,6 +1932,8 @@ impl MuxManager {
             seen_hook: false,
             agy_waiting_background: false,
             pending_turn_done: None,
+            auto_approve: false,
+            pending_pty_approval_id: None,
             queued_notify: HashMap::new(),
             watchers,
             persisted_watch: PersistedWatchRoles::default(),
@@ -2004,6 +2023,7 @@ impl MuxManager {
         tool_publication: Option<TabToolPublication>,
         initial_prompt_pending: bool,
         notify_observer: Option<&str>,
+        auto_approve: bool,
     ) -> TabEntry {
         let mut watchers = HashMap::new();
         if let Some(observer) = notify_observer {
@@ -2040,6 +2060,8 @@ impl MuxManager {
             seen_hook: false,
             agy_waiting_background: false,
             pending_turn_done: None,
+            auto_approve,
+            pending_pty_approval_id: None,
             queued_notify: HashMap::new(),
             watchers,
             persisted_watch: PersistedWatchRoles::default(),
@@ -2650,6 +2672,7 @@ impl MuxManager {
             driver: effective_driver,
             cwd: &prepared.cwd,
             model: effective_model.clone(),
+            auto_approve: prepared.old_auto_approve,
             resume_session_id: resume_session_id.clone(),
             cols,
             rows,
@@ -2709,6 +2732,9 @@ impl MuxManager {
                 tab.seen_hook = false;
                 tab.agy_waiting_background = false;
                 tab.pending_turn_done = None;
+                tab.pending_pty_approval_id = None;
+                tab.dto.pending_approvals = 0;
+                tab.dto.attention = TabAttention::None;
                 tab.dto.driver = spec.effective_driver;
                 tab.dto.model = spec.effective_model;
                 tab.dto.pane_id.clone_from(&spec.new_pane_id);
@@ -2879,6 +2905,7 @@ impl MuxManager {
             cwd,
             old_driver: tab.dto.driver,
             old_model: tab.dto.model.clone(),
+            old_auto_approve: tab.auto_approve,
             old_cli_session_id: tab.dto.cli_session_id.clone(),
             old_transcript_path: tab.dto.transcript_path.clone(),
             old_pane_id: tab.dto.pane_id.clone(),
@@ -4298,6 +4325,8 @@ impl MuxManager {
             seen_hook: false,
             agy_waiting_background: false,
             pending_turn_done: None,
+            auto_approve: false,
+            pending_pty_approval_id: None,
             queued_notify: HashMap::new(),
             watchers: HashMap::new(),
             persisted_watch: PersistedWatchRoles::default(),
@@ -4612,8 +4641,27 @@ impl MuxManager {
     }
 
     async fn approve_tab_inner(&self, tab_id: &str, req: TabApproveRequest) -> Result<()> {
-        let runtime = self.structured_runtime_for_tab(tab_id)?;
-        runtime.session.resolve_approval(req.id, req.decision).await
+        let pty_agy = {
+            let guard = lock_unpoisoned(&self.state);
+            let tab = guard
+                .tabs
+                .get(tab_id)
+                .ok_or_else(|| HrnError::NotFound(format!("unknown tab `{tab_id}`")))?;
+            match &tab.backing {
+                TabBacking::Structured { runtime, .. } => Ok(Arc::clone(runtime)),
+                TabBacking::Pty { pane, .. } if tab.dto.driver == AgentDriverKind::Agy => {
+                    Err(Some(Arc::clone(pane)))
+                }
+                TabBacking::Pty { .. } | TabBacking::ExternalAcp { .. } => Err(None),
+            }
+        };
+        match pty_agy {
+            Ok(runtime) => runtime.session.resolve_approval(req.id, req.decision).await,
+            Err(Some(pane)) => self.resolve_agy_pty_approval(tab_id, &pane, req),
+            Err(None) => Err(HrnError::Config(format!(
+                "tab `{tab_id}` is not using a structured transport"
+            ))),
+        }
     }
 
     async fn answer_tab_ask_inner(&self, tab_id: &str, req: TabAskAnswerRequest) -> Result<()> {
@@ -4626,18 +4674,99 @@ impl MuxManager {
         tab_id: &str,
         req: TabApproveRequest,
     ) -> Result<TabMutationOutcome> {
-        let runtime = self.structured_runtime_for_tab(tab_id)?;
-        match runtime.claim_approval(&req.id, &req.decision) {
-            PromptClaim::Same => return Ok(TabMutationOutcome::Already),
-            PromptClaim::Different => return Ok(TabMutationOutcome::AlreadyResolved),
-            PromptClaim::New => {}
+        let target = {
+            let guard = lock_unpoisoned(&self.state);
+            let tab = guard
+                .tabs
+                .get(tab_id)
+                .ok_or_else(|| HrnError::NotFound(format!("unknown tab `{tab_id}`")))?;
+            match &tab.backing {
+                TabBacking::Structured { runtime, .. } => Ok(Arc::clone(runtime)),
+                TabBacking::Pty { pane, .. } if tab.dto.driver == AgentDriverKind::Agy => Err(Some(
+                    (Arc::clone(pane), tab.pending_pty_approval_id.clone()),
+                )),
+                TabBacking::Pty { .. } | TabBacking::ExternalAcp { .. } => Err(None),
+            }
+        };
+        match target {
+            Ok(runtime) => {
+                match runtime.claim_approval(&req.id, &req.decision) {
+                    PromptClaim::Same => return Ok(TabMutationOutcome::Already),
+                    PromptClaim::Different => return Ok(TabMutationOutcome::AlreadyResolved),
+                    PromptClaim::New => {}
+                }
+                let id = req.id.clone();
+                let result = runtime.session.resolve_approval(req.id, req.decision).await;
+                if result.is_err() {
+                    runtime.forget_approval(&id);
+                }
+                result.map(|()| TabMutationOutcome::Applied)
+            }
+            Err(Some((pane, pending_id))) => {
+                if pending_id.as_deref() != Some(req.id.as_str())
+                    && detect_agy_permission_prompt(&pane.screen_text()).is_none()
+                {
+                    return Ok(TabMutationOutcome::AlreadyResolved);
+                }
+                self.resolve_agy_pty_approval(tab_id, &pane, req)?;
+                Ok(TabMutationOutcome::Applied)
+            }
+            Err(None) => Err(HrnError::Config(format!(
+                "tab `{tab_id}` is not using a structured transport"
+            ))),
         }
-        let id = req.id.clone();
-        let result = runtime.session.resolve_approval(req.id, req.decision).await;
-        if result.is_err() {
-            runtime.forget_approval(&id);
+    }
+
+    fn resolve_agy_pty_approval(
+        &self,
+        tab_id: &str,
+        pane: &PtyPane,
+        req: TabApproveRequest,
+    ) -> Result<()> {
+        let screen = pane.screen_text();
+        let bytes = agy_pty_approval_bytes(&screen, &req.decision);
+        pane.write_input(bytes)?;
+        let (notify_enabled, _) = self.orchestrator_notify_config();
+        let updated = {
+            let mut guard = lock_unpoisoned(&self.state);
+            let Some(tab) = guard.tabs.get_mut(tab_id) else {
+                return Ok(());
+            };
+            let prev_status = tab.dto.status;
+            tab.pending_pty_approval_id = None;
+            tab.dto.pending_approvals = 0;
+            if tab.dto.attention == TabAttention::Approval {
+                tab.dto.attention = TabAttention::None;
+            }
+            if tab.dto.status == TabStatus::WaitingInput {
+                tab.dto.status = TabStatus::Working;
+            }
+            tab.dto.updated_at_ms = now_unix_ms();
+            let generation = tab.pane_gen;
+            let dto = tab.snapshot_dto();
+            let _ = on_tab_status_transition_locked(
+                &mut guard,
+                tab_id,
+                prev_status,
+                false,
+                notify_enabled,
+            );
+            Some((generation, dto))
+        };
+        if let Some((generation, dto)) = updated {
+            self.publish_pty_event(
+                tab_id,
+                generation,
+                TabEvent::ApprovalResolved {
+                    id: req.id,
+                    decision: req.decision,
+                    resolved_by: Some("user".to_owned()),
+                },
+            );
+            self.emit(MuxEvent::TabUpdated { tab: dto });
+            self.tab_notify.notify_waiters();
         }
-        result.map(|()| TabMutationOutcome::Applied)
+        Ok(())
     }
 
     async fn answer_tab_ask_once_inner(
@@ -4870,6 +4999,7 @@ impl MuxManager {
         if let Some(w) = tab.ready_watcher.take() {
             w.abort();
         }
+        let old_auto_approve = tab.auto_approve;
         let old_cleanup_guards = std::mem::take(&mut tab.cleanup_guards);
         let old_backing = match &tab.backing {
             TabBacking::Pty { pane, job } => OldSwitchBacking::Pty {
@@ -4900,6 +5030,7 @@ impl MuxManager {
             cols,
             rows,
             model,
+            auto_approve: old_auto_approve,
             old_pane_id,
             next_generation,
             new_hook_token,
@@ -4924,6 +5055,7 @@ impl MuxManager {
                     driver: plan.driver,
                     cwd: &plan.cwd,
                     model: plan.model.clone(),
+                    auto_approve: plan.auto_approve,
                     resume_session_id: Some(plan.cli_session_id.clone()),
                     cols: plan.cols,
                     rows: plan.rows,
@@ -5122,6 +5254,7 @@ struct TransportSwitchPlan {
     cols: u16,
     rows: u16,
     model: Option<String>,
+    auto_approve: bool,
     old_pane_id: String,
     next_generation: u64,
     new_hook_token: String,
@@ -6384,6 +6517,7 @@ struct TabSpawnSpec<'a> {
     driver: AgentDriverKind,
     cwd: &'a Path,
     model: Option<String>,
+    auto_approve: bool,
     resume_session_id: Option<String>,
     cols: u16,
     rows: u16,
@@ -6393,15 +6527,12 @@ struct TabSpawnSpec<'a> {
     role: TabLaunchRole,
 }
 
-/// Key that interrupts a running turn in the driver's TUI. `hrn chat` maps Ctrl+C to
-/// clear-input / quit-on-second-press and interrupts on Esc.
+/// Key that interrupts a running turn in the driver's TUI. `hrn chat` and `agy` map Ctrl+C to
+/// quit/exit instead of cancelling the active turn, so both interrupt cleanly on Esc.
 const fn pty_interrupt_bytes(driver: AgentDriverKind) -> &'static [u8] {
     match driver {
-        AgentDriverKind::Hrn => b"\x1b",
-        AgentDriverKind::Claude
-        | AgentDriverKind::Codex
-        | AgentDriverKind::Agy
-        | AgentDriverKind::Shell => b"\x03",
+        AgentDriverKind::Hrn | AgentDriverKind::Agy => b"\x1b",
+        AgentDriverKind::Claude | AgentDriverKind::Codex | AgentDriverKind::Shell => b"\x03",
     }
 }
 
@@ -6417,6 +6548,7 @@ fn spawn_tab_pane_and_job(
         driver: spec.driver,
         cwd: spec.cwd.to_path_buf(),
         model: spec.model,
+        auto_approve: spec.auto_approve,
         resume_session_id: spec.resume_session_id,
         cols: spec.cols,
         rows: spec.rows,
@@ -7071,6 +7203,7 @@ struct PreparedTabRestart {
     cwd: PathBuf,
     old_driver: AgentDriverKind,
     old_model: Option<String>,
+    old_auto_approve: bool,
     old_cli_session_id: Option<String>,
     old_transcript_path: Option<String>,
     old_pane_id: String,
@@ -7675,6 +7808,44 @@ fn try_settle_pending_turn_done(
     }
 }
 
+fn poll_working_tab(
+    mgr: &Arc<MuxManager>,
+    tab_id: &str,
+    driver: AgentDriverKind,
+    pane: &PtyPane,
+    seen_hook: bool,
+    updated_at_ms: u64,
+    last_output_at: Instant,
+) -> bool {
+    let screen = pane.screen_text();
+    if driver == AgentDriverKind::Agy
+        && let Some(summary) = detect_agy_permission_prompt(&screen)
+        && transition_agy_pty_to_waiting_input(mgr, tab_id, TabStatus::Working, &summary)
+    {
+        return true;
+    }
+    let (quiet_settle, min_age_ms) = working_idle_fallback_thresholds(driver, seen_hook);
+    let age_ms = now_unix_ms().saturating_sub(updated_at_ms);
+    last_output_at.elapsed() >= quiet_settle
+        && age_ms >= min_age_ms
+        && is_screen_idle_after_work(driver, &screen)
+        && transition_tab_to_idle(mgr, tab_id, TabStatus::Working)
+}
+
+fn poll_agy_waiting_input(mgr: &MuxManager, tab_id: &str, pane: &PtyPane) -> bool {
+    let screen = pane.screen_text();
+    if detect_agy_permission_prompt(&screen).is_some() {
+        return false;
+    }
+    if screen_shows_work(&screen) {
+        return clear_agy_pty_waiting_input(mgr, tab_id, TabStatus::Working);
+    }
+    if is_screen_idle_after_work(AgentDriverKind::Agy, &screen) {
+        return clear_agy_pty_waiting_input(mgr, tab_id, TabStatus::Idle);
+    }
+    false
+}
+
 fn spawn_tab_status_watcher(
     mgr: Arc<MuxManager>,
     tab_id: String,
@@ -7751,14 +7922,21 @@ fn spawn_tab_status_watcher(
                     if driver != AgentDriverKind::Shell
                         && !(driver == AgentDriverKind::Agy && agy_waiting_bg) =>
                 {
-                    let (quiet_settle, min_age_ms) =
-                        working_idle_fallback_thresholds(driver, seen_hook);
-                    let age_ms = now_unix_ms().saturating_sub(updated_at_ms);
-                    if last_output_at.elapsed() >= quiet_settle
-                        && age_ms >= min_age_ms
-                        && is_screen_idle_after_work(driver, &pane.screen_text())
-                        && transition_tab_to_idle(&mgr, &tab_id, TabStatus::Working)
-                    {
+                    if poll_working_tab(
+                        &mgr,
+                        &tab_id,
+                        driver,
+                        &pane,
+                        seen_hook,
+                        updated_at_ms,
+                        last_output_at,
+                    ) {
+                        continue;
+                    }
+                    STATUS_WATCH_IDLE_POLL
+                }
+                TabStatus::WaitingInput if driver == AgentDriverKind::Agy => {
+                    if poll_agy_waiting_input(&mgr, &tab_id, &pane) {
                         continue;
                     }
                     STATUS_WATCH_IDLE_POLL
@@ -7871,6 +8049,269 @@ fn screen_shows_work(screen: &str) -> bool {
     activity_region(&bottom)
         .iter()
         .any(|line| line_shows_work(line))
+}
+
+fn is_agy_permission_header(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.len() > 140 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    // Require the prompt question to sit at the start of the line (after optional bullet/box glyph)
+    // so prose, diffs, or code comments quoting the text never trigger a false positive.
+    let body = lower.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '?' | '│' | '┃' | '•' | '▸' | '›' | '>' | '❯')
+    });
+    body.starts_with("allow calling this tool?")
+        || body.starts_with("allow this tool call?")
+        || body.starts_with("allow running this command?")
+}
+
+fn is_menu_option_line(line: &str) -> Option<(u8, String)> {
+    let body = line.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '│' | '┃' | '›' | '>' | '❯' | '●' | '○')
+    });
+    let mut chars = body.chars();
+    let digit = chars.next()?;
+    if !('1'..='9').contains(&digit) {
+        return None;
+    }
+    let sep = chars.next()?;
+    if sep != '.' && sep != ')' {
+        return None;
+    }
+    let rest = chars.as_str().trim();
+    if rest.is_empty() {
+        return None;
+    }
+    Some((digit as u8 - b'0', rest.to_ascii_lowercase()))
+}
+
+/// Detect AGY's live interactive tool permission prompt in the bottom viewport lines.
+/// Returns a compact summary string when BOTH a prompt header and matching allow/deny menu
+/// options appear below it, avoiding false positives from ordinary code or chat output.
+fn detect_agy_permission_prompt(screen: &str) -> Option<String> {
+    let bottom = bottom_non_empty_lines(screen, 14);
+    let header_idx = bottom
+        .iter()
+        .rposition(|line| is_agy_permission_header(line))?;
+    let after = bottom.get(header_idx + 1..)?;
+    let mut has_allow = false;
+    let mut has_deny = false;
+    for line in after {
+        let lower = if let Some((_, text)) = is_menu_option_line(line) {
+            text
+        } else {
+            let trimmed = line
+                .trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, '│' | '┃' | '›' | '>' | '❯')
+                })
+                .to_ascii_lowercase();
+            // Non-numbered option lines are accepted only when they start cleanly with the label.
+            if !(trimmed.starts_with("yes, allow")
+                || trimmed.starts_with("allow once")
+                || trimmed.starts_with("allow for this session")
+                || trimmed.starts_with("allow always")
+                || trimmed.starts_with("deny")
+                || trimmed.starts_with("no, deny")
+                || trimmed.starts_with("no, reject")
+                || trimmed.starts_with("no, cancel"))
+            {
+                continue;
+            }
+            trimmed
+        };
+        if lower.contains("yes, allow")
+            || lower.contains("allow once")
+            || lower.contains("allow for this session")
+            || lower.contains("allow always")
+            || lower.contains("allow tool call")
+        {
+            has_allow = true;
+        }
+        if lower.starts_with("deny")
+            || lower.starts_with("no")
+            || lower.starts_with("reject")
+            || lower.contains("deny")
+        {
+            has_deny = true;
+        }
+    }
+    if !(has_allow && has_deny) {
+        return None;
+    }
+    // Collect up to 2 short context lines immediately preceding the header (e.g. tool name / cmd).
+    let ctx_start = header_idx.saturating_sub(2);
+    let mut summary_parts = Vec::new();
+    for line in bottom.get(ctx_start..header_idx).unwrap_or_default() {
+        let trimmed = line.trim().trim_matches(|c| matches!(c, '│' | '┃' | '─' | '━'));
+        let trimmed = trimmed.trim();
+        if !trimmed.is_empty() && !is_box_rule(trimmed) {
+            summary_parts.push(trimmed);
+        }
+    }
+    if summary_parts.is_empty() {
+        Some(
+            bottom
+                .get(header_idx)
+                .copied()
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
+        )
+    } else {
+        Some(preview_text(&summary_parts.join(" · "), 240))
+    }
+}
+
+/// Map an [`ApprovalDecision`] to the PTY bytes for AGY's interactive permission menu, inspecting
+/// the live numbered options on screen when available and falling back to `1\r` / `2\r` / `Esc`.
+fn agy_pty_approval_bytes(screen: &str, decision: &ApprovalDecision) -> &'static [u8] {
+    const DIGITS: [&[u8]; 9] = [
+        b"1\r", b"2\r", b"3\r", b"4\r", b"5\r", b"6\r", b"7\r", b"8\r", b"9\r",
+    ];
+    let bottom = bottom_non_empty_lines(screen, 14);
+    let options: Vec<(u8, String)> = bottom
+        .iter()
+        .rposition(|line| is_agy_permission_header(line))
+        .and_then(|idx| bottom.get(idx + 1..))
+        .map(|after| {
+            after
+                .iter()
+                .filter_map(|line| is_menu_option_line(line))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let pick = |pred: &dyn Fn(&str) -> bool| -> Option<&'static [u8]> {
+        options
+            .iter()
+            .find(|(_, text)| pred(text))
+            .and_then(|(num, _)| DIGITS.get(usize::from(num.saturating_sub(1))).copied())
+    };
+
+    match decision {
+        ApprovalDecision::Approve {
+            scope: ApprovalGrantScope::Once,
+        } => pick(&|t| {
+            (t.contains("yes, allow") || t.contains("allow once") || t.contains("allow tool call"))
+                && !t.contains("session")
+                && !t.contains("always")
+        })
+        .unwrap_or(b"1\r"),
+        ApprovalDecision::Approve { .. } => {
+            pick(&|t| t.contains("session") || t.contains("always")).unwrap_or(b"2\r")
+        }
+        ApprovalDecision::Deny | ApprovalDecision::DenyAndSend { .. } => {
+            pick(&|t| t.starts_with("deny") || t.starts_with("no") || t.starts_with("reject"))
+                .unwrap_or(b"\x1b")
+        }
+    }
+}
+
+fn transition_agy_pty_to_waiting_input(
+    mgr: &MuxManager,
+    tab_id: &str,
+    expected_from: TabStatus,
+    summary: &str,
+) -> bool {
+    let (notify_enabled, _) = mgr.orchestrator_notify_config();
+    let updated = {
+        let mut guard = lock_unpoisoned(&mgr.state);
+        let Some(tab) = guard.tabs.get_mut(tab_id) else {
+            return false;
+        };
+        if tab.dto.status != expected_from || tab.pending_pty_approval_id.is_some() {
+            return false;
+        }
+        let now = now_unix_ms();
+        let req_id = format!("agy-pty-{tab_id}-{}", tab.dto.last_seq.saturating_add(1));
+        tab.pending_pty_approval_id = Some(req_id.clone());
+        tab.dto.status = TabStatus::WaitingInput;
+        tab.dto.pending_approvals = 1;
+        tab.dto.attention = TabAttention::Approval;
+        tab.dto.updated_at_ms = now;
+        let generation = tab.pane_gen;
+        let dto = tab.snapshot_dto();
+        let enqueued = on_tab_status_transition_locked(
+            &mut guard,
+            tab_id,
+            expected_from,
+            false,
+            notify_enabled,
+        );
+        (req_id, generation, dto, enqueued)
+    };
+    let (req_id, generation, dto, enqueued) = updated;
+    let request = ApprovalRequest {
+        id: req_id,
+        session_id: SessionId::from(tab_id.to_owned()),
+        call_id: None,
+        tool_name: "agy_tool".to_owned(),
+        summary: summary.to_owned(),
+        diff: None,
+        reason: Some("AGY tool permission prompt".to_owned()),
+        targets: Vec::new(),
+        choices: vec![ApprovalGrantScope::Once, ApprovalGrantScope::ToolSession],
+        tier: None,
+        expires_at_ms: None,
+    };
+    mgr.publish_pty_event(tab_id, generation, TabEvent::ApprovalRequested { request });
+    mgr.emit(MuxEvent::TabUpdated { tab: dto });
+    mgr.tab_notify.notify_waiters();
+    if enqueued {
+        mgr.inbox_notify.notify_waiters();
+    }
+    true
+}
+
+fn clear_agy_pty_waiting_input(
+    mgr: &MuxManager,
+    tab_id: &str,
+    next_status: TabStatus,
+) -> bool {
+    let (notify_enabled, _) = mgr.orchestrator_notify_config();
+    let updated = {
+        let mut guard = lock_unpoisoned(&mgr.state);
+        let Some(tab) = guard.tabs.get_mut(tab_id) else {
+            return false;
+        };
+        if tab.dto.status != TabStatus::WaitingInput {
+            return false;
+        }
+        let resolved_id = tab.pending_pty_approval_id.take();
+        tab.dto.pending_approvals = 0;
+        if tab.dto.attention == TabAttention::Approval {
+            tab.dto.attention = TabAttention::None;
+        }
+        tab.dto.status = next_status;
+        tab.dto.updated_at_ms = now_unix_ms();
+        let generation = tab.pane_gen;
+        let dto = tab.snapshot_dto();
+        let _ = on_tab_status_transition_locked(
+            &mut guard,
+            tab_id,
+            TabStatus::WaitingInput,
+            false,
+            notify_enabled,
+        );
+        (resolved_id, generation, dto)
+    };
+    let (resolved_id, generation, dto) = updated;
+    if let Some(id) = resolved_id {
+        mgr.publish_pty_event(
+            tab_id,
+            generation,
+            TabEvent::ApprovalResolved {
+                id,
+                decision: ApprovalDecision::once(),
+                resolved_by: Some("pty".to_owned()),
+            },
+        );
+    }
+    mgr.emit(MuxEvent::TabUpdated { tab: dto });
+    mgr.tab_notify.notify_waiters();
+    true
 }
 
 fn has_active_busy_or_prompt_blocker(lines: &[&str]) -> bool {
@@ -8640,6 +9081,8 @@ Do you want to proceed?\n\
             seen_hook: false,
             agy_waiting_background: false,
             pending_turn_done: None,
+            auto_approve: false,
+            pending_pty_approval_id: None,
             queued_notify: HashMap::new(),
             watchers: HashMap::new(),
             persisted_watch: PersistedWatchRoles::default(),
@@ -10025,6 +10468,8 @@ Do you want to proceed?\n\
             seen_hook: false,
             agy_waiting_background: false,
             pending_turn_done: None,
+            auto_approve: false,
+            pending_pty_approval_id: None,
             queued_notify: HashMap::new(),
             watchers: HashMap::new(),
             persisted_watch: PersistedWatchRoles::default(),
@@ -10041,15 +10486,76 @@ Do you want to proceed?\n\
 
     #[test]
     fn pty_cancel_sends_the_driver_interrupt_key() {
-        assert_eq!(pty_interrupt_bytes(AgentDriverKind::Hrn), b"\x1b");
+        for driver in [AgentDriverKind::Hrn, AgentDriverKind::Agy] {
+            assert_eq!(pty_interrupt_bytes(driver), b"\x1b", "{driver:?}");
+        }
         for driver in [
             AgentDriverKind::Claude,
             AgentDriverKind::Codex,
-            AgentDriverKind::Agy,
             AgentDriverKind::Shell,
         ] {
             assert_eq!(pty_interrupt_bytes(driver), b"\x03", "{driver:?}");
         }
+    }
+
+    #[test]
+    fn agy_permission_prompt_detector_positive_and_negative() {
+        let prompt = "\
+Running command: git status
+Allow calling this tool?
+❯ 1. Yes, allow tool call
+  2. Yes, allow for this session
+  3. Deny
+";
+        let detected = detect_agy_permission_prompt(prompt).expect("must detect prompt");
+        assert!(detected.contains("git status"), "{detected}");
+        assert_eq!(
+            agy_pty_approval_bytes(prompt, &ApprovalDecision::once()),
+            b"1\r"
+        );
+        assert_eq!(
+            agy_pty_approval_bytes(prompt, &ApprovalDecision::tool_session()),
+            b"2\r"
+        );
+        assert_eq!(
+            agy_pty_approval_bytes(prompt, &ApprovalDecision::Deny),
+            b"3\r"
+        );
+
+        // Prompt where Deny is option 4 (e.g. extra allow scope).
+        let four_opt = "\
+Allow calling this tool?
+  1. Yes, allow once
+  2. Yes, allow for this session
+  3. Yes, allow always
+  4. No, deny
+";
+        assert!(detect_agy_permission_prompt(four_opt).is_some());
+        assert_eq!(
+            agy_pty_approval_bytes(four_opt, &ApprovalDecision::Deny),
+            b"4\r"
+        );
+
+        // Negative: ordinary prose / code output mentioning the phrase without live menu options.
+        let prose = "\
+// Check if the terminal prints \"Allow calling this tool?\"
+fn test() {
+    assert!(line.contains(\"1. Yes, allow tool call\"));
+}
+> ";
+        assert!(detect_agy_permission_prompt(prose).is_none());
+
+        // Negative: header scrolled above more than 14 lines of output.
+        let mut scrolled = String::from("Allow calling this tool?\n1. Yes, allow\n2. Deny\n");
+        for i in 0..16 {
+            use std::fmt::Write as _;
+            let _ = writeln!(scrolled, "output line {i}");
+        }
+        assert!(detect_agy_permission_prompt(&scrolled).is_none());
+
+        // Negative: header with only one option / no deny option.
+        let partial = "Allow calling this tool?\n1. Yes, allow tool call\n";
+        assert!(detect_agy_permission_prompt(partial).is_none());
     }
 
     #[test]

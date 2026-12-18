@@ -1486,6 +1486,7 @@ impl MuxAppState {
             resume_session_id: None,
             fresh: false,
             transport: None,
+            auto_approve: None,
         };
         match backend.create_tab(req) {
             Ok(tab) => {
@@ -1904,6 +1905,7 @@ impl MuxAppState {
                     resume_session_id: None,
                     fresh: false,
                     transport: None,
+                    auto_approve: None,
                 };
                 match backend.create_tab(req) {
                     Ok(tab) => {
@@ -1995,6 +1997,7 @@ impl MuxAppState {
                                 resume_session_id: None,
                                 fresh: false,
                                 transport: None,
+                                auto_approve: None,
                             };
                             match backend.create_tab(tab_req) {
                                 Ok(tab) => {
@@ -2386,6 +2389,7 @@ impl MuxAppState {
             resume_session_id: None,
             fresh: false,
             transport: None,
+            auto_approve: None,
         };
         match backend.create_tab(req) {
             Ok(tab) => {
@@ -2486,6 +2490,7 @@ impl MuxAppState {
             resume_session_id: None,
             fresh: false,
             transport: None,
+            auto_approve: None,
         };
         match backend.create_tab(req) {
             Ok(tab) => {

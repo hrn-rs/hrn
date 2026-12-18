@@ -558,6 +558,7 @@ async fn run_ws_new_session_subcommand(
                 resume_session_id: args.resume,
                 fresh: false,
                 transport,
+                auto_approve: None,
             },
         )
         .await?;
@@ -1391,6 +1392,7 @@ async fn spawn_tab(client: &IpcClient, args: SpawnTabArgs<'_>) -> Result<TabDto>
             resume_session_id: args.resume_session_id,
             fresh: args.fresh,
             transport,
+            auto_approve: None,
         })
         .await
 }

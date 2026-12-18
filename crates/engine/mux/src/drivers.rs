@@ -193,6 +193,7 @@ pub(crate) struct TabLaunchContext {
     pub(crate) driver: AgentDriverKind,
     pub(crate) cwd: PathBuf,
     pub(crate) model: Option<String>,
+    pub(crate) auto_approve: bool,
     pub(crate) resume_session_id: Option<String>,
     pub(crate) cols: u16,
     pub(crate) rows: u16,
@@ -220,7 +221,7 @@ pub(crate) fn build_launch_spec(ctx: &TabLaunchContext) -> Result<DriverLaunchSp
         AgentDriverKind::Claude => build_claude_spec(&hrn_exe, ctx, &system_prompt, is_leaf)?,
         AgentDriverKind::Codex => build_codex_spec(&hrn_exe, ctx, &system_prompt, is_leaf)?,
         AgentDriverKind::Agy => build_agy_spec(&hrn_exe, ctx, is_leaf)?,
-        AgentDriverKind::Hrn => build_hrn_spec(&hrn_exe, ctx, &system_prompt, is_leaf),
+        AgentDriverKind::Hrn => build_hrn_spec(&hrn_exe, ctx, &system_prompt, is_leaf)?,
         AgentDriverKind::Shell => build_shell_spec(),
     };
 
@@ -400,6 +401,21 @@ fn clean_resume_session_id(ctx: &TabLaunchContext, is_leaf: bool) -> Option<&str
         .filter(|s| !s.is_empty())
 }
 
+/// Trim and validate an optional model override, rejecting CLI flags (values starting with `-`)
+/// so flags like `--dangerously-skip-permissions` can never be swallowed as `--model <flag>`.
+pub(crate) fn clean_model_arg(model: Option<&str>) -> Result<Option<&str>> {
+    let Some(trimmed) = model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return Ok(None);
+    };
+    if trimmed.starts_with('-') {
+        return Err(HrnError::Config(format!(
+            "invalid model `{trimmed}`: CLI flags cannot be passed as model names; \
+             use the `auto_approve` option instead"
+        )));
+    }
+    Ok(Some(trimmed))
+}
+
 fn build_claude_spec(
     hrn_exe: &Path,
     ctx: &TabLaunchContext,
@@ -436,12 +452,10 @@ fn build_claude_spec(
             "Agent,Task".to_owned()
         });
     }
-    if let Some(model) = ctx
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-    {
+    if ctx.auto_approve && !is_leaf {
+        args.push("--dangerously-skip-permissions".to_owned());
+    }
+    if let Some(model) = clean_model_arg(ctx.model.as_deref())? {
         args.push("--model".to_owned());
         args.push(model.to_owned());
     }
@@ -456,7 +470,11 @@ fn build_claude_spec(
     ))
 }
 
-fn build_codex_args(ctx: &TabLaunchContext, system_prompt: &str, is_leaf: bool) -> Vec<String> {
+fn build_codex_args(
+    ctx: &TabLaunchContext,
+    system_prompt: &str,
+    is_leaf: bool,
+) -> Result<Vec<String>> {
     let inject_statusline =
         !is_leaf && !statusline_disabled_by_env() && !codex_has_user_statusline(&ctx.cwd);
     build_codex_args_with_statusline(ctx, system_prompt, is_leaf, inject_statusline)
@@ -467,7 +485,7 @@ fn build_codex_args_with_statusline(
     system_prompt: &str,
     is_leaf: bool,
     inject_statusline: bool,
-) -> Vec<String> {
+) -> Result<Vec<String>> {
     let resume_id = clean_resume_session_id(ctx, is_leaf);
     let mut args = Vec::with_capacity(18);
     if resume_id.is_some() {
@@ -505,19 +523,18 @@ fn build_codex_args_with_statusline(
             args.push("read-only".to_owned());
         }
     }
-    if let Some(model) = ctx
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-    {
+    if ctx.auto_approve && !is_leaf {
+        args.push("--ask-for-approval".to_owned());
+        args.push("never".to_owned());
+    }
+    if let Some(model) = clean_model_arg(ctx.model.as_deref())? {
         args.push("-m".to_owned());
         args.push(model.to_owned());
     }
     if let Some(sid) = resume_id {
         args.push(sid.to_owned());
     }
-    args
+    Ok(args)
 }
 
 fn build_codex_spec(
@@ -534,7 +551,7 @@ fn build_codex_spec(
         |existing| merge_codex_hooks_json(existing, &exe_owned),
         unmerge_codex_hooks_json,
     )?;
-    let args = build_codex_args(ctx, system_prompt, is_leaf);
+    let args = build_codex_args(ctx, system_prompt, is_leaf)?;
     Ok((codex_bin, args, vec![CleanupGuard::RestoreFile(guard)]))
 }
 
@@ -566,12 +583,10 @@ fn build_agy_args_with_statusline(
     }
     let settings = serde_json::to_string(&Value::Object(settings_obj))?;
     let mut args = vec!["--settings".to_owned(), settings];
-    if let Some(model) = ctx
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-    {
+    if ctx.auto_approve && !is_leaf {
+        args.push("--dangerously-skip-permissions".to_owned());
+    }
+    if let Some(model) = clean_model_arg(ctx.model.as_deref())? {
         args.push("--model".to_owned());
         args.push(model.to_owned());
     }
@@ -604,18 +619,13 @@ fn build_hrn_spec(
     ctx: &TabLaunchContext,
     system_prompt: &str,
     is_leaf: bool,
-) -> (String, Vec<String>, Vec<CleanupGuard>) {
+) -> Result<(String, Vec<String>, Vec<CleanupGuard>)> {
     let mut args = vec![
         "chat".to_owned(),
         "--append-system-prompt".to_owned(),
         system_prompt.to_owned(),
     ];
-    if let Some(model) = ctx
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-    {
+    if let Some(model) = clean_model_arg(ctx.model.as_deref())? {
         args.push("--model".to_owned());
         args.push(model.to_owned());
     }
@@ -641,7 +651,7 @@ fn build_hrn_spec(
             quote_shell_arg(&hook_exe_path_for_shell(hrn_exe))
         ));
     }
-    (hrn_exe.to_string_lossy().into_owned(), args, Vec::new())
+    Ok((hrn_exe.to_string_lossy().into_owned(), args, Vec::new()))
 }
 
 fn build_shell_spec() -> (String, Vec<String>, Vec<CleanupGuard>) {
@@ -1475,6 +1485,7 @@ mod tests {
             driver: AgentDriverKind::Hrn,
             cwd: PathBuf::from("."),
             model: None,
+            auto_approve: false,
             resume_session_id: None,
             cols: 80,
             rows: 24,
@@ -1490,7 +1501,7 @@ mod tests {
                 return_file: None,
             },
         };
-        let (_, hrn_args, _) = build_hrn_spec(verbatim, &ctx, "sys", true);
+        let (_, hrn_args, _) = build_hrn_spec(verbatim, &ctx, "sys", true).expect("hrn spec");
         let hrn_hook = hrn_args.last().expect("hook arg");
         assert!(
             hrn_hook.contains("\"C:/Users/dev/.cargo/bin/hrn.exe\""),
@@ -1753,18 +1764,10 @@ mod tests {
     #[test]
     fn common_env_enforces_four_tier_token_isolation() {
         let job = Arc::new(ProcessJob::new().expect("job"));
-        let make_ctx = |role: TabLaunchRole| TabLaunchContext {
-            driver: AgentDriverKind::Hrn,
-            cwd: PathBuf::from("."),
-            model: None,
-            resume_session_id: None,
-            cols: 120,
-            rows: 36,
-            hook_url: "http://127.0.0.1:9999/hook".to_owned(),
-            hook_token: "hook_tok".to_owned(),
-            tool_sock: None,
-            job: Arc::clone(&job),
-            role,
+        let make_ctx = |role: TabLaunchRole| {
+            let mut ctx = sample_resume_ctx(&job, AgentDriverKind::Hrn, None, role);
+            ctx.model = None;
+            ctx
         };
 
         let director = build_common_env(&make_ctx(TabLaunchRole::Director {
@@ -1868,6 +1871,7 @@ mod tests {
             driver,
             cwd: PathBuf::from("."),
             model: Some("test-model".to_owned()),
+            auto_approve: false,
             resume_session_id: resume_session_id.map(str::to_owned),
             cols: 120,
             rows: 36,
@@ -1944,7 +1948,8 @@ mod tests {
             ),
             "sys",
             false,
-        );
+        )
+        .expect("codex resume args");
         assert_eq!(codex_resume.first().map(String::as_str), Some("resume"));
         assert_eq!(
             codex_resume.last().map(String::as_str),
@@ -1960,7 +1965,8 @@ mod tests {
             &sample_resume_ctx(&job, AgentDriverKind::Codex, None, main_role()),
             "sys",
             false,
-        );
+        )
+        .expect("codex fresh args");
         assert_ne!(codex_fresh.first().map(String::as_str), Some("resume"));
 
         let agy_resume = build_agy_args(
@@ -1983,7 +1989,8 @@ mod tests {
             &sample_resume_ctx(&job, AgentDriverKind::Hrn, Some("hrn-4"), main_role()),
             "sys",
             false,
-        );
+        )
+        .expect("hrn resume spec");
         assert_eq!(hrn_resume.first().map(String::as_str), Some("chat"));
         let idx = hrn_resume
             .iter()
@@ -2033,7 +2040,8 @@ mod tests {
             ),
             "sys",
             true,
-        );
+        )
+        .expect("codex leaf args");
         assert_ne!(codex_leaf.first().map(String::as_str), Some("resume"));
         assert!(!codex_leaf.iter().any(|a| a == "sess-codex-2"));
         assert!(
@@ -2056,7 +2064,8 @@ mod tests {
             &sample_resume_ctx(&job, AgentDriverKind::Hrn, Some("hrn-4"), leaf_role()),
             "sys",
             true,
-        );
+        )
+        .expect("hrn leaf spec");
         assert!(!hrn_leaf.iter().any(|a| a == "--resume"));
         assert!(hrn_leaf.iter().any(|a| a == "--no-session"));
     }
@@ -2089,7 +2098,8 @@ mod tests {
             mux_url: "http://127.0.0.1:9999".to_owned(),
         };
         let codex_ctx = sample_resume_ctx(&job, AgentDriverKind::Codex, Some("sid-42"), main_role);
-        let codex_on = build_codex_args_with_statusline(&codex_ctx, "sys", false, true);
+        let codex_on =
+            build_codex_args_with_statusline(&codex_ctx, "sys", false, true).expect("codex on");
         let status_pos = codex_on
             .iter()
             .position(|a| a == CODEX_STATUS_LINE_TOML)
@@ -2104,10 +2114,12 @@ mod tests {
             .expect("codex resume id");
         assert!(status_pos < sid_pos && colors_pos < sid_pos);
 
-        let codex_off = build_codex_args_with_statusline(&codex_ctx, "sys", false, false);
+        let codex_off =
+            build_codex_args_with_statusline(&codex_ctx, "sys", false, false).expect("codex off");
         assert!(!codex_off.iter().any(|a| a.contains("tui.status_line")));
 
-        let codex_leaf = build_codex_args_with_statusline(&codex_ctx, "sys", true, true);
+        let codex_leaf =
+            build_codex_args_with_statusline(&codex_ctx, "sys", true, true).expect("codex leaf");
         assert!(!codex_leaf.iter().any(|a| a.contains("tui.status_line")));
 
         // AGY
@@ -2142,6 +2154,86 @@ mod tests {
             build_agy_args_with_statusline(verbatim, &agy_ctx, true, true).expect("leaf");
         let parsed_leaf: Value = serde_json::from_str(&agy_leaf[1]).expect("agy leaf json");
         assert!(parsed_leaf.get("statusLine").is_none());
+    }
+
+    #[test]
+    fn auto_approve_flags_and_model_flag_rejection() {
+        let job = Arc::new(ProcessJob::new().expect("job"));
+        let hrn_exe = Path::new("/bin/hrn");
+        let main_role = || TabLaunchRole::Main {
+            tab_id: "tab_7".to_owned(),
+            tab_token: "t7".to_owned(),
+            workspace_id: None,
+            mux_url: "http://127.0.0.1:9999".to_owned(),
+        };
+
+        // auto_approve = false (default) omits skip-permissions / ask-for-approval.
+        let mut agy_ctx = sample_resume_ctx(&job, AgentDriverKind::Agy, None, main_role());
+        let agy_off = build_agy_args_with_statusline(hrn_exe, &agy_ctx, false, false).expect("off");
+        assert!(
+            !agy_off
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions")
+        );
+
+        // auto_approve = true adds --dangerously-skip-permissions for agy and claude,
+        // and --ask-for-approval never for codex (not for leaf subagents).
+        agy_ctx.auto_approve = true;
+        let agy_on = build_agy_args_with_statusline(hrn_exe, &agy_ctx, false, false).expect("on");
+        assert!(
+            agy_on
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions")
+        );
+        let agy_leaf =
+            build_agy_args_with_statusline(hrn_exe, &agy_ctx, true, false).expect("leaf");
+        assert!(
+            !agy_leaf
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions")
+        );
+
+        let mut claude_ctx = sample_resume_ctx(&job, AgentDriverKind::Claude, None, main_role());
+        claude_ctx.auto_approve = true;
+        let (_, claude_on, _) =
+            build_claude_spec(hrn_exe, &claude_ctx, "sys", false).expect("claude on");
+        assert!(
+            claude_on
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions")
+        );
+
+        let mut codex_ctx = sample_resume_ctx(&job, AgentDriverKind::Codex, None, main_role());
+        codex_ctx.auto_approve = true;
+        let codex_on =
+            build_codex_args_with_statusline(&codex_ctx, "sys", false, false).expect("codex on");
+        assert!(
+            codex_on
+                .windows(2)
+                .any(|w| w[0] == "--ask-for-approval" && w[1] == "never")
+        );
+
+        // CLI flags passed as model names must be rejected across all drivers.
+        for bad_model in ["--dangerously-skip-permissions", "-m", "  --yolo  "] {
+            let mut bad_agy = sample_resume_ctx(&job, AgentDriverKind::Agy, None, main_role());
+            bad_agy.model = Some(bad_model.to_owned());
+            let err = build_agy_args_with_statusline(hrn_exe, &bad_agy, false, false)
+                .expect_err("flag model must fail for agy");
+            assert!(err.to_string().contains("auto_approve"), "{err}");
+
+            let mut bad_claude =
+                sample_resume_ctx(&job, AgentDriverKind::Claude, None, main_role());
+            bad_claude.model = Some(bad_model.to_owned());
+            assert!(build_claude_spec(hrn_exe, &bad_claude, "sys", false).is_err());
+
+            let mut bad_codex = sample_resume_ctx(&job, AgentDriverKind::Codex, None, main_role());
+            bad_codex.model = Some(bad_model.to_owned());
+            assert!(build_codex_args_with_statusline(&bad_codex, "sys", false, false).is_err());
+
+            let mut bad_hrn = sample_resume_ctx(&job, AgentDriverKind::Hrn, None, main_role());
+            bad_hrn.model = Some(bad_model.to_owned());
+            assert!(build_hrn_spec(hrn_exe, &bad_hrn, "sys", false).is_err());
+        }
     }
 
     #[test]

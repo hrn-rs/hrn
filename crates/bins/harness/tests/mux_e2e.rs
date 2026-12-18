@@ -1897,6 +1897,7 @@ async fn verify_subdirector_http_isolation_notify_wait(
                     resume_session_id: None,
                     fresh: false,
                     transport: None,
+                    auto_approve: None,
                 }
             )
             .await
