@@ -38,6 +38,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
+/// Default fast model preferred for read-only `side-query` runs targeting `agy` tabs when no
+/// explicit `provider_override` or `[session] side_query_model` is configured.
+pub(crate) const DEFAULT_AGY_SIDE_QUERY_MODEL: &str = "gemini-helium-medium";
+
 /// Maximum concurrent `side-query` executions daemon-wide so external chat traffic cannot starve
 /// interactive tabs or exhaust provider rate limits.
 pub(crate) const MAX_CONCURRENT_SIDE_QUERIES: usize = 4;
@@ -147,6 +151,7 @@ pub(crate) async fn execute_side_query(
 
     let effective_model = resolve_side_query_model(
         &runtime,
+        snapshot.tab.driver,
         req.provider_override.as_deref(),
         context_bundle
             .session_model
@@ -207,21 +212,9 @@ const fn resolve_max_tool_calls(requested: Option<usize>, caller_is_relay: bool)
     if raw > cap { cap } else { raw }
 }
 
-fn resolve_side_query_model(
-    runtime: &AgentRuntime,
-    provider_override: Option<&str>,
-    tab_model: Option<&str>,
-) -> Option<String> {
-    if let Some(ov) = provider_override.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(ov.to_owned());
-    }
-    let candidate = tab_model.map(str::trim).filter(|s| !s.is_empty())?;
-    let known = runtime.llm().models();
-    if known.is_empty() {
-        return Some(candidate.to_owned());
-    }
+fn find_known_model_alias(known: &[hrn_kernel::ModelInfo], candidate: &str) -> Option<String> {
     let lower = candidate.to_ascii_lowercase();
-    for info in &known {
+    for info in known {
         if info.id.eq_ignore_ascii_case(candidate)
             || info.alias.eq_ignore_ascii_case(candidate)
             || format!("{}/{}", info.provider, info.id).eq_ignore_ascii_case(&lower)
@@ -229,9 +222,46 @@ fn resolve_side_query_model(
             return Some(info.alias.clone());
         }
     }
-    // Vendor PTY tabs (e.g. `claude-opus-4-6` or `gemini-3-pro`) may use names unknown to
-    // `hrn`'s local LlmRouter; fall back to the runtime's default provider/model cleanly.
     None
+}
+
+fn resolve_side_query_model(
+    runtime: &AgentRuntime,
+    driver: AgentDriverKind,
+    provider_override: Option<&str>,
+    tab_model: Option<&str>,
+) -> Option<String> {
+    if let Some(ov) = provider_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(ov.to_owned());
+    }
+    let known = runtime.llm().models();
+    if let Some(cfg_model) = runtime
+        .side_query_model()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if known.is_empty() {
+            return Some(cfg_model.to_owned());
+        }
+        if let Some(alias) = find_known_model_alias(&known, cfg_model) {
+            return Some(alias);
+        }
+        // Unknown configured side-query model falls back cleanly to avoid router errors.
+        return None;
+    }
+    if driver == AgentDriverKind::Agy {
+        if known.is_empty() {
+            return Some(DEFAULT_AGY_SIDE_QUERY_MODEL.to_owned());
+        }
+        if let Some(alias) = find_known_model_alias(&known, DEFAULT_AGY_SIDE_QUERY_MODEL) {
+            return Some(alias);
+        }
+    }
+    let candidate = tab_model.map(str::trim).filter(|s| !s.is_empty())?;
+    if known.is_empty() {
+        return Some(candidate.to_owned());
+    }
+    find_known_model_alias(&known, candidate)
 }
 
 async fn load_skill_readonly(cwd: &Path, raw_name: &str) -> Result<(String, String)> {
@@ -1415,5 +1445,116 @@ mod tests {
         if let Err(e) = err {
             assert!(e.to_string().contains("busy:"), "got {e}");
         }
+    }
+
+    struct MultiModelStubLlm(Vec<hrn_kernel::ModelInfo>);
+
+    impl hrn_kernel::LlmProvider for MultiModelStubLlm {
+        fn stream_chat<'a>(
+            &'a self,
+            _request: &'a LlmRequest,
+            _cancel: &'a CancelFlag,
+            _sink: &'a dyn ChunkSink,
+        ) -> hrn_kernel::ScopedFuture<'a, Result<hrn_kernel::LlmResponse>> {
+            unreachable!("not invoked in model resolution tests")
+        }
+
+        fn models(&self) -> Vec<hrn_kernel::ModelInfo> {
+            self.0.clone()
+        }
+    }
+
+    fn runtime_with_models(
+        models: Vec<hrn_kernel::ModelInfo>,
+        side_query_model: Option<&str>,
+    ) -> AgentRuntime {
+        let store = Arc::new(SqliteStore::open_in_memory().unwrap_or_else(|e| unreachable!("{e}")));
+        AgentRuntime::new(
+            Arc::new(MultiModelStubLlm(models)),
+            store,
+            hrn_harness::ToolRegistry::new(),
+            Arc::new(StdWorkspaceFs),
+            hrn_harness::HarnessConfig {
+                side_query_model: side_query_model.map(str::to_owned),
+                ..hrn_harness::HarnessConfig::default()
+            },
+        )
+    }
+
+    #[test]
+    fn resolve_side_query_model_prefers_override_then_config_then_agy_default() {
+        let models = vec![
+            hrn_kernel::ModelInfo {
+                alias: "agy-fast".to_owned(),
+                provider: "gemini".to_owned(),
+                id: DEFAULT_AGY_SIDE_QUERY_MODEL.to_owned(),
+                default: false,
+            },
+            hrn_kernel::ModelInfo {
+                alias: "smol".to_owned(),
+                provider: "stub".to_owned(),
+                id: "mini".to_owned(),
+                default: true,
+            },
+        ];
+
+        // 1. Explicit request override always wins.
+        let rt = runtime_with_models(models.clone(), Some("smol"));
+        assert_eq!(
+            resolve_side_query_model(&rt, AgentDriverKind::Agy, Some("custom-model"), Some("mini"))
+                .as_deref(),
+            Some("custom-model")
+        );
+
+        // 2. Configured `side_query_model` wins over AGY default and tab model.
+        assert_eq!(
+            resolve_side_query_model(&rt, AgentDriverKind::Agy, None, Some("gemini-3-pro"))
+                .as_deref(),
+            Some("smol")
+        );
+
+        // 3. AGY with no override/config picks `gemini-helium-medium` alias when known.
+        let rt_default = runtime_with_models(models, None);
+        assert_eq!(
+            resolve_side_query_model(&rt_default, AgentDriverKind::Agy, None, Some("mini"))
+                .as_deref(),
+            Some("agy-fast")
+        );
+
+        // 4. AGY with empty model registry passes `gemini-helium-medium` directly.
+        let rt_empty = runtime_with_models(Vec::new(), None);
+        assert_eq!(
+            resolve_side_query_model(&rt_empty, AgentDriverKind::Agy, None, Some("gemini-3-pro"))
+                .as_deref(),
+            Some(DEFAULT_AGY_SIDE_QUERY_MODEL)
+        );
+
+        // 5. AGY when `gemini-helium-medium` is absent from router falls back cleanly to tab/default.
+        let rt_no_helium = runtime_with_models(
+            vec![hrn_kernel::ModelInfo {
+                alias: "smol".to_owned(),
+                provider: "stub".to_owned(),
+                id: "mini".to_owned(),
+                default: true,
+            }],
+            None,
+        );
+        assert_eq!(
+            resolve_side_query_model(&rt_no_helium, AgentDriverKind::Agy, None, Some("unknown"))
+                .as_deref(),
+            None
+        );
+        assert_eq!(
+            resolve_side_query_model(&rt_no_helium, AgentDriverKind::Agy, None, Some("mini"))
+                .as_deref(),
+            Some("smol")
+        );
+
+        // 6. Non-AGY tab keeps existing behavior.
+        assert_eq!(
+            resolve_side_query_model(&rt_default, AgentDriverKind::Claude, None, Some("mini"))
+                .as_deref(),
+            Some("smol")
+        );
     }
 }

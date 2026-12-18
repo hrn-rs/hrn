@@ -791,6 +791,39 @@ impl RelayEngine {
         }
     }
 
+    /// Update the body of a `pending` draft after running DLP redaction.
+    pub fn edit_draft(&self, draft_id: &str, new_answer: &str) -> Result<RelayDraft> {
+        let trimmed = new_answer.trim();
+        if trimmed.is_empty() {
+            return Err(HrnError::Config("draft answer must not be empty".to_owned()));
+        }
+        let existing = self
+            .store
+            .get_draft(draft_id)?
+            .ok_or_else(|| HrnError::Store(format!("unknown draft `{draft_id}`")))?;
+        if existing.status != DraftStatus::Pending {
+            return Err(HrnError::Config(format!(
+                "draft `{draft_id}` cannot be edited (status is `{}`)",
+                existing.status.as_str()
+            )));
+        }
+        let dlp = self.dlp.redact(trimmed, &[]);
+        let redacted = existing.redacted || dlp.redacted;
+        let changed = self.store.edit_draft(draft_id, &dlp.text, redacted)?;
+        if !changed {
+            return match self.store.get_draft(draft_id)? {
+                None => Err(HrnError::Store(format!("unknown draft `{draft_id}`"))),
+                Some(now) => Err(HrnError::Config(format!(
+                    "draft `{draft_id}` cannot be edited (status is `{}`)",
+                    now.status.as_str()
+                ))),
+            };
+        }
+        self.store
+            .get_draft(draft_id)?
+            .ok_or_else(|| HrnError::Store(format!("draft `{draft_id}` vanished after edit")))
+    }
+
     /// Reject a `pending` draft with an optional operator reason.
     pub fn reject_draft(&self, draft_id: &str, reason: Option<&str>) -> Result<RelayDraft> {
         let changed = self.store.reject_draft(draft_id, reason, now_unix_ms())?;

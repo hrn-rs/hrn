@@ -101,6 +101,11 @@ fn daemon_worktree_and_remote_subcommands_parse() {
     assert!(Cli::try_parse_from(["hrn", "relay", "status", "--json"]).is_ok());
     assert!(Cli::try_parse_from(["hrn", "relay", "drafts", "--all"]).is_ok());
     assert!(Cli::try_parse_from(["hrn", "relay", "approve", "drf_123"]).is_ok());
+    assert!(
+        Cli::try_parse_from(["hrn", "relay", "edit", "drf_123", "--answer", "updated", "--json"])
+            .is_ok()
+    );
+    assert!(Cli::try_parse_from(["hrn", "relay", "edit", "drf_123", "--stdin"]).is_ok());
     assert!(Cli::try_parse_from(["hrn", "relay", "reject", "drf_123", "--reason", "stale"]).is_ok());
     let run_cli = Cli::try_parse_from([
         "hrn",

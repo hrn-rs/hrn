@@ -1,4 +1,4 @@
-//! `hrn relay status|drafts|approve|reject|run [--once]` CLI handlers.
+//! `hrn relay status|drafts|approve|edit|reject|run [--once]` CLI handlers.
 
 use crate::cli::RelayCommand;
 use crate::sub_cmd::parse_loopback_url_addr;
@@ -9,6 +9,7 @@ use hrn_chat_relay::{
 };
 use hrn_edge_ipc::{IpcClient, SideQueryRequest, SideQueryResponse, TabDto, WorkspaceDto, generate_token};
 use hrn_kernel::{BoxFuture, CancelFlag, HrnError, Result};
+use std::io::Read as _;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -91,6 +92,12 @@ pub(crate) async fn run(
             }
             Ok(())
         }
+        RelayCommand::Edit {
+            id,
+            answer,
+            stdin,
+            json,
+        } => handle_edit(&engine, &id, answer, stdin, json),
         RelayCommand::Reject { id, reason, json } => {
             let draft = engine.reject_draft(&id, reason.as_deref())?;
             if json {
@@ -147,6 +154,36 @@ pub(crate) async fn run(
             Ok(())
         }
     }
+}
+
+fn handle_edit(
+    engine: &RelayEngine,
+    id: &str,
+    answer: Option<String>,
+    stdin: bool,
+    json: bool,
+) -> Result<()> {
+    let body = if stdin {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| HrnError::Io(format!("read draft answer from stdin: {e}")))?;
+        buf
+    } else {
+        answer.ok_or_else(|| {
+            HrnError::Config("`hrn relay edit` requires `--answer <TEXT>` or `--stdin`".to_owned())
+        })?
+    };
+    let draft = engine.edit_draft(id, &body)?;
+    if json {
+        out(&format!("{}\n", serde_json::to_string_pretty(&draft)?));
+    } else {
+        out(&format!(
+            "edited {} (thread `{}`, redacted={})\n",
+            draft.id, draft.thread_id, draft.redacted
+        ));
+    }
+    Ok(())
 }
 
 fn load_or_default_config(path: &Path, require_file: bool) -> Result<RelayFileConfig> {

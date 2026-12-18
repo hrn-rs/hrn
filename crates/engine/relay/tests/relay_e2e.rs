@@ -761,7 +761,43 @@ async fn assisted_mode_approve_reject_double_approve_cas_and_control_http_api() 
     let drafts: Vec<hrn_chat_relay::RelayDraft> = serde_json::from_slice(&list_resp.body).unwrap();
     assert_eq!(drafts.len(), 2);
 
-    // Approve d1 over HTTP -> 200 OK & posted once; second approve -> 400 (atomic CAS!).
+    // Edit d1 over HTTP with a secret inside the new text -> DLP redacts immediately before approve.
+    let edit_empty = http
+        .post_raw(
+            &format!("{base}/v1/relay/drafts/{d1}/edit"),
+            &[
+                ("Authorization".to_owned(), "Bearer ctrl-secret".to_owned()),
+                ("Content-Type".to_owned(), "application/json".to_owned()),
+            ],
+            bytes::Bytes::from_static(br#"{"answer":"   "}"#),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(edit_empty.status, http::StatusCode::BAD_REQUEST);
+
+    let edit1 = http
+        .post_raw(
+            &format!("{base}/v1/relay/drafts/{d1}/edit"),
+            &[
+                ("Authorization".to_owned(), "Bearer ctrl-secret".to_owned()),
+                ("Content-Type".to_owned(), "application/json".to_owned()),
+            ],
+            bytes::Bytes::from_static(
+                br#"{"answer":"Edited reply; leak sk-ant-api03-abcdefghijklmnopqrstuvwx1234567890"}"#,
+            ),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(edit1.status, http::StatusCode::OK);
+    let edited_d1: hrn_chat_relay::RelayDraft = serde_json::from_slice(&edit1.body).unwrap();
+    assert!(edited_d1.redacted);
+    assert!(!edited_d1.answer.contains("sk-ant-api03"));
+    assert!(edited_d1.answer.contains("Edited reply;"));
+    assert!(edited_d1.answer.contains("[REDACTED:ANTHROPIC_KEY]"));
+
+    // Approve d1 over HTTP -> 200 OK & posted once with edited+redacted body; second approve -> 400 (atomic CAS!).
     let app1 = http
         .post_raw(
             &format!("{base}/v1/relay/drafts/{d1}/approve"),
@@ -772,7 +808,10 @@ async fn assisted_mode_approve_reject_double_approve_cas_and_control_http_api() 
         .await
         .unwrap();
     assert_eq!(app1.status, http::StatusCode::OK);
-    assert_eq!(mock.posted_replies().len(), 1);
+    let posted = mock.posted_replies();
+    assert_eq!(posted.len(), 1);
+    assert!(posted[0].body.contains("Edited reply;"));
+    assert!(!posted[0].body.contains("sk-ant-api03"));
 
     let app1_again = http
         .post_raw(
@@ -786,7 +825,7 @@ async fn assisted_mode_approve_reject_double_approve_cas_and_control_http_api() 
     assert_eq!(app1_again.status, http::StatusCode::BAD_REQUEST);
     assert_eq!(mock.posted_replies().len(), 1, "double approve must never double-post");
 
-    // Reject d2 over HTTP -> 200 OK & status rejected, 0 extra posts.
+    // Reject d2 over HTTP -> 200 OK & status rejected, 0 extra posts; editing rejected fails 400.
     let rej2 = http
         .post_raw(
             &format!("{base}/v1/relay/drafts/{d2}/reject"),
@@ -804,6 +843,20 @@ async fn assisted_mode_approve_reject_double_approve_cas_and_control_http_api() 
     assert_eq!(d2_stored.status, DraftStatus::Rejected);
     assert_eq!(d2_stored.reject_reason.as_deref(), Some("outdated"));
     assert_eq!(mock.posted_replies().len(), 1);
+
+    let edit_rejected = http
+        .post_raw(
+            &format!("{base}/v1/relay/drafts/{d2}/edit"),
+            &[
+                ("Authorization".to_owned(), "Bearer ctrl-secret".to_owned()),
+                ("Content-Type".to_owned(), "application/json".to_owned()),
+            ],
+            bytes::Bytes::from_static(br#"{"answer":"too late"}"#),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(edit_rejected.status, http::StatusCode::BAD_REQUEST);
 
     handle.shutdown().await;
 }

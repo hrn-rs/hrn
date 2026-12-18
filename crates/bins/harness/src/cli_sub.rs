@@ -69,6 +69,20 @@ pub(crate) enum RelayCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Edit the response text of one pending draft (re-runs DLP redaction).
+    Edit {
+        /// Draft identifier (`drf_...`).
+        id: String,
+        /// Replacement draft answer text.
+        #[arg(long, conflicts_with = "stdin")]
+        answer: Option<String>,
+        /// Read replacement draft answer text from stdin.
+        #[arg(long, conflicts_with = "answer")]
+        stdin: bool,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Reject one pending draft without publishing.
     Reject {
         /// Draft identifier (`drf_...`).
