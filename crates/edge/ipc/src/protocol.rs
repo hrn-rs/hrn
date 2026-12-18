@@ -27,6 +27,8 @@ pub const CAP_TAB_EVENTS_SSE: &str = "tab_events_sse";
 /// Capability: `TabEvent::LlmCall` / `TabEvent::TurnDone` carry `context_window` whenever the
 /// backend reports one or the model family is known.
 pub const CAP_CONTEXT_WINDOW: &str = "context_window";
+/// Capability: read-only `POST /v1/tabs/{id}/side-query` endpoint is available.
+pub const CAP_SIDE_QUERY: &str = "side_query";
 
 /// Capability: `GET /v1/mux/events` resumes from `after_seq` / `Last-Event-ID` and announces a
 /// gap with an `event: resync` frame.
@@ -75,6 +77,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAP_REMOTE_RELAY_V2,
     CAP_UPDATE,
     CAP_ATTACHMENTS,
+    CAP_SIDE_QUERY,
 ];
 
 /// Owned copy of [`DAEMON_CAPABILITIES`] for wire payloads.

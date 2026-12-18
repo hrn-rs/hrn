@@ -268,6 +268,21 @@ impl IpcClient {
         body: Option<&Req>,
         timeout: Duration,
     ) -> Result<Resp> {
+        self.request_json_with_headers_and_timeout(method, path, body, &[], timeout)
+            .await
+    }
+
+    pub(crate) async fn request_json_with_headers_and_timeout<
+        Req: Serialize,
+        Resp: DeserializeOwned,
+    >(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Req>,
+        extra_headers: &[(&str, &str)],
+        timeout: Duration,
+    ) -> Result<Resp> {
         let bytes = match body {
             Some(payload) => Bytes::from(serde_json::to_vec(payload)?),
             None => Bytes::new(),
@@ -283,13 +298,19 @@ impl IpcClient {
         } else {
             (self.open_http1_sender().await?, false)
         };
-        let req = self.build_request(method.clone(), path, bytes.clone())?;
+        let req = self.build_request_with_headers(
+            method.clone(),
+            path,
+            bytes.clone(),
+            extra_headers,
+        )?;
         let resp = match tokio::time::timeout(timeout, sender.send_request(req)).await {
             Ok(Ok(r)) => r,
             Ok(Err(err)) if reused && (err.is_closed() || err.is_canceled()) => {
                 // Idle keep-alive socket was closed by the daemon before request transmission.
                 sender = self.open_http1_sender().await?;
-                let retry_req = self.build_request(method, path, bytes)?;
+                let retry_req =
+                    self.build_request_with_headers(method, path, bytes, extra_headers)?;
                 tokio::time::timeout(timeout, sender.send_request(retry_req))
                     .await
                     .map_err(|_| HrnError::Io("daemon HTTP request timed out".to_owned()))?
@@ -351,12 +372,25 @@ impl IpcClient {
         path: &str,
         body: Bytes,
     ) -> Result<Request<Full<Bytes>>> {
+        self.build_request_with_headers(method, path, body, &[])
+    }
+
+    fn build_request_with_headers(
+        &self,
+        method: Method,
+        path: &str,
+        body: Bytes,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<Request<Full<Bytes>>> {
         let host_header = self.addr.to_string();
         let mut builder = Request::builder()
             .method(method)
             .uri(path)
             .header(header::HOST, host_header)
             .header(header::AUTHORIZATION, format!("Bearer {}", self.token));
+        for &(name, value) in extra_headers {
+            builder = builder.header(name, value);
+        }
         if !body.is_empty() {
             builder = builder.header(header::CONTENT_TYPE, "application/json");
         }

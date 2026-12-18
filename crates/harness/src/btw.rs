@@ -34,8 +34,10 @@ impl ChunkSink for BtwDeltaSink {
 
 /// Ensure every assistant `tool_calls` entry is immediately followed by a matching `Role::Tool`
 /// result (synthesizing a placeholder for tools still running mid-turn) and drop any orphaned
-/// `Role::Tool` messages so side-thread `/btw` requests never fail provider validation.
-fn sanitize_btw_messages(messages: Vec<Msg>) -> Vec<Msg> {
+/// `Role::Tool` messages so side-thread `/btw` and `side-query` requests never fail provider
+/// validation.
+#[must_use]
+pub fn sanitize_btw_messages(messages: Vec<Msg>) -> Vec<Msg> {
     let mut out = Vec::with_capacity(messages.len());
     let mut iter = messages.into_iter().peekable();
     while let Some(msg) = iter.next() {
@@ -88,6 +90,28 @@ fn short_title(question: &str) -> String {
 }
 
 impl AgentRuntime {
+    /// Project `session_id`'s active DAG branch into provider-safe messages strictly read-only
+    /// (zero writes to `btw_topics`, session metadata, or DAG nodes).
+    ///
+    /// Returns `(session_model, sanitized_messages)` so `hrn-mux` `side-query` can answer
+    /// questions about native `hrn` sessions without touching session state or active turns.
+    ///
+    /// # Errors
+    /// Fails if `session_id` does not exist or the store cannot be read.
+    pub fn project_session_messages_readonly(
+        &self,
+        session_id: &str,
+    ) -> Result<(Option<String>, Vec<Msg>)> {
+        let meta = self
+            .store
+            .get_session(session_id)?
+            .ok_or_else(|| HrnError::Store(format!("unknown session `{session_id}`")))?;
+        let branch = self.load_head_branch(&meta)?;
+        let policy = self.policy_for(meta.model.as_deref());
+        let projected = project_branch(&branch, &policy);
+        Ok((meta.model, sanitize_btw_messages(projected.messages)))
+    }
+
     /// Load all persisted `/btw` topics for `session_id`, newest first.
     ///
     /// # Errors

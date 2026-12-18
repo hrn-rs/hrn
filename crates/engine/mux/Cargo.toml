@@ -9,7 +9,9 @@ repository.workspace = true
 
 [dependencies]
 base64.workspace = true
+getrandom.workspace = true
 hrn-agents.workspace = true
+hrn-edge-http.workspace = true
 hrn-edge-ipc.workspace = true
 hrn-edge-llm.workspace = true
 hrn-edge-proc.workspace = true

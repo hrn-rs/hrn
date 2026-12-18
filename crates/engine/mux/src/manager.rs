@@ -25,6 +25,9 @@ use crate::session_store::{
     record_matches_workspace, resolve_session_id, save_persisted_state, upsert_subdirector_history,
     validate_resume_id,
 };
+use crate::side_query::{
+    MAX_CONCURRENT_SIDE_QUERIES, TabSideSnapshot, execute_side_query,
+};
 use crate::structured::{
     PromptClaim, StructuredSpawnSpec, StructuredTabRuntime, default_transport_for_driver,
     format_event_for_virtual_pane, spawn_structured_session, structured_protocol_for_driver,
@@ -47,7 +50,8 @@ use hrn_edge_ipc::{
     MuxEventEnvelope, MuxEventLog, MuxEventsAttachment, MuxPtyAttachment, PaneSnapshotDto,
     PruneTabsResponse, PtyInputRequest, RestartTabFailure, RestartTabRequest, RestartTabsRequest,
     RestartTabsResponse, SavedWorkspaceDto, SendPromptRequest, SendPromptResponse,
-    StructuredProtocol, SubBatchRequest, SubResultDto, SubSpawnRequest, SubWaitRequest,
+    SideQueryRequest, SideQueryResponse, StructuredProtocol, SubBatchRequest, SubResultDto,
+    SubSpawnRequest, SubWaitRequest,
     SubagentPaneDto, SubagentStatus, SubagentTier, SwitchTransportRequest, TabApproveRequest,
     TabAskAnswerRequest, TabAttention, TabDto, TabEvent, TabEventEnvelope, TabEventsAttachment,
     TabRole, TabSessionActionRequest, TabStatus, TabTransport, WaitTabsRequest, WaitTabsResponse,
@@ -67,7 +71,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
-use tokio::sync::{Notify, broadcast, mpsc, oneshot};
+use tokio::sync::{Notify, Semaphore, broadcast, mpsc, oneshot};
 
 mod prompt_queue;
 use prompt_queue::{
@@ -223,6 +227,13 @@ impl TabBacking {
         match self {
             Self::Pty { pane, .. } => pane.size(),
             Self::ExternalAcp { pane, .. } | Self::Structured { pane, .. } => pane.size(),
+        }
+    }
+
+    fn screen_text(&self) -> String {
+        match self {
+            Self::Pty { pane, .. } => pane.screen_text(),
+            Self::ExternalAcp { pane, .. } | Self::Structured { pane, .. } => pane.screen_text(),
         }
     }
 
@@ -515,6 +526,7 @@ pub struct MuxManager {
     pty_event_txs: Mutex<HashMap<String, broadcast::Sender<TabEventEnvelope>>>,
     /// Running turn of each PTY tab, as read from its transcript.
     pty_running_turns: Mutex<HashMap<String, String>>,
+    side_query_sem: Arc<Semaphore>,
 }
 
 impl Drop for MuxManager {
@@ -583,6 +595,7 @@ impl MuxManager {
             prompt_drainer_started: AtomicBool::new(false),
             pty_event_txs: Mutex::new(HashMap::new()),
             pty_running_turns: Mutex::new(HashMap::new()),
+            side_query_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_SIDE_QUERIES)),
         }
     }
 
@@ -4145,6 +4158,47 @@ impl MuxManager {
         Ok(())
     }
 
+    fn capture_side_snapshot(&self, tab_id: &str) -> Result<TabSideSnapshot> {
+        let guard = lock_unpoisoned(&self.state);
+        let tab = guard
+            .tabs
+            .get(tab_id)
+            .ok_or_else(|| HrnError::Store(format!("unknown tab `{tab_id}`")))?;
+        let dto = tab.snapshot_dto();
+        let cwd = tab.cwd.clone();
+        let screen_text = tab.backing.screen_text();
+        let (workspace_name, git_branch) = dto
+            .workspace_id
+            .as_deref()
+            .and_then(|ws_id| guard.workspaces.get(ws_id))
+            .map_or((None, None), |ws| {
+                (Some(ws.dto.name.clone()), ws.dto.git_branch.clone())
+            });
+        Ok(TabSideSnapshot {
+            tab: dto,
+            cwd,
+            workspace_name,
+            git_branch,
+            screen_text,
+        })
+    }
+
+    fn side_query_inner(
+        self: &Arc<Self>,
+        tab_id: String,
+        req: SideQueryRequest,
+        caller_is_relay: bool,
+    ) -> BoxFuture<Result<SideQueryResponse>> {
+        let this = Arc::clone(self);
+        Box::pin(async move {
+            let snapshot = this.capture_side_snapshot(&tab_id)?;
+            let runtime = this.current_runtime();
+            let event_store = this.event_store.clone();
+            let sem = Arc::clone(&this.side_query_sem);
+            execute_side_query(snapshot, req, caller_is_relay, runtime, event_store, sem).await
+        })
+    }
+
     fn workspace_pane_snapshot_inner(
         &self,
         workspace_id: &str,
@@ -6217,6 +6271,46 @@ impl MuxBackend for MuxBackendHandle {
             .workspaces
             .get(workspace_id)
             .is_some_and(|w| ct_eq(w.ws_token.as_bytes(), token.as_bytes()))
+    }
+
+    fn verify_tab_workspace_token(&self, tab_id: &str, token: &str) -> bool {
+        let guard = lock_unpoisoned(&self.0.state);
+        let Some(tab) = guard.tabs.get(tab_id) else {
+            return false;
+        };
+        if tab.dto.effective_role() == TabRole::Director {
+            return false;
+        }
+        let Some(ws_id) = tab.dto.workspace_id.as_deref() else {
+            return false;
+        };
+        guard
+            .workspaces
+            .get(ws_id)
+            .is_some_and(|w| ct_eq(w.ws_token.as_bytes(), token.as_bytes()))
+    }
+
+    fn side_query(
+        &self,
+        tab_id: String,
+        req: SideQueryRequest,
+        caller_is_relay: bool,
+    ) -> BoxFuture<Result<SideQueryResponse>> {
+        self.0.side_query_inner(tab_id, req, caller_is_relay)
+    }
+
+    fn ws_side_query(
+        &self,
+        workspace_id: String,
+        tab_id: String,
+        req: SideQueryRequest,
+        caller_is_relay: bool,
+    ) -> BoxFuture<Result<SideQueryResponse>> {
+        let this = Arc::clone(&self.0);
+        Box::pin(async move {
+            this.ensure_tab_in_workspace(&workspace_id, &tab_id)?;
+            this.side_query_inner(tab_id, req, caller_is_relay).await
+        })
     }
 
     fn list_workspace_tabs(&self, workspace_id: String) -> BoxFuture<Result<Vec<TabDto>>> {

@@ -13,8 +13,8 @@ use crate::http_util::{
 };
 use crate::mux_protocol::MuxBackend;
 use crate::mux_server::{
-    extract_bearer_or_query, handle_hook_request, handle_mux_admin_request, handle_tab_sub_request,
-    handle_workspace_scoped_request,
+    extract_bearer_or_query, handle_hook_request, handle_mux_admin_request,
+    handle_tab_side_query_request, handle_tab_sub_request, handle_workspace_scoped_request,
 };
 use crate::protocol::{
     ApproveRequest, CreateSessionRequest, DaemonEvent, HealthResponse, OkResponse,
@@ -218,6 +218,16 @@ async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Resp
     if method == Method::POST && segs.get(..2) == Some(&["api", "hooks"]) {
         return match &state.mux {
             Some(mux) => handle_hook_request(mux, segs.as_slice(), req).await,
+            None => mux_disabled_response(),
+        };
+    }
+    if method == Method::POST
+        && matches!(segs.as_slice(), ["v1", "tabs", _, "side-query"])
+    {
+        return match &state.mux {
+            Some(mux) => {
+                handle_tab_side_query_request(mux, &state.token, segs.as_slice(), req).await
+            }
             None => mux_disabled_response(),
         };
     }

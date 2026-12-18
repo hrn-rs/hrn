@@ -59,12 +59,12 @@ pub use mux_protocol::{
     PromptMode, PruneTabsResponse, PtyInputRequest, PtyResizeRequest, PtyWsControl,
     QueuedPromptDto, RenameTabRequest, RenameWorkspaceRequest, RestartTabFailure,
     RestartTabRequest, RestartTabsRequest, RestartTabsResponse, RoleAgentConfigDto,
-    SavedWorkspaceDto, SendPromptRequest, SendPromptResponse, StructuredProtocol, SubBatchItem,
-    SubBatchRequest, SubResultDto, SubSpawnRequest, SubWaitRequest, SubagentPaneDto,
-    SubagentStatus, SubagentTier, SwitchTransportRequest, TabApproveRequest, TabAskAnswerRequest,
-    TabAttention, TabDto, TabEvent, TabEventEnvelope, TabEventsAttachment, TabRole,
-    TabSessionActionKind, TabSessionActionRequest, TabStatus, TabTransport, WaitTabsMode,
-    WaitTabsRequest, WaitTabsResponse, WorkspaceDto,
+    SavedWorkspaceDto, SendPromptRequest, SendPromptResponse, SideQueryRequest, SideQueryResponse,
+    StructuredProtocol, SubBatchItem, SubBatchRequest, SubResultDto, SubSpawnRequest,
+    SubWaitRequest, SubagentPaneDto, SubagentStatus, SubagentTier, SwitchTransportRequest,
+    TabApproveRequest, TabAskAnswerRequest, TabAttention, TabDto, TabEvent, TabEventEnvelope,
+    TabEventsAttachment, TabRole, TabSessionActionKind, TabSessionActionRequest, TabStatus,
+    TabTransport, WaitTabsMode, WaitTabsRequest, WaitTabsResponse, WorkspaceDto,
 };
 pub use mux_protocol::{
     AttachmentDto, IMAGE_MARKER_PREFIX, MAX_ARTIFACT_ID_LEN, MAX_ATTACHMENT_BYTES,
@@ -84,8 +84,8 @@ pub use protocol::{
 };
 pub use protocol::{
     CAP_ARTIFACTS, CAP_ATTACHMENTS, CAP_CONTEXT_WINDOW, CAP_FILE_DIFF, CAP_MUX_EVENTS_REPLAY,
-    CAP_PROMPT_QUEUE, CAP_PTY_JSONL_TRANSCRIPT, CAP_TAB_EVENTS_SSE, CAP_TOOL_DURATION,
-    CAP_TOOL_STATUS, CAP_TYPED_ERRORS, DAEMON_CAPABILITIES, daemon_capabilities,
+    CAP_PROMPT_QUEUE, CAP_PTY_JSONL_TRANSCRIPT, CAP_SIDE_QUERY, CAP_TAB_EVENTS_SSE,
+    CAP_TOOL_DURATION, CAP_TOOL_STATUS, CAP_TYPED_ERRORS, DAEMON_CAPABILITIES, daemon_capabilities,
 };
 pub use qr::{EcLevel, QrMatrix};
 pub use relay_ws::{
