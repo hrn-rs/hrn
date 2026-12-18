@@ -287,9 +287,10 @@ async fn exec_command(
     exec::run(&cfg, &database_location()?, args, discovered).await
 }
 
-/// Start the local daemon with frontend defaults (`out_enabled = false`).
+/// Start the local daemon with frontend defaults (`out_enabled = false`), allowing mux-only mode
+/// when no `config.toml` or `[roles].default` is configured.
 async fn daemon_command(overlays: &[PathBuf], listen: &str) -> Result {
-    let (mut cfg, _, merged, global, _) = wiring::load_config_with_discovery(overlays).await?;
+    let (mut cfg, _, merged, global, _) = wiring::load_config_for_daemon(overlays).await?;
     cfg.apply_output_default(&merged, false);
     daemon::run_daemon(
         &cfg,

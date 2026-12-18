@@ -1650,6 +1650,30 @@ impl MuxManager {
         Ok(dto)
     }
 
+    fn ensure_native_hrn_model_configured(
+        &self,
+        driver: AgentDriverKind,
+        requested_model: Option<&str>,
+    ) -> Result<()> {
+        if driver != AgentDriverKind::Hrn {
+            return Ok(());
+        }
+        let models = self.current_runtime().llm().models();
+        let has_default = models.iter().any(|m| m.default);
+        let has_requested = requested_model
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .is_some_and(|_| !models.is_empty());
+        if has_default || has_requested {
+            return Ok(());
+        }
+        Err(HrnError::Config(
+            "no native LLM provider configured (missing [roles].default in config.toml) · \
+             run `hrn login` to enable native `hrn` tabs, or open an `agy`/`claude`/`codex`/`shell` tab"
+                .to_owned(),
+        ))
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "validates workspace, enforces limits and session lease, spawns PTY, and registers tab"
@@ -1679,6 +1703,7 @@ impl MuxManager {
         };
         self.enforce_tab_limits(tab_role, ws_binding.as_ref())
             .await?;
+        self.ensure_native_hrn_model_configured(req.driver, req.model.as_deref())?;
 
         let base_url = self.base_url()?;
         let hook_token = generate_token()?;
@@ -10226,6 +10251,33 @@ Do you want to proceed?\n\
         assert_eq!(replayed[1].seq, 2);
         assert_eq!(replayed[1].generation, 2);
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mux_only_blocks_native_hrn_tab_but_allows_external_drivers() {
+        let (mgr, base) = make_test_manager("mux-only-hrn-guard", MuxConfigDto::default());
+        let err = mgr
+            .ensure_native_hrn_model_configured(AgentDriverKind::Hrn, None)
+            .expect_err("native hrn tab must fail without [roles].default");
+        assert!(
+            err.to_string().contains("missing [roles].default"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            mgr.ensure_native_hrn_model_configured(AgentDriverKind::Hrn, Some("custom"))
+                .is_err(),
+            "native hrn tab with explicit model must still fail when no models are configured"
+        );
+        for driver in [
+            AgentDriverKind::Agy,
+            AgentDriverKind::Claude,
+            AgentDriverKind::Codex,
+            AgentDriverKind::Shell,
+        ] {
+            mgr.ensure_native_hrn_model_configured(driver, None)
+                .unwrap_or_else(|e| panic!("{driver:?} must work in mux-only mode: {e}"));
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -254,6 +254,39 @@ pub(crate) async fn load_config_with_discovery(
     }
 }
 
+/// Load daemon configuration, allowing startup in mux-only mode when `config.toml` or
+/// `[roles].default` is absent. Malformed configs and invalid providers still fail loudly.
+pub(crate) async fn load_config_for_daemon(
+    overlays: &[PathBuf],
+) -> Result<(
+    Config,
+    crate::config_layers::LayerInput,
+    crate::config_layers::MergedConfig,
+    PathBuf,
+    Vec<Catalog>,
+)> {
+    match load_config_with_discovery(overlays).await {
+        Ok(loaded) => Ok(loaded),
+        Err(err) if is_missing_default_role_error(&err) => {
+            let cwd = std::env::current_dir()?;
+            let input = crate::layer_input(overlays, &cwd)?;
+            let global = crate::global_config_path()?;
+            let (cfg, merged) = Config::load_layered_mux_only(&input)?;
+            crate::term::err_line(
+                "note: starting hrn daemon in mux-only mode (no [roles].default configured); \
+                 agy/claude/codex/shell tabs are ready; run `hrn login` to enable native `hrn` tabs",
+            );
+            Ok((cfg, input, merged, global, Vec::new()))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn is_missing_default_role_error(err: &HrnError) -> bool {
+    let msg = err.to_string();
+    msg.contains("missing [roles] table with a `default` model alias")
+}
+
 /// Build a runtime from the registered modules, `task`, and all discovered/configured MCP tools.
 ///
 /// Returns `(runtime, mcp_manager, discovery_warnings)`. Offline MCP servers degrade gracefully

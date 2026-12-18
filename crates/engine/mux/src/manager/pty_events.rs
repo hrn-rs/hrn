@@ -113,11 +113,12 @@ impl MuxManager {
         Some(tx.subscribe())
     }
 
-    /// Drop live subscribers and the persisted tail cursor of a closed tab.
+    /// Drop live subscribers, persisted tail cursor, and `tab_events` rows of a closed tab.
     pub(super) fn forget_transcript_tab(&self, tab_id: &str) {
         lock_unpoisoned(&self.pty_event_txs).remove(tab_id);
         if let Some(store) = &self.event_store {
             store.delete_transcript_state(tab_id);
+            let _ = store.delete_tab(tab_id);
         }
     }
 
@@ -330,6 +331,17 @@ mod tests {
         ));
         let store = mgr.event_store.as_ref().expect("store");
         assert!(store.load_transcript_cursor("tab_5").is_none());
+        assert_eq!(
+            store.last_seq("tab_5"),
+            0,
+            "closing a tab must delete its tab_events rows"
+        );
+        assert_eq!(
+            store
+                .read_after("tab_5", 0, 100)
+                .expect("read after close"),
+            Vec::new()
+        );
         drop(handle);
         drop(mgr);
         let _ = std::fs::remove_dir_all(&base);

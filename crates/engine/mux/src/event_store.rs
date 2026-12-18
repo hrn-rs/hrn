@@ -349,8 +349,7 @@ impl TabEventStore {
         );
     }
 
-    /// Delete persisted events for `tab_id` (used when cleaning up closed ephemeral tabs if desired).
-    #[cfg(test)]
+    /// Delete persisted events for `tab_id` (on tab close).
     pub(crate) fn delete_tab(&self, tab_id: &str) -> Result<()> {
         let conn = lock_unpoisoned(&self.conn);
         conn.execute("DELETE FROM tab_events WHERE tab_id = ?1", params![tab_id])
@@ -358,6 +357,102 @@ impl TabEventStore {
         lock_unpoisoned(&self.seq_cache).remove(tab_id);
         Ok(())
     }
+}
+
+/// Summary of orphan `tab_events.sqlite` inspection or pruning performed by `hrn gc`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TabEventsGcReport {
+    /// Distinct orphan `tab_id`s without a row in `pty_transcript_cursors`.
+    pub orphan_tabs: usize,
+    /// Total orphan rows in `tab_events`.
+    pub orphan_rows: usize,
+    /// Total JSON payload bytes of orphan rows in `tab_events`.
+    pub orphan_bytes: u64,
+    /// Whether `PRAGMA wal_checkpoint(TRUNCATE)` executed.
+    pub checkpointed: bool,
+}
+
+/// Inspect (when `apply == false`, strictly read-only) or prune orphan `tab_events` rows whose
+/// `tab_id` no longer has a cursor in `pty_transcript_cursors`, then run
+/// `PRAGMA wal_checkpoint(TRUNCATE)` when `apply == true`.
+///
+/// # Errors
+/// Returns `HrnError::Store` if `tab_events.sqlite` cannot be opened or updated.
+pub fn gc_tab_events(data_dir: &Path, apply: bool) -> Result<TabEventsGcReport> {
+    let path = data_dir.join(TAB_EVENTS_FILENAME);
+    if !path.is_file() {
+        return Ok(TabEventsGcReport::default());
+    }
+    let flags = if apply {
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+    } else {
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+    };
+    let conn = Connection::open_with_flags(&path, flags)
+        .map_err(|e| HrnError::Store(format!("open `{}`: {e}", path.display())))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+
+    let has_table = |name: &str| -> bool {
+        conn.query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+            params![name],
+            |_| Ok(()),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some()
+    };
+    if !has_table("tab_events") || !has_table("pty_transcript_cursors") {
+        return Ok(TabEventsGcReport::default());
+    }
+
+    let (orphan_tabs, orphan_rows, orphan_bytes): (i64, i64, i64) = conn
+        .query_row(
+            "SELECT COUNT(DISTINCT tab_id), COUNT(*), COALESCE(SUM(LENGTH(payload_json)), 0)
+             FROM tab_events
+             WHERE tab_id NOT IN (SELECT tab_id FROM pty_transcript_cursors)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|e| HrnError::Store(format!("scan orphan tab_events: {e}")))?;
+
+    let mut report = TabEventsGcReport {
+        orphan_tabs: usize::try_from(orphan_tabs.max(0)).unwrap_or(0),
+        orphan_rows: usize::try_from(orphan_rows.max(0)).unwrap_or(0),
+        orphan_bytes: u64::try_from(orphan_bytes.max(0)).unwrap_or(0),
+        checkpointed: false,
+    };
+
+    if !apply {
+        return Ok(report);
+    }
+
+    if report.orphan_rows > 0 {
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| HrnError::Store(format!("begin tab_events gc tx: {e}")))?;
+        tx.execute(
+            "DELETE FROM tab_events
+             WHERE tab_id NOT IN (SELECT tab_id FROM pty_transcript_cursors)",
+            [],
+        )
+        .map_err(|e| HrnError::Store(format!("delete orphan tab_events: {e}")))?;
+        if has_table("pty_transcript_seen") {
+            let _ = tx.execute(
+                "DELETE FROM pty_transcript_seen
+                 WHERE tab_id NOT IN (SELECT tab_id FROM pty_transcript_cursors)",
+                [],
+            );
+        }
+        tx.commit()
+            .map_err(|e| HrnError::Store(format!("commit tab_events gc tx: {e}")))?;
+    }
+
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .map_err(|e| HrnError::Store(format!("checkpoint tab_events WAL: {e}")))?;
+    report.checkpointed = true;
+    Ok(report)
 }
 
 /// Persisted resume point for a PTY tab's JSONL transcript tail.
@@ -690,6 +785,92 @@ mod tests {
 
         reopened.delete_tab("tab_1").expect("delete");
         assert_eq!(reopened.last_seq("tab_1"), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_tab_events_dry_run_is_readonly_and_apply_prunes_orphans_with_checkpoint() {
+        let dir = std::env::temp_dir().join(format!(
+            "hrn-tab-gc-test-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Missing file -> zero report without creating tab_events.sqlite.
+        assert_eq!(
+            gc_tab_events(&dir, false).expect("dry-run missing"),
+            TabEventsGcReport::default()
+        );
+        assert!(!dir.join(TAB_EVENTS_FILENAME).exists());
+
+        let store = TabEventStore::open(&dir).expect("open");
+        // Live tab with persisted cursor.
+        let cursor = TranscriptCursor {
+            path: "/tmp/live.jsonl".to_owned(),
+            offset: 10,
+            generation: 1,
+            state_json: "{}".to_owned(),
+        };
+        store
+            .commit_transcript_batch(
+                "tab_live",
+                vec![TranscriptEntry {
+                    uuid: Some("u-live".to_owned()),
+                    events: vec![(
+                        Some("t1".to_owned()),
+                        TabEvent::TurnDone {
+                            turn_id: "t1".to_owned(),
+                            model: Some("gpt-5".to_owned()),
+                            text: "live".to_owned(),
+                            usage: None,
+                            context_window: None,
+                            context_used: None,
+                        },
+                    )],
+                }],
+                &cursor,
+            )
+            .expect("commit live");
+        // Orphan tab whose cursor was already deleted.
+        store
+            .append(
+                "tab_orphan",
+                EventMeta::default(),
+                TabEvent::TurnDone {
+                    turn_id: "t-orphan".to_owned(),
+                    model: None,
+                    text: "orphan payload".to_owned(),
+                    usage: None,
+                    context_window: None,
+                    context_used: None,
+                },
+            )
+            .expect("append orphan");
+        drop(store);
+
+        let dry = gc_tab_events(&dir, false).expect("dry-run");
+        assert_eq!(dry.orphan_tabs, 1);
+        assert_eq!(dry.orphan_rows, 1);
+        assert!(dry.orphan_bytes > 0);
+        assert!(!dry.checkpointed);
+
+        let reopened = TabEventStore::open(&dir).expect("reopen after dry-run");
+        assert_eq!(
+            reopened.last_seq("tab_orphan"),
+            1,
+            "dry-run must not delete orphan rows"
+        );
+        drop(reopened);
+
+        let applied = gc_tab_events(&dir, true).expect("apply");
+        assert_eq!(applied.orphan_tabs, 1);
+        assert_eq!(applied.orphan_rows, 1);
+        assert!(applied.checkpointed);
+
+        let reopened = TabEventStore::open(&dir).expect("reopen after apply");
+        assert_eq!(reopened.last_seq("tab_orphan"), 0);
+        assert_eq!(reopened.last_seq("tab_live"), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

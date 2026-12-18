@@ -425,6 +425,7 @@ impl Config {
         file: &mut ConfigFile,
         home: Option<&Path>,
         catalogs: Vec<Catalog>,
+        require_default_role: bool,
     ) -> Result<(LlmConfig, BTreeMap<String, PkceLoginConfig>)> {
         let mut llm = LlmConfig::default();
         let mut oauth_logins = BTreeMap::new();
@@ -488,7 +489,7 @@ impl Config {
             }
         }
         llm.absorb_all(catalogs);
-        if !llm.roles.contains_key("default") {
+        if require_default_role && !llm.roles.contains_key("default") {
             return Err(bad("missing [roles] table with a `default` model alias"));
         }
         validate_config(&llm)?;
@@ -497,15 +498,25 @@ impl Config {
 
     /// Lower a parsed [`ConfigFile`], merge `catalogs` (highest priority first) under it and validate.
     fn lower_file(
+        file: ConfigFile,
+        home: Option<&Path>,
+        catalogs: Vec<Catalog>,
+    ) -> Result<Self> {
+        Self::lower_file_with_options(file, home, catalogs, true)
+    }
+
+    fn lower_file_with_options(
         mut file: ConfigFile,
         home: Option<&Path>,
         catalogs: Vec<Catalog>,
+        require_default_role: bool,
     ) -> Result<Self> {
         let thinking = match file.thinking.as_deref() {
             None => ThinkingLevel::default(),
             Some(raw) => parse_thinking(raw, "thinking")?,
         };
-        let (llm, oauth_logins) = Self::lower_llm(&mut file, home, catalogs)?;
+        let (llm, oauth_logins) =
+            Self::lower_llm(&mut file, home, catalogs, require_default_role)?;
         let (approval_mode, approval_policy) = lower_tools_approval(
             &file.tools.approval_mode,
             file.tools.restricted_folders,
