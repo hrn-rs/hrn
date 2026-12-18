@@ -7,10 +7,14 @@
 /// One decoded SSE event frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SseEvent {
+    /// Optional `id:` field carried by this event frame.
+    pub id: Option<String>,
     /// Optional `event:` field.
     pub event: Option<String>,
     /// Joined `data:` lines.
     pub data: String,
+    /// Optional `retry:` reconnection delay hint in milliseconds.
+    pub retry_ms: Option<u64>,
 }
 
 /// Stateful incremental byte-to-SSE parser.
@@ -19,6 +23,9 @@ pub struct SseParser {
     buf: Vec<u8>,
     started: bool,
     event: Option<String>,
+    event_id: Option<String>,
+    last_event_id: Option<String>,
+    retry_ms: Option<u64>,
     data_lines: Vec<String>,
 }
 
@@ -71,13 +78,28 @@ impl SseParser {
         out
     }
 
+    /// Most recent non-null `id:` seen on this stream (WHATWG `EventSource` `lastEventId`).
+    #[must_use]
+    pub fn last_event_id(&self) -> Option<&str> {
+        self.last_event_id.as_deref()
+    }
+
+    /// Most recent server-supplied `retry:` interval in milliseconds, if any.
+    #[must_use]
+    pub const fn retry_ms(&self) -> Option<u64> {
+        self.retry_ms
+    }
+
     fn dispatch(&mut self, out: &mut Vec<SseEvent>) {
         if self.data_lines.is_empty() {
             self.event = None;
+            self.event_id = None;
         } else {
             out.push(SseEvent {
+                id: self.event_id.take().or_else(|| self.last_event_id.clone()),
                 event: self.event.take(),
                 data: std::mem::take(&mut self.data_lines).join("\n"),
+                retry_ms: self.retry_ms,
             });
         }
     }
@@ -95,6 +117,15 @@ impl SseParser {
         match field {
             "event" => self.event = Some(value.to_owned()),
             "data" => self.data_lines.push(value.to_owned()),
+            "id" if !value.contains('\0') => {
+                self.last_event_id = Some(value.to_owned());
+                self.event_id = Some(value.to_owned());
+            }
+            "retry" if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => {
+                if let Ok(ms) = value.parse::<u64>() {
+                    self.retry_ms = Some(ms);
+                }
+            }
             _ => {}
         }
     }
@@ -116,8 +147,10 @@ mod tests {
 
     fn ev(event: Option<&str>, data: &str) -> SseEvent {
         SseEvent {
+            id: None,
             event: event.map(str::to_owned),
             data: data.to_owned(),
+            retry_ms: None,
         }
     }
 
@@ -125,7 +158,7 @@ mod tests {
     fn parses_chunked_crlf_and_multiline_events() {
         let mut p = SseParser::default();
         let a = p.push(b"event: message_start\r\ndata: {\"a\":");
-        assert!(a.is_empty());
+        assert_eq!(a, []);
         let b = p.push(b"1}\r\n\r\ndata: line1\ndata: line2\n\n");
         assert_eq!(b.len(), 2);
         assert_eq!(b.first(), Some(&ev(Some("message_start"), "{\"a\":1}")));
@@ -187,5 +220,20 @@ mod tests {
     #[test]
     fn finish_flushes_unterminated_final_event() {
         assert_eq!(collect(&[b"data: [DONE]"]), vec![ev(None, "[DONE]")]);
+    }
+
+    #[test]
+    fn parses_event_ids_and_retry_hints_per_whatwg_spec() {
+        let mut p = SseParser::default();
+        let got = p.push(
+            b"id: evt-1\nretry: 2500\nevent: comment\ndata: hello\n\nid: bad\0null\ndata: next\n\n",
+        );
+        assert_eq!(got.len(), 2);
+        assert_eq!(got.first().and_then(|e| e.id.as_deref()), Some("evt-1"));
+        assert_eq!(got.first().and_then(|e| e.retry_ms), Some(2500));
+        // Null byte in `id:` is ignored per WHATWG spec, preserving previous last_event_id.
+        assert_eq!(got.get(1).and_then(|e| e.id.as_deref()), Some("evt-1"));
+        assert_eq!(p.last_event_id(), Some("evt-1"));
+        assert_eq!(p.retry_ms(), Some(2500));
     }
 }

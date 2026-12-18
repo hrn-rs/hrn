@@ -27,6 +27,8 @@ pub const CAP_TAB_EVENTS_SSE: &str = "tab_events_sse";
 /// Capability: `TabEvent::LlmCall` / `TabEvent::TurnDone` carry `context_window` whenever the
 /// backend reports one or the model family is known.
 pub const CAP_CONTEXT_WINDOW: &str = "context_window";
+/// Capability: read-only `POST /v1/tabs/{id}/side-query` endpoint is available.
+pub const CAP_SIDE_QUERY: &str = "side_query";
 
 /// Additive feature flags advertised by this daemon build on `/v1/health` and `run.json`.
 pub const DAEMON_CAPABILITIES: &[&str] = &[
@@ -37,6 +39,7 @@ pub const DAEMON_CAPABILITIES: &[&str] = &[
     CAP_ARTIFACTS,
     CAP_TAB_EVENTS_SSE,
     CAP_CONTEXT_WINDOW,
+    CAP_SIDE_QUERY,
 ];
 
 /// Owned copy of [`DAEMON_CAPABILITIES`] for wire payloads.

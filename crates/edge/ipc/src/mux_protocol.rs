@@ -1551,6 +1551,51 @@ pub struct SendPromptRequest {
     pub client_msg_id: Option<String>,
 }
 
+const fn default_side_query_read_only() -> bool {
+    true
+}
+
+/// Request body for `POST /v1/tabs/{id}/side-query` and `POST /v1/ws/{ws_id}/tabs/{id}/side-query`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SideQueryRequest {
+    /// Question or query evaluated against a read-only snapshot of the target tab.
+    pub prompt: String,
+    /// Optional bounded digest of the external chat or issue thread providing extra context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_digest: Option<String>,
+    /// Optional `SKILL.md` name discovered in the tab's workspace to load into the side-query prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<String>,
+    /// Enforce strict read-only execution (default `true`; forced `true` and rejected if `false` for
+    /// relay and workspace-scoped callers).
+    #[serde(default = "default_side_query_read_only")]
+    pub read_only: bool,
+    /// Optional cap on read-only local tool calls (`0` or omitted = pure completion with zero tools).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tool_calls: Option<usize>,
+    /// Optional provider or model alias override for the isolated side-runner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_override: Option<String>,
+}
+
+/// Response body returned by `POST /v1/tabs/{id}/side-query`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SideQueryResponse {
+    /// Concise answer produced by the isolated read-only side-runner (post-DLP redacted).
+    pub answer: String,
+    /// Compact read-only digest of the target tab context used to answer the query.
+    pub digest: String,
+    /// Resolved target tab identifier (`tab_0`, `tab_1`, ...).
+    pub target_tab: String,
+    /// Effective model or provider identifier that served the side-query.
+    pub provider: String,
+    /// Loaded `SKILL.md` identifier if a skill was applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_used: Option<String>,
+    /// `true` when any secret or sensitive pattern was redacted from the snapshot, digest, or answer.
+    pub redacted: bool,
+}
+
 /// Request body for `POST /v1/mux/panes/{pane_id}/input`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PtyInputRequest {
@@ -2100,6 +2145,39 @@ pub trait MuxBackend: Send + Sync + 'static {
     /// Verify an L2 workspace-scoped `HRN_WS_TOKEN` strictly bound to `workspace_id`.
     fn verify_workspace_token(&self, _workspace_id: &str, _token: &str) -> bool {
         false
+    }
+    /// Verify that `token` is a valid `HRN_WS_TOKEN` for the workspace owning `tab_id`.
+    /// Returns `false` for unknown tabs, Director `#0` (`workspace_id == None`), wrong workspaces,
+    /// or non-workspace tokens (preventing tab existence oracles).
+    fn verify_tab_workspace_token(&self, _tab_id: &str, _token: &str) -> bool {
+        false
+    }
+    /// Run a strictly read-only side-query against a non-mutating snapshot of `tab_id`.
+    fn side_query(
+        &self,
+        _tab_id: String,
+        _req: SideQueryRequest,
+        _caller_is_relay: bool,
+    ) -> BoxFuture<Result<SideQueryResponse>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Config(
+                "tab side-query is not supported by this backend".to_owned(),
+            ))
+        })
+    }
+    /// Run a strictly read-only side-query against a tab strictly belonging to `workspace_id`.
+    fn ws_side_query(
+        &self,
+        _workspace_id: String,
+        _tab_id: String,
+        _req: SideQueryRequest,
+        _caller_is_relay: bool,
+    ) -> BoxFuture<Result<SideQueryResponse>> {
+        Box::pin(async {
+            Err(hrn_kernel::HrnError::Auth(
+                "workspace-scoped side-query is not supported by this backend".to_owned(),
+            ))
+        })
     }
     /// List all tabs belonging strictly to `workspace_id`.
     fn list_workspace_tabs(&self, _workspace_id: String) -> BoxFuture<Result<Vec<TabDto>>> {

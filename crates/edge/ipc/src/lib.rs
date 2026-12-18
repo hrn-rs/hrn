@@ -50,8 +50,9 @@ pub use mux_protocol::{
     NotifySound, PaneSnapshotDto, PruneTabsResponse, PtyInputRequest, PtyResizeRequest,
     PtyWsControl, RenameTabRequest, RenameWorkspaceRequest, RestartTabFailure, RestartTabRequest,
     RestartTabsRequest, RestartTabsResponse, RoleAgentConfigDto, SavedWorkspaceDto,
-    SendPromptRequest, StructuredProtocol, SubBatchItem, SubBatchRequest, SubResultDto,
-    SubSpawnRequest, SubWaitRequest, SubagentPaneDto, SubagentStatus, SubagentTier,
+    SendPromptRequest, SideQueryRequest, SideQueryResponse, StructuredProtocol, SubBatchItem,
+    SubBatchRequest, SubResultDto, SubSpawnRequest, SubWaitRequest, SubagentPaneDto,
+    SubagentStatus, SubagentTier,
     SwitchTransportRequest, TabApproveRequest, TabAskAnswerRequest, TabAttention, TabDto, TabEvent,
     TabEventEnvelope, TabEventsAttachment, TabRole, TabSessionActionKind, TabSessionActionRequest,
     TabStatus, TabTransport, WaitTabsMode, WaitTabsRequest, WaitTabsResponse, WorkspaceDto,
@@ -68,8 +69,9 @@ pub use protocol::{
     SessionSummaryDto, StartTurnRequest, SteerRequest,
 };
 pub use protocol::{
-    CAP_ARTIFACTS, CAP_CONTEXT_WINDOW, CAP_FILE_DIFF, CAP_PTY_JSONL_TRANSCRIPT, CAP_TAB_EVENTS_SSE,
-    CAP_TOOL_DURATION, CAP_TOOL_STATUS, DAEMON_CAPABILITIES, daemon_capabilities,
+    CAP_ARTIFACTS, CAP_CONTEXT_WINDOW, CAP_FILE_DIFF, CAP_PTY_JSONL_TRANSCRIPT, CAP_SIDE_QUERY,
+    CAP_TAB_EVENTS_SSE, CAP_TOOL_DURATION, CAP_TOOL_STATUS, DAEMON_CAPABILITIES,
+    daemon_capabilities,
 };
 pub use qr::{QrMatrix, render_half_blocks, render_half_blocks_inverted};
 pub use relay_ws::{

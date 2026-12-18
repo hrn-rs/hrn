@@ -11,6 +11,7 @@ pub(crate) mod manager;
 pub(crate) mod notify;
 pub(crate) mod pty_transcript;
 pub(crate) mod session_store;
+pub(crate) mod side_query;
 pub(crate) mod structured;
 pub(crate) mod subagents;
 pub(crate) mod tool_bridge;

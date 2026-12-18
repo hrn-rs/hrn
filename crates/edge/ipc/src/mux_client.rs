@@ -7,9 +7,10 @@ use crate::mux_protocol::{
     AcpBridgeEvent, AcpBridgeRegister, AcpDaemonMessage, CreateTabRequest, CreateWorkspaceRequest,
     MAX_WAIT_TIMEOUT_SECS, MuxConfigDto, MuxEventEnvelope, PaneSnapshotDto, PruneTabsResponse,
     PtyInputRequest, PtyResizeRequest, PtyWsControl, RenameTabRequest, RenameWorkspaceRequest,
-    RestartTabRequest, RestartTabsRequest, RestartTabsResponse, SendPromptRequest, SubBatchRequest,
-    SubResultDto, SubSpawnRequest, SubWaitRequest, SubagentPaneDto, TabDto, TabEventEnvelope,
-    WaitTabsRequest, WaitTabsResponse, WorkspaceDto,
+    RestartTabRequest, RestartTabsRequest, RestartTabsResponse, SendPromptRequest,
+    SideQueryRequest, SideQueryResponse, SubBatchRequest, SubResultDto, SubSpawnRequest,
+    SubWaitRequest, SubagentPaneDto, TabDto, TabEventEnvelope, WaitTabsRequest, WaitTabsResponse,
+    WorkspaceDto,
 };
 use crate::mux_protocol::{TabArtifact, is_valid_artifact_id};
 use crate::protocol::OkResponse;
@@ -27,6 +28,7 @@ use tokio::net::TcpStream;
 
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RESTART_TIMEOUT: Duration = Duration::from_mins(1);
+const SIDE_QUERY_TIMEOUT: Duration = Duration::from_mins(2);
 const MAX_WS_HEAD_BYTES: usize = 32 * 1024;
 const WAIT_HTTP_GRACE_SECS: u64 = 15;
 const MAX_ARTIFACT_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
@@ -895,6 +897,58 @@ impl IpcClient {
             &format!("/v1/tabs/{tab_id}/sub/wait"),
             Some(req),
             timeout,
+        )
+        .await
+    }
+
+    /// Run a strictly read-only side-query against `tab_id` (`POST /v1/tabs/{tab_id}/side-query`).
+    pub async fn side_query(
+        &self,
+        tab_id: &str,
+        req: &SideQueryRequest,
+    ) -> Result<SideQueryResponse> {
+        self.request_json_with_timeout(
+            Method::POST,
+            &format!("/v1/tabs/{tab_id}/side-query"),
+            Some(req),
+            SIDE_QUERY_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Run a strictly read-only side-query as the chat relay sidecar, forcing `read_only = true`
+    /// and setting `X-Hrn-Relay: 1` (`POST /v1/tabs/{tab_id}/side-query`).
+    pub async fn side_query_as_relay(
+        &self,
+        tab_id: &str,
+        req: &SideQueryRequest,
+    ) -> Result<SideQueryResponse> {
+        let mut enforced = req.clone();
+        enforced.read_only = true;
+        self.request_json_with_headers_and_timeout(
+            Method::POST,
+            &format!("/v1/tabs/{tab_id}/side-query"),
+            Some(&enforced),
+            &[("x-hrn-relay", "1")],
+            SIDE_QUERY_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Run a strictly read-only workspace-scoped side-query (`POST /v1/ws/{ws_id}/tabs/{tab_id}/side-query`).
+    pub async fn ws_side_query(
+        &self,
+        workspace_id: &str,
+        tab_id: &str,
+        req: &SideQueryRequest,
+    ) -> Result<SideQueryResponse> {
+        let mut enforced = req.clone();
+        enforced.read_only = true;
+        self.request_json_with_timeout(
+            Method::POST,
+            &format!("/v1/ws/{workspace_id}/tabs/{tab_id}/side-query"),
+            Some(&enforced),
+            SIDE_QUERY_TIMEOUT,
         )
         .await
     }

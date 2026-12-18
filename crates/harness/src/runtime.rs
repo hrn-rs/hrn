@@ -347,8 +347,24 @@ impl AgentRuntime {
     }
 
     /// Workspace filesystem port backing scope and approval canonicalization.
-    pub(crate) fn fs(&self) -> &Arc<dyn WorkspaceFs> {
+    #[must_use]
+    pub fn fs(&self) -> &Arc<dyn WorkspaceFs> {
         &self.fs
+    }
+
+    /// Clone this runtime backed by an isolated [`SessionStore`] (e.g. in-memory ephemeral store
+    /// for zero-persistence `side-query` runs).
+    #[must_use]
+    pub fn with_store(&self, store: Arc<dyn SessionStore>) -> Self {
+        let grants = Arc::new(GrantCache::with_store(
+            Arc::clone(&store),
+            Arc::clone(&self.clock),
+        ));
+        Self {
+            store,
+            grants,
+            ..self.clone()
+        }
     }
 
     /// Underlying LLM provider backing this runtime (reused for one-shot commit generation).

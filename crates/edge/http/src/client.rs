@@ -116,7 +116,7 @@ pub enum StreamReply {
 pub struct SseStream {
     headers: HeaderMap,
     body: Incoming,
-    parser: SseParser,
+    parser: Box<SseParser>,
     pending: VecDeque<SseEvent>,
     eof: bool,
     idle: Duration,
@@ -135,6 +135,18 @@ impl SseStream {
     #[must_use]
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.get(name)?.to_str().ok()
+    }
+
+    /// Most recent `id:` observed on this SSE stream (`Last-Event-ID`).
+    #[must_use]
+    pub fn last_event_id(&self) -> Option<&str> {
+        self.parser.last_event_id()
+    }
+
+    /// Most recent `retry:` hint in milliseconds observed on this SSE stream.
+    #[must_use]
+    pub const fn retry_ms(&self) -> Option<u64> {
+        self.parser.retry_ms()
     }
 
     /// Configured per-event idle timeout for this stream.
@@ -307,6 +319,47 @@ impl HttpClient {
         .map_err(|_| transport_err("HTTP request timed out".to_owned()))?
     }
 
+    /// Perform an HTTP `GET` and return a streaming [`SseStream`]; a non-2xx reply becomes
+    /// [`HttpResponse::status_error`].
+    pub async fn get_sse(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        timeout: Duration,
+    ) -> Result<SseStream> {
+        match self.get_stream(url, headers, timeout).await? {
+            StreamReply::Stream(stream) => Ok(stream),
+            StreamReply::Failed(reply) => Err(reply.status_error()),
+        }
+    }
+
+    /// Like [`Self::get_sse`], returning non-2xx replies buffered in [`StreamReply::Failed`].
+    pub async fn get_stream(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        timeout: Duration,
+    ) -> Result<StreamReply> {
+        let resp = self
+            .send_raw(Method::GET, url, headers, Bytes::new(), timeout, false)
+            .await?;
+        if !resp.status().is_success() {
+            let buffered = collect_response(resp, 64 * 1024, Duration::from_secs(10)).await?;
+            return Ok(StreamReply::Failed(buffered));
+        }
+        let headers = resp.headers().clone();
+        Ok(StreamReply::Stream(SseStream {
+            headers,
+            body: resp.into_body(),
+            parser: Box::new(SseParser::default()),
+            pending: VecDeque::new(),
+            eof: false,
+            idle: timeout,
+            started_at: tokio::time::Instant::now(),
+            total_timeout: default_sse_total_timeout(timeout),
+        }))
+    }
+
     /// Perform an HTTP `POST` and return a streaming [`SseStream`]; a non-2xx reply becomes
     /// [`HttpResponse::status_error`].
     ///
@@ -345,7 +398,7 @@ impl HttpClient {
         Ok(StreamReply::Stream(SseStream {
             headers,
             body: resp.into_body(),
-            parser: SseParser::default(),
+            parser: Box::new(SseParser::default()),
             pending: VecDeque::new(),
             eof: false,
             idle: timeout,

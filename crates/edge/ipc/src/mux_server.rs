@@ -12,8 +12,9 @@ use crate::mux_protocol::{
     AcpBridgeEvent, AcpBridgeRegister, AcpDaemonMessage, CreateTabRequest, CreateWorkspaceRequest,
     HookIngestBody, MuxBackend, MuxConfigDto, MuxPtyAttachment, PtyInputRequest, PtyResizeRequest,
     PtyWsControl, RenameTabRequest, RenameWorkspaceRequest, RestartTabRequest, RestartTabsRequest,
-    SendPromptRequest, SubBatchRequest, SubSpawnRequest, SubWaitRequest, SwitchTransportRequest,
-    TabApproveRequest, TabAskAnswerRequest, TabSessionActionRequest, WaitTabsRequest,
+    SendPromptRequest, SideQueryRequest, SubBatchRequest, SubSpawnRequest, SubWaitRequest,
+    SwitchTransportRequest, TabApproveRequest, TabAskAnswerRequest, TabSessionActionRequest,
+    WaitTabsRequest,
 };
 use crate::protocol::OkResponse;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -67,6 +68,87 @@ pub(crate) async fn handle_hook_request(
     match mux.ingest_hook(tab_id, sub_id, body).await {
         Ok(()) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &OkResponse { ok: true }),
         Err(err) => err_to_response(LOOPBACK_PROFILE, &err),
+    }
+}
+
+fn is_relay_caller(req: &Request<Incoming>) -> bool {
+    let relay_hdr = req
+        .headers()
+        .get("x-hrn-relay")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            let trimmed = v.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        });
+    let caller_hdr = req
+        .headers()
+        .get("x-hrn-caller")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("relay"));
+    relay_hdr || caller_hdr
+}
+
+fn side_query_err_response(err: &hrn_kernel::HrnError) -> Response<RespBody> {
+    let msg = err.to_string();
+    if msg.contains("busy:") || msg.contains("too many concurrent side-queries") {
+        json_error(LOOPBACK_PROFILE, StatusCode::TOO_MANY_REQUESTS, &msg)
+    } else if matches!(err, hrn_kernel::HrnError::Auth(_)) {
+        json_error(LOOPBACK_PROFILE, StatusCode::FORBIDDEN, &msg)
+    } else {
+        err_to_response(LOOPBACK_PROFILE, err)
+    }
+}
+
+/// Handle `POST /v1/tabs/{tab_id}/side-query` authenticated by either the daemon admin token
+/// (`HRN_HUB_ADMIN`) or the target tab's owning workspace `HRN_WS_TOKEN`.
+///
+/// Rejects missing bearer tokens with `401`, and rejects wrong-workspace tokens, `HRN_TAB_TOKEN`,
+/// hook tokens, or unknown tabs (for non-admin tokens) uniformly with `403 Forbidden` to prevent
+/// cross-workspace tab-existence oracles.
+pub(crate) async fn handle_tab_side_query_request(
+    mux: &Arc<dyn MuxBackend>,
+    admin_token: &str,
+    segs: &[&str],
+    req: Request<Incoming>,
+) -> Response<RespBody> {
+    let Some(&tab_id) = segs.get(2) else {
+        return json_error(LOOPBACK_PROFILE, StatusCode::NOT_FOUND, "missing tab id");
+    };
+    let Some(token) = extract_bearer(req.headers().get(header::AUTHORIZATION)) else {
+        return json_error(
+            LOOPBACK_PROFILE,
+            StatusCode::UNAUTHORIZED,
+            "missing side-query bearer token",
+        );
+    };
+    let is_admin = ct_eq(token.as_bytes(), admin_token.as_bytes());
+    let is_ws = !is_admin && mux.verify_tab_workspace_token(tab_id, token);
+    if !is_admin && !is_ws {
+        return json_error(
+            LOOPBACK_PROFILE,
+            StatusCode::FORBIDDEN,
+            "bearer token is not authorized for side-query on this tab",
+        );
+    }
+    let caller_is_relay = is_relay_caller(&req);
+    let mut body = match read_json::<SideQueryRequest>(req, LOOPBACK_PROFILE).await {
+        Ok(b) => b,
+        Err(resp) => return *resp,
+    };
+    if !body.read_only {
+        return json_error(
+            LOOPBACK_PROFILE,
+            StatusCode::FORBIDDEN,
+            "side-query is strictly read-only; read_only=false is forbidden",
+        );
+    }
+    body.read_only = true;
+    match mux
+        .side_query(tab_id.to_owned(), body, caller_is_relay || is_ws)
+        .await
+    {
+        Ok(resp) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &resp),
+        Err(err) => side_query_err_response(&err),
     }
 }
 
@@ -250,6 +332,9 @@ async fn route_workspace_scoped(
                 Err(resp) => *resp,
             }
         }
+        (&Method::POST, ["v1", "ws", _, "tabs", tid, "side-query"]) => {
+            handle_ws_side_query(mux, ws_id, tid, req).await
+        }
         (&Method::POST, ["v1", "ws", _, "tabs", tid, "prompt"]) => {
             match read_json::<SendPromptRequest>(req, LOOPBACK_PROFILE).await {
                 Ok(body) => match mux
@@ -317,6 +402,34 @@ async fn route_workspace_scoped(
             StatusCode::NOT_FOUND,
             "unknown workspace-scoped mux route",
         ),
+    }
+}
+
+async fn handle_ws_side_query(
+    mux: &Arc<dyn MuxBackend>,
+    ws_id: &str,
+    tid: &str,
+    req: Request<Incoming>,
+) -> Response<RespBody> {
+    match read_json::<SideQueryRequest>(req, LOOPBACK_PROFILE).await {
+        Ok(mut body) => {
+            if !body.read_only {
+                return json_error(
+                    LOOPBACK_PROFILE,
+                    StatusCode::FORBIDDEN,
+                    "side-query is strictly read-only; read_only=false is forbidden",
+                );
+            }
+            body.read_only = true;
+            match mux
+                .ws_side_query(ws_id.to_owned(), tid.to_owned(), body, true)
+                .await
+            {
+                Ok(resp) => json_ok(LOOPBACK_PROFILE, StatusCode::OK, &resp),
+                Err(err) => side_query_err_response(&err),
+            }
+        }
+        Err(resp) => *resp,
     }
 }
 
