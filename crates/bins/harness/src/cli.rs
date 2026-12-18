@@ -8,9 +8,10 @@ use std::path::PathBuf;
 mod cli_sub;
 pub(crate) use cli_sub::{
     CommitArgs, CompletionShell, DryBalanceArgs, ExportArgs, ExportFormat, GcArgs, GitArgs,
-    ImportArgs, ImportSourceArg, McpCommand, MuxCommand, MuxConfigArgs, MuxDirectorArgs,
-    MuxNewArgs, MuxRestartArgs, MuxSubdirectorArgs, MuxWorkspaceCommand, RemoteCommand, SubCommand,
-    SubSpawnArgs, UpdateArgs, UsageCommand, WorktreeCommand,
+    ImportArgs, ImportSourceArg, McpCommand, MuxAskArgs, MuxCommand, MuxConfigArgs,
+    MuxDirectorArgs, MuxNewArgs, MuxRestartArgs, MuxSubdirectorArgs, MuxWorkspaceCommand,
+    RelayCommand, RemoteCommand, SubCommand, SubSpawnArgs, UpdateArgs, UsageCommand,
+    WorktreeCommand,
 };
 #[cfg(feature = "collab")]
 pub(crate) use cli_sub::{JoinArgs, ShareArgs};
@@ -196,6 +197,14 @@ Examples:
     Worktree {
         #[command(subcommand)]
         command: WorktreeCommand,
+    },
+    /// Run or manage the external chat/tracker sidecar relay (`~/.harness/relay.toml`).
+    Relay {
+        /// Path to `relay.toml` (defaults to `~/.harness/relay.toml`).
+        #[arg(long = "relay-config", global = true, value_name = "PATH")]
+        relay_config: Option<PathBuf>,
+        #[command(subcommand)]
+        command: RelayCommand,
     },
     /// Manage SSH-tunneled remote `hrn` daemons and pinned host keys.
     Remote {

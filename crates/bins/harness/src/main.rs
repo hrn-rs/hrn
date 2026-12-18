@@ -35,6 +35,7 @@ mod mux;
 mod paths;
 mod probe;
 mod promptstats;
+mod relay_cmd;
 mod remote;
 mod remote_web;
 mod resume;
@@ -72,8 +73,8 @@ use hrn_edge_tools::StdWorkspaceFs;
 use hrn_kernel::{Result, WorkspaceFs};
 use main_dispatch::{
     commit_command, config_subcommand, dispatch_remote, dry_balance_command, gc_command,
-    git_command, mcp_command, models_command, sessions_command, stats_command, update_command,
-    worktree_command,
+    git_command, mcp_command, models_command, promptstats_command, relay_command, sessions_command,
+    stats_command, update_command, worktree_command,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -408,13 +409,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         Command::Doctor => doctor::run(&cli.config).await?,
         Command::Config { command } => config_subcommand(&cli.config, command.as_ref()).await?,
         Command::Mcp { command } => mcp_command(&cli.config, command).await?,
-        Command::PromptStats { cwd, fixture } => {
-            let dir = cwd
-                .clone()
-                .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-            let input = layer_input(&cli.config, &dir)?;
-            promptstats::command(&input, cwd, fixture)?;
-        }
+        Command::PromptStats { cwd, fixture } => promptstats_command(&cli.config, cwd, fixture)?,
         Command::External(args) => return external::run(args).await,
         Command::Daemon { listen } => Box::pin(daemon_command(&cli.config, &listen)).await?,
         Command::Attach { target } => {
@@ -425,6 +420,10 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         #[cfg(feature = "collab")]
         Command::Join(args) => dispatch_join(&cli.config, &args).await?,
         Command::Worktree { command } => worktree_command(command).await?,
+        Command::Relay {
+            relay_config,
+            command,
+        } => relay_command(relay_config, command).await?,
         Command::Remote { command } => dispatch_remote(&cli.config, command).await?,
         Command::Commit(args) => return commit_command(&cli.config, &args).await,
         Command::Git(args) => return git_command(&cli.config, &args),

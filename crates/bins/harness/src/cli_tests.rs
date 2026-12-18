@@ -65,6 +65,59 @@ fn daemon_worktree_and_remote_subcommands_parse() {
     assert!(Cli::try_parse_from(["hrn", "remote", "setup", "dev@box:2222"]).is_ok());
     assert!(Cli::try_parse_from(["hrn", "remote", "doctor", "dev@box"]).is_ok());
     assert!(Cli::try_parse_from(["hrn", "remote", "forget", "box"]).is_ok());
+
+    // `hrn mux ask` and `hrn relay` commands.
+    let ask_cli = Cli::try_parse_from([
+        "hrn",
+        "mux",
+        "ask",
+        "tab_2",
+        "What is the migration status?",
+        "--skill",
+        "db-review",
+        "--digest",
+        "thread summary",
+        "--max-tool-calls",
+        "2",
+        "--provider",
+        "fast",
+        "--json",
+    ])
+    .expect("mux ask");
+    let Some(Command::Mux {
+        command: Some(MuxCommand::Ask(ask)),
+    }) = ask_cli.command
+    else {
+        unreachable!("mux ask command");
+    };
+    assert_eq!(ask.tab, "tab_2");
+    assert_eq!(ask.question, "What is the migration status?");
+    assert_eq!(ask.skill.as_deref(), Some("db-review"));
+    assert_eq!(ask.digest.as_deref(), Some("thread summary"));
+    assert_eq!(ask.max_tool_calls, Some(2));
+    assert_eq!(ask.provider.as_deref(), Some("fast"));
+    assert!(ask.json);
+
+    assert!(Cli::try_parse_from(["hrn", "relay", "status", "--json"]).is_ok());
+    assert!(Cli::try_parse_from(["hrn", "relay", "drafts", "--all"]).is_ok());
+    assert!(Cli::try_parse_from(["hrn", "relay", "approve", "drf_123"]).is_ok());
+    assert!(Cli::try_parse_from(["hrn", "relay", "reject", "drf_123", "--reason", "stale"]).is_ok());
+    let run_cli = Cli::try_parse_from([
+        "hrn",
+        "relay",
+        "run",
+        "--once",
+        "--relay-config",
+        "/tmp/relay.toml",
+    ])
+    .expect("relay run --once");
+    assert!(matches!(
+        run_cli.command,
+        Some(Command::Relay {
+            command: RelayCommand::Run { once: true, .. },
+            ..
+        })
+    ));
 }
 
 #[test]

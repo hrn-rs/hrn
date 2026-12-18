@@ -1139,6 +1139,7 @@ dependencies = [
  "crossterm",
  "flate2",
  "hrn-agents",
+ "hrn-chat-relay",
  "hrn-edge-http",
  "hrn-edge-ipc",
  "hrn-edge-llm",
@@ -1203,6 +1204,30 @@ dependencies = [
  "tree-sitter-python",
  "tree-sitter-rust",
  "tree-sitter-typescript",
+]
+
+[[package]]
+name = "hrn-chat-relay"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "getrandom 0.2.17",
+ "grep-matcher",
+ "grep-regex",
+ "hrn-edge-http",
+ "hrn-edge-ipc",
+ "hrn-edge-rt",
+ "hrn-kernel",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "percent-encoding",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
 ]
 
 [[package]]
@@ -1495,7 +1520,9 @@ name = "hrn-mux"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "getrandom 0.2.17",
  "hrn-agents",
+ "hrn-edge-http",
  "hrn-edge-ipc",
  "hrn-edge-llm",
  "hrn-edge-proc",

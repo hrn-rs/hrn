@@ -1,14 +1,14 @@
 //! Command handlers split out of `main.rs` to keep every file well under the line cap.
 
 use crate::cli::{
-    CommitArgs, ConfigCommand, DryBalanceArgs, GcArgs, GitArgs, McpCommand, RemoteCommand,
-    SessionsCommand, UpdateArgs, WorktreeCommand,
+    CommitArgs, ConfigCommand, DryBalanceArgs, GcArgs, GitArgs, McpCommand, RelayCommand,
+    RemoteCommand, SessionsCommand, UpdateArgs, WorktreeCommand,
 };
 use crate::{
     active_agent_dir, app_data_dir, auth_location, commands, commit, config_cmd, database_location,
     dry_balance, export, gc, git_cmd, global_config_path, host_key_location, import_cmd,
-    layer_input, load_config, mcp, models, remote, remote_hosts_location, run_file_location, stats,
-    stats_names, update, wiring, worktree,
+    layer_input, load_config, mcp, models, promptstats, relay_cmd, remote, remote_hosts_location,
+    run_file_location, stats, stats_names, update, wiring, worktree,
 };
 use hrn_edge_tools::StdWorkspaceFs;
 use hrn_kernel::{Result, WorkspaceFs as _};
@@ -101,6 +101,31 @@ pub(crate) async fn worktree_command(command: WorktreeCommand) -> Result {
         WorktreeCommand::List => worktree::list(&cwd).await,
         WorktreeCommand::Rm { target, force } => worktree::remove(&cwd, &target, force).await,
     }
+}
+
+pub(crate) fn promptstats_command(
+    overlays: &[PathBuf],
+    cwd: Option<PathBuf>,
+    fixture: bool,
+) -> Result {
+    let dir = cwd
+        .clone()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    let input = layer_input(overlays, &dir)?;
+    promptstats::command(&input, cwd, fixture)
+}
+
+pub(crate) async fn relay_command(
+    relay_config: Option<PathBuf>,
+    command: RelayCommand,
+) -> Result {
+    let cfg_path = match relay_config {
+        Some(p) => p,
+        None => active_agent_dir()?.join("relay.toml"),
+    };
+    let default_db = app_data_dir()?.join("relay.db");
+    let run_file = run_file_location()?;
+    relay_cmd::run(command, &cfg_path, &default_db, &run_file).await
 }
 
 pub(crate) async fn dispatch_remote(overlays: &[PathBuf], command: RemoteCommand) -> Result {

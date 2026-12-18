@@ -43,6 +43,54 @@ pub(crate) enum WorktreeCommand {
     },
 }
 
+/// `hrn relay <command>`: chat/issue-tracker sidecar relay over read-only daemon `side-query`.
+#[derive(Debug, Subcommand)]
+pub(crate) enum RelayCommand {
+    /// Show configured relay sources, SSE cursors, route counts, and pending drafts.
+    Status {
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List pending (or all) `assisted`-mode drafts from the SQLite outbox.
+    Drafts {
+        /// Include already approved, rejected, and failed drafts.
+        #[arg(long)]
+        all: bool,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Approve and publish one pending draft (atomic CAS + DLP re-check + `post_reply`).
+    Approve {
+        /// Draft identifier (`drf_...`).
+        id: String,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reject one pending draft without publishing.
+    Reject {
+        /// Draft identifier (`drf_...`).
+        id: String,
+        /// Optional rejection reason recorded in SQLite.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run the chat relay sidecar (`--once` drains currently queued events and exits).
+    Run {
+        /// Process available events once and exit instead of holding SSE streams open.
+        #[arg(long)]
+        once: bool,
+        /// Output machine-readable JSON (used with `--once`).
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 /// `hrn remote <command>`.
 #[derive(Debug, Subcommand)]
 pub(crate) enum RemoteCommand {
@@ -329,6 +377,8 @@ pub(crate) enum MuxCommand {
         #[arg(long)]
         ansi: bool,
     },
+    /// Run a strictly read-only side-query against a tab's live snapshot without interrupting it.
+    Ask(Box<MuxAskArgs>),
     /// Close a tab and terminate its entire `ProcessJob` tree.
     Close {
         /// Tab index, id, `conductor`, or unique prefix.
@@ -352,6 +402,30 @@ pub(crate) enum MuxCommand {
     Config(Box<MuxConfigArgs>),
     /// Gracefully shut down the local `hrn` daemon and all active tabs.
     Stop,
+}
+
+/// Arguments of `hrn mux ask <tab> "<question>"`.
+#[derive(Debug, Default, Args)]
+pub(crate) struct MuxAskArgs {
+    /// Target tab selector (`0`, `#0`, `director`, `1`, `tab_1`, or title).
+    pub(crate) tab: String,
+    /// Question to ask against the tab's read-only snapshot.
+    pub(crate) question: String,
+    /// Optional `SKILL.md` name discovered in the tab's workspace to load into the query.
+    #[arg(long, value_name = "NAME")]
+    pub(crate) skill: Option<String>,
+    /// Optional thread digest providing external context.
+    #[arg(long, value_name = "TEXT")]
+    pub(crate) digest: Option<String>,
+    /// Optional cap on local read-only tool calls (default: `0` = pure completion, no tools).
+    #[arg(long, value_name = "N")]
+    pub(crate) max_tool_calls: Option<usize>,
+    /// Optional provider or model alias override for the isolated side-runner.
+    #[arg(long, value_name = "PROVIDER")]
+    pub(crate) provider: Option<String>,
+    /// Output machine-readable JSON (`SideQueryResponse`).
+    #[arg(long)]
+    pub(crate) json: bool,
 }
 
 /// Arguments of `hrn mux new`.
