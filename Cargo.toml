@@ -17,6 +17,7 @@ members = [
     "crates/edge/tools",
     "crates/engine/agents",
     "crates/engine/mux",
+    "crates/engine/relay",
     "crates/front/tui",
     "crates/modules/ast",
     "crates/modules/browser",
@@ -114,6 +115,7 @@ hrn-edge-store = { path = "crates/edge/store" }
 hrn-edge-tools = { path = "crates/edge/tools" }
 hrn-agents = { path = "crates/engine/agents" }
 hrn-mux = { path = "crates/engine/mux" }
+hrn-chat-relay = { path = "crates/engine/relay" }
 hrn-harness = { path = "crates/harness" }
 hrn-tui = { path = "crates/front/tui" }
 hrn-mod-ast = { path = "crates/modules/ast" }

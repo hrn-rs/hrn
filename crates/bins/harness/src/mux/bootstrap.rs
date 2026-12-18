@@ -1,8 +1,8 @@
 //! Detached daemon auto-bootstrap, admin scope enforcement, and `hrn mux` CLI commands.
 
 use crate::cli::{
-    MuxCommand, MuxConfigArgs, MuxDirectorArgs, MuxNewArgs, MuxRestartArgs, MuxSubdirectorArgs,
-    MuxWorkspaceCommand,
+    MuxAskArgs, MuxCommand, MuxConfigArgs, MuxDirectorArgs, MuxNewArgs, MuxRestartArgs,
+    MuxSubdirectorArgs, MuxWorkspaceCommand,
 };
 use crate::sub_cmd::{is_leaf_subagent_env, parse_loopback_url_addr};
 use crate::term::out;
@@ -10,9 +10,9 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use hrn_edge_ipc::{
     AgentDriverKind, CreateTabRequest, CreateWorkspaceRequest, IpcClient, MuxConfigDto,
     MuxStartupView, PromptDelivery, PromptMode, RestartTabRequest, RestartTabsRequest,
-    RestartTabsResponse, SendPromptRequest, SendPromptResponse, StructuredProtocol, TabDto,
-    TabRole, TabStatus, TabTransport, WaitTabsMode, WaitTabsRequest, WaitTabsResponse,
-    WorkspaceDto,
+    RestartTabsResponse, SendPromptRequest, SendPromptResponse, SideQueryRequest,
+    SideQueryResponse, StructuredProtocol, TabDto, TabRole, TabStatus, TabTransport, WaitTabsMode,
+    WaitTabsRequest, WaitTabsResponse, WorkspaceDto,
 };
 use hrn_kernel::{HrnError, Result};
 use std::io::IsTerminal as _;
@@ -388,6 +388,7 @@ async fn run_admin_subcommand(client: &IpcClient, cmd: MuxCommand) -> Result<()>
             json,
         } => run_wait_subcommand(client, None, tabs, any, on.as_deref(), timeout, json).await?,
         MuxCommand::Screen { tab, ansi } => print_tab_screen(client, None, &tab, ansi).await?,
+        MuxCommand::Ask(args) => run_ask_subcommand(client, None, *args).await?,
         MuxCommand::Close { tab } => run_admin_close_tab(client, &tab).await?,
         MuxCommand::Restart(args) => {
             Box::pin(run_restart_subcommand(client, None, *args)).await?;
@@ -460,6 +461,51 @@ async fn run_new_session_subcommand(client: &IpcClient, args: MuxNewArgs) -> Res
     )
     .await?;
     print_tab_created(&tab, args.json)
+}
+
+async fn run_ask_subcommand(
+    client: &IpcClient,
+    workspace_id: Option<&str>,
+    args: MuxAskArgs,
+) -> Result<()> {
+    let resolved = match workspace_id {
+        Some(ws) => {
+            let tabs = client.ws_list_tabs(ws).await?;
+            resolve_tab_target(&tabs, &args.tab)?.clone()
+        }
+        None => resolve_admin_tab(client, &args.tab).await?,
+    };
+    let req = SideQueryRequest {
+        prompt: args.question,
+        thread_digest: args.digest,
+        skill: args.skill,
+        read_only: true,
+        max_tool_calls: args.max_tool_calls,
+        provider_override: args.provider,
+    };
+    let resp = match workspace_id {
+        Some(ws) => client.ws_side_query(ws, &resolved.id, &req).await?,
+        None => client.side_query(&resolved.id, &req).await?,
+    };
+    print_side_query_response(&resp, args.json)
+}
+
+fn print_side_query_response(resp: &SideQueryResponse, json: bool) -> Result<()> {
+    if json {
+        out(&format!("{}\n", serde_json::to_string_pretty(resp)?));
+        return Ok(());
+    }
+    let skill_tag = resp
+        .skill_used
+        .as_deref()
+        .map(|s| format!(" · skill={s}"))
+        .unwrap_or_default();
+    let redact_tag = if resp.redacted { " · redacted" } else { "" };
+    out(&format!(
+        "[side-query {} · {}{}{}]\n{}\n",
+        resp.target_tab, resp.provider, skill_tag, redact_tag, resp.answer
+    ));
+    Ok(())
 }
 
 async fn run_send_subcommand(
@@ -624,6 +670,9 @@ async fn run_workspace_scoped_subcommand(
         }
         MuxCommand::Screen { tab, ansi } => {
             print_tab_screen(client, Some(workspace_id), &tab, ansi).await?;
+        }
+        MuxCommand::Ask(args) => {
+            run_ask_subcommand(client, Some(workspace_id), *args).await?;
         }
         MuxCommand::Close { tab } => {
             let tabs = client.ws_list_tabs(workspace_id).await?;
