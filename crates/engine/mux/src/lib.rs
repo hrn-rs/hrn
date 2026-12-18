@@ -18,5 +18,6 @@ pub(crate) mod subagents;
 pub(crate) mod tool_bridge;
 pub mod turn_hook;
 
+pub use event_store::{TabEventsGcReport, gc_tab_events};
 pub use host::{MuxHost, NoopMuxHost};
 pub use manager::{MuxBackendHandle, MuxManager};

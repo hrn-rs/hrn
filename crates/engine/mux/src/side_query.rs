@@ -783,11 +783,41 @@ impl SideQueryReadGuardHook {
             if let Some(raw) = args.get(key).and_then(Value::as_str)
                 && !raw.trim().is_empty()
             {
-                validate_jailed_read_path(&self.cwd, raw)?;
+                if matches!(name, "grep" | "glob" | "ast_grep" | "find") {
+                    for seg in raw.split(';') {
+                        let seg = seg.trim();
+                        if seg.is_empty() {
+                            return Err(format!(
+                                "side-query sandbox denied empty path segment in `{name}` argument `{key}`"
+                            ));
+                        }
+                        if seg.starts_with('!') {
+                            return Err(format!(
+                                "side-query sandbox denied negation pattern `{seg}` in `{name}`"
+                            ));
+                        }
+                        if has_glob_meta(seg)
+                            && Path::new(seg)
+                                .components()
+                                .any(|c| c == Component::ParentDir)
+                        {
+                            return Err(format!(
+                                "side-query sandbox denied escaping glob pattern `{seg}` in `{name}`"
+                            ));
+                        }
+                        validate_jailed_read_path(&self.cwd, seg)?;
+                    }
+                } else {
+                    validate_jailed_read_path(&self.cwd, raw)?;
+                }
             }
         }
         Ok(())
     }
+}
+
+fn has_glob_meta(raw: &str) -> bool {
+    raw.contains(['*', '?', '[', '{'])
 }
 
 impl HarnessHook for SideQueryReadGuardHook {
@@ -825,7 +855,21 @@ pub(crate) fn validate_jailed_read_path(
     if raw_path.contains('\0') {
         return Err("path contains NUL byte".to_owned());
     }
+    let trimmed = raw_path.trim();
+    if hrn_edge_tools::is_web_url(trimmed) || trimmed.contains("://") {
+        return Err(format!(
+            "side-query sandbox denied URL or scheme path `{raw_path}`"
+        ));
+    }
     let canon_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let resolved = resolve_jailed_candidate(&canon_cwd, raw_path)?;
+    if let Some(base_raw) = strip_trailing_path_selector(raw_path) {
+        let _ = resolve_jailed_candidate(&canon_cwd, base_raw)?;
+    }
+    Ok(resolved)
+}
+
+fn resolve_jailed_candidate(canon_cwd: &Path, raw_path: &str) -> std::result::Result<PathBuf, String> {
     let candidate = {
         let p = Path::new(raw_path);
         if p.is_absolute() {
@@ -835,7 +879,7 @@ pub(crate) fn validate_jailed_read_path(
         }
     };
     let resolved = resolve_with_existing_ancestor(&candidate);
-    if !resolved.starts_with(&canon_cwd) {
+    if !resolved.starts_with(canon_cwd) {
         return Err(format!(
             "side-query sandbox denied path `{raw_path}` outside tab workspace `{}`",
             canon_cwd.display()
@@ -847,6 +891,26 @@ pub(crate) fn validate_jailed_read_path(
         ));
     }
     Ok(resolved)
+}
+
+/// Strip trailing `read` selector suffixes (`:1-100`, `:raw`, `:table`, `:sessions`, ...) from the
+/// basename only, leaving Windows drive letters (`C:\...`) untouched. Returns `Some(base)` only
+/// when a selector was stripped.
+fn strip_trailing_path_selector(raw_path: &str) -> Option<&str> {
+    let name_start = raw_path.rfind(['/', '\\']).map_or(0, |i| i + 1);
+    let basename = raw_path.get(name_start..)?;
+    let (head, _) = basename.split_once(':')?;
+    if head.is_empty() {
+        return None;
+    }
+    raw_path.get(..name_start + head.len())
+}
+
+fn strip_read_selectors(name: &str) -> &str {
+    match name.split_once(':') {
+        Some((head, _)) if !head.is_empty() => head,
+        _ => name,
+    }
 }
 
 fn resolve_with_existing_ancestor(path: &Path) -> PathBuf {
@@ -891,7 +955,10 @@ fn is_sensitive_path(path: &Path) -> bool {
         if let Component::Normal(seg) = comp {
             let s = seg.to_string_lossy();
             let lower = s.to_ascii_lowercase();
-            if SENSITIVE_PATH_SEGMENTS.contains(&lower.as_str()) {
+            let base_lower = strip_read_selectors(&lower);
+            if SENSITIVE_PATH_SEGMENTS.contains(&lower.as_str())
+                || SENSITIVE_PATH_SEGMENTS.contains(&base_lower)
+            {
                 return true;
             }
         }
@@ -900,22 +967,28 @@ fn is_sensitive_path(path: &Path) -> bool {
         return false;
     };
     let lower = name.to_ascii_lowercase();
-    if SENSITIVE_EXACT_NAMES.contains(&lower.as_str()) {
-        return true;
-    }
-    if SENSITIVE_BASENAME_PREFIXES
-        .iter()
-        .any(|p| lower == *p || lower.starts_with(&format!("{p}.")))
-    {
-        return true;
-    }
-    if let Some(ext) = path.extension().and_then(|s| s.to_str())
-        && SENSITIVE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
-    {
-        return true;
+    let stripped = strip_read_selectors(&lower);
+    for candidate in [lower.as_str(), stripped] {
+        if SENSITIVE_EXACT_NAMES.contains(&candidate) {
+            return true;
+        }
+        if SENSITIVE_BASENAME_PREFIXES
+            .iter()
+            .any(|p| candidate == *p || candidate.starts_with(&format!("{p}.")))
+        {
+            return true;
+        }
+        if let Some(ext) = Path::new(candidate).extension().and_then(|s| s.to_str())
+            && SENSITIVE_EXTENSIONS.contains(&ext)
+        {
+            return true;
+        }
     }
     let full_lower = path.to_string_lossy().to_ascii_lowercase().replace('\\', "/");
-    full_lower.contains("/.harness/tokens/") || full_lower.ends_with("/.harness/auth.json")
+    let full_stripped = strip_trailing_path_selector(&full_lower).unwrap_or(&full_lower);
+    full_lower.contains("/.harness/tokens/")
+        || full_lower.ends_with("/.harness/auth.json")
+        || full_stripped.ends_with("/.harness/auth.json")
 }
 
 async fn run_jailed_readonly_tools(
@@ -930,6 +1003,7 @@ async fn run_jailed_readonly_tools(
     let ephemeral_store: Arc<dyn SessionStore> = Arc::new(SqliteStore::open_in_memory()?);
     let scope = ScopePolicy {
         read_only: true,
+        allowed_paths: vec![cwd.to_string_lossy().into_owned()],
         allow_tools: ALLOWED_SIDE_QUERY_TOOLS
             .iter()
             .map(|s| (*s).to_owned())
@@ -1556,5 +1630,105 @@ mod tests {
                 .as_deref(),
             Some("smol")
         );
+    }
+
+    #[test]
+    fn side_query_blocks_urls_and_internal_schemes() {
+        let dir = std::env::temp_dir().join(format!("hrn-sq-url-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        for blocked in [
+            "http://127.0.0.1:8080/health",
+            "https://example.com/secret",
+            "HTTP://evil.example/a",
+            "www.example.com/page",
+            "history://sessions/123",
+            "ssh://host/etc/passwd",
+            "mcp://server/resource",
+            "file:///etc/passwd",
+        ] {
+            let err = validate_jailed_read_path(&dir, blocked)
+                .expect_err(&format!("expected URL/scheme `{blocked}` to be denied"));
+            assert!(
+                err.contains("URL or scheme"),
+                "unexpected error for `{blocked}`: {err}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn side_query_blocks_semicolon_multipath_negation_and_escaping_globs() {
+        let dir = std::env::temp_dir().join(format!("hrn-sq-multi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).expect("mkdir src");
+        std::fs::create_dir_all(dir.join("tests")).expect("mkdir tests");
+        let hook = SideQueryReadGuardHook { cwd: dir.clone() };
+
+        for tool in ["grep", "glob", "ast_grep", "find"] {
+            for bad in [
+                "src;/etc/passwd",
+                ".;../other-repo/.env",
+                "src;../secret",
+                "src;!.env",
+                "!.env",
+                "src;",
+                "src*/../../etc/*",
+            ] {
+                let args = serde_json::json!({ "path": bad });
+                assert!(
+                    hook.check_args(tool, &args).is_err(),
+                    "expected `{tool}` path `{bad}` to be denied"
+                );
+            }
+            let ok_args = serde_json::json!({ "path": "src;tests" });
+            assert!(
+                hook.check_args(tool, &ok_args).is_ok(),
+                "expected `{tool}` path `src;tests` to be allowed"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn side_query_blocks_sensitive_files_with_read_selectors() {
+        let dir = std::env::temp_dir().join(format!("hrn-sq-sel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).expect("mkdir src");
+        std::fs::create_dir_all(dir.join(".harness")).expect("mkdir .harness");
+        for blocked in [
+            ".env:1-100",
+            ".env.local:1-20",
+            "server.key:raw",
+            "sessions.db:sessions",
+            "sessions.db:sessions:1-10",
+            "auth.json:1-10:raw",
+            "cert.pem:1-5",
+            "id_ed25519:raw",
+            ".harness/auth.json:raw",
+            "src/../.env:1-5",
+        ] {
+            assert!(
+                validate_jailed_read_path(&dir, blocked).is_err(),
+                "expected sensitive selector path `{blocked}` to be denied"
+            );
+        }
+        assert!(validate_jailed_read_path(&dir, "src/main.rs:1-100").is_ok());
+        assert!(validate_jailed_read_path(&dir, "notes.txt:raw").is_ok());
+
+        #[cfg(unix)]
+        {
+            let outside = std::env::temp_dir().join(format!("hrn-sq-out-{}.txt", std::process::id()));
+            std::fs::write(&outside, "secret").expect("write outside");
+            let link = dir.join("link.txt");
+            std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+            assert!(
+                validate_jailed_read_path(&dir, "link.txt:1-10").is_err(),
+                "expected symlink+selector escaping cwd to be denied"
+            );
+            let _ = std::fs::remove_file(&outside);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

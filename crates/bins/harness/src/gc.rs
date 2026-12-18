@@ -94,20 +94,29 @@ pub(crate) struct GcReport {
     pub(crate) stale_locks: usize,
     /// Live lock files skipped (their sessions are also protected from deletion).
     pub(crate) active_locks_skipped: usize,
+    /// Orphan `tab_id`s in `tab_events.sqlite` without a transcript cursor.
+    pub(crate) orphan_tab_events_tabs: usize,
+    /// Orphan rows in `tab_events.sqlite`.
+    pub(crate) orphan_tab_events_rows: usize,
     /// Estimated database bytes owned by eligible sessions.
     pub(crate) estimated_session_bytes: u64,
+    /// Payload bytes owned by orphan rows in `tab_events.sqlite`.
+    pub(crate) orphan_tab_events_bytes: u64,
     /// Disk bytes owned by orphan artifact directories.
     pub(crate) orphan_artifact_bytes: u64,
     /// Disk bytes owned by stale lock files.
     pub(crate) stale_lock_bytes: u64,
     /// Whether `wal_checkpoint(TRUNCATE)` + `VACUUM` ran.
     pub(crate) vacuumed: bool,
+    /// Whether `tab_events.sqlite` ran `PRAGMA wal_checkpoint(TRUNCATE)`.
+    pub(crate) tab_events_checkpointed: bool,
 }
 
 impl GcReport {
     /// Combined estimated reclaimable (or reclaimed) bytes across DB, artifacts, and locks.
     pub(crate) const fn total_bytes(&self) -> u64 {
         self.estimated_session_bytes
+            .saturating_add(self.orphan_tab_events_bytes)
             .saturating_add(self.orphan_artifact_bytes)
             .saturating_add(self.stale_lock_bytes)
     }
@@ -410,6 +419,8 @@ pub(crate) fn run_gc(
         .iter()
         .fold(0u64, |acc, (_, sz)| acc.saturating_add(*sz));
 
+    let tab_events_gc = hrn_mux::gc_tab_events(data_dir, apply)?;
+
     let mut report = GcReport {
         applied: apply,
         total_sessions: sessions.len(),
@@ -417,10 +428,14 @@ pub(crate) fn run_gc(
         orphan_artifacts: orphans.len(),
         stale_locks: locks.stale_files.len(),
         active_locks_skipped: locks.active_names.len(),
+        orphan_tab_events_tabs: tab_events_gc.orphan_tabs,
+        orphan_tab_events_rows: tab_events_gc.orphan_rows,
         estimated_session_bytes,
+        orphan_tab_events_bytes: tab_events_gc.orphan_bytes,
         orphan_artifact_bytes,
         stale_lock_bytes,
         vacuumed: false,
+        tab_events_checkpointed: tab_events_gc.checkpointed,
     };
 
     if !apply {
@@ -486,6 +501,11 @@ pub(crate) fn format_report(report: &GcReport) -> String {
     );
     let _ = writeln!(
         text,
+        "  orphan tab_events ({verb}): {} tabs / {} rows ({} bytes)",
+        report.orphan_tab_events_tabs, report.orphan_tab_events_rows, report.orphan_tab_events_bytes
+    );
+    let _ = writeln!(
+        text,
         "  total {}: {} bytes",
         if report.applied {
             "reclaimed"
@@ -504,9 +524,13 @@ pub(crate) fn format_report(report: &GcReport) -> String {
                 "skipped (below threshold)"
             }
         );
+        if report.tab_events_checkpointed {
+            let _ = writeln!(text, "  tab_events wal_checkpoint(TRUNCATE): ran");
+        }
     } else if !report.eligible_sessions.is_empty()
         || report.orphan_artifacts > 0
         || report.stale_locks > 0
+        || report.orphan_tab_events_rows > 0
     {
         let _ = writeln!(text, "  re-run with `hrn gc --apply` to delete");
     }
