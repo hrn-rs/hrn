@@ -1574,15 +1574,15 @@ async fn verify_director_coalesced_wakeup_and_toggle(
         client,
         director_id,
         Duration::from_secs(12),
-        "director coalesced [hrn-notify]",
+        "director coalesced [hrn-event #",
         |tab| {
             tab.chat_history
                 .iter()
-                .any(|m| m.text.contains("[hrn-notify]") && m.text.contains("del-1"))
+                .any(|m| m.text.contains("[hrn-event #") && m.text.contains("del-1"))
                 && tab
                     .chat_history
                     .iter()
-                    .any(|m| m.text.contains("[hrn-notify]") && m.text.contains("del-2"))
+                    .any(|m| m.text.contains("[hrn-event #") && m.text.contains("del-2"))
         },
     )
     .await?;
@@ -1811,16 +1811,16 @@ async fn verify_subdirector_wait_wakeup_and_spoof_rejection(
     assert!(!sub_wait.timed_out);
     assert_eq!(sub_wait.matched_tab_ids, vec![sub_w.id.clone()]);
 
-    // Sub-director itself receives `[hrn-notify]` for `sub-w` once HUMAN_QUIET_GAP + debounce settle.
+    // Sub-director itself receives `[hrn-event #` for `sub-w` once HUMAN_QUIET_GAP + debounce settle.
     let _ = wait_for_chat_predicate(
         client,
         &subdir.id,
         Duration::from_secs(12),
-        "subdirector [hrn-notify] for sub-w",
+        "subdirector [hrn-event # for sub-w",
         |tab| {
             tab.chat_history
                 .iter()
-                .any(|m| m.text.contains("[hrn-notify]") && m.text.contains("sub-w"))
+                .any(|m| m.text.contains("[hrn-event #") && m.text.contains("sub-w"))
         },
     )
     .await?;
@@ -2260,7 +2260,7 @@ async fn verify_idle_prompt_subdirector_still_wakes(
         |tab| {
             tab.chat_history
                 .iter()
-                .any(|m| m.text.contains("[hrn-notify]") && m.text.contains("idle-w"))
+                .any(|m| m.text.contains("[hrn-event #") && m.text.contains("idle-w"))
         },
     )
     .await?;

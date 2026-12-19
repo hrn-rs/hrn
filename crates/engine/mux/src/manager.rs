@@ -267,7 +267,8 @@ impl TabBacking {
 /// should receive a close/eviction notice.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum TabCloseReason {
-    /// Closed by the user (TUI), Global Director, or admin CLI.
+    /// Closed explicitly by the user (TUI), Global Director, or admin CLI.
+    /// Does not notify watchers and prunes stale pending notices for that tab.
     ExternalClose,
     /// Closed by a workspace Sub-director (`hrn mux close` / `prune` inside that workspace).
     WorkspaceClose { actor_workspace_id: String },
@@ -2538,6 +2539,9 @@ impl MuxManager {
             };
             let enqueued =
                 notify_watchers_on_close_locked(&mut guard, &tab, &reason, notify_enabled);
+            if matches!(reason, TabCloseReason::ExternalClose) {
+                cancel_pending_notices_for_tab_locked(&mut guard, &tab_id);
+            }
             for other in guard.tabs.values_mut() {
                 other.watchers.remove(&tab_id);
             }
@@ -4069,11 +4073,11 @@ impl MuxManager {
                     }
                 }
                 InboxReadiness::Ready => {
-                    let batch = tab.inbox.take_batch(now);
+                    let (event_seq, batch) = tab.inbox.take_batch(now);
                     if batch.is_empty() {
                         continue;
                     }
-                    let prompt = format_wakeup_prompt(&batch);
+                    let prompt = format_wakeup_prompt(event_seq, &batch);
                     tab.prompt_count = tab.prompt_count.saturating_add(1);
                     if tab.dto.driver != AgentDriverKind::Shell {
                         tab.dto.status = TabStatus::Working;
@@ -6723,18 +6727,33 @@ fn notify_watchers_on_close_locked(
     reason: &TabCloseReason,
     notify_enabled: bool,
 ) -> bool {
-    if !notify_enabled || tab.watchers.is_empty() || matches!(reason, TabCloseReason::Shutdown) {
+    if matches!(
+        reason,
+        TabCloseReason::ExternalClose | TabCloseReason::Shutdown
+    ) {
+        return false;
+    }
+    if let TabCloseReason::WorkspaceClose { actor_workspace_id } = reason {
+        for observer_id in tab.watchers.keys() {
+            if let Some(observer) = state.tabs.get_mut(observer_id)
+                && observer.dto.effective_role() == TabRole::Subdirector
+                && observer.dto.workspace_id.as_deref() == Some(actor_workspace_id.as_str())
+            {
+                observer.inbox.cancel_tab(&tab.dto.id);
+            }
+        }
+    }
+    if !notify_enabled || tab.watchers.is_empty() {
         return false;
     }
     if matches!(tab.dto.status, TabStatus::Exited | TabStatus::Error) {
         return false;
     }
     let summary = match reason {
-        TabCloseReason::ExternalClose => "[closed externally]",
         TabCloseReason::WorkspaceClose { .. } => "[closed by workspace orchestrator]",
         TabCloseReason::LimitEviction => "[evicted by tab limit]",
         TabCloseReason::AcpTakeover => "[closed by ACP session takeover]",
-        TabCloseReason::Shutdown => return false,
+        TabCloseReason::ExternalClose | TabCloseReason::Shutdown => return false,
     };
     let now = Instant::now();
     let mut enqueued = false;
@@ -6767,6 +6786,16 @@ fn notify_watchers_on_close_locked(
         enqueued = true;
     }
     enqueued
+}
+
+fn cancel_pending_notices_for_tab_locked(state: &mut MuxState, source_tab_id: &str) -> bool {
+    let mut cancelled = false;
+    for tab in state.tabs.values_mut() {
+        if tab.inbox.cancel_tab(source_tab_id) {
+            cancelled = true;
+        }
+    }
+    cancelled
 }
 
 fn cancel_pending_turn_done_locked(state: &mut MuxState, source_tab_id: &str) -> bool {
@@ -9895,6 +9924,24 @@ Do you want to proceed?\n\
         ws
     }
 
+    fn test_turn_done_notice(
+        source_tab_id: &str,
+        source_index: usize,
+        ws_id: &str,
+        title: &str,
+    ) -> PendingOrchestratorNotice {
+        PendingOrchestratorNotice {
+            source_tab_id: source_tab_id.to_owned(),
+            source_index,
+            workspace_id: Some(ws_id.to_owned()),
+            title: title.to_owned(),
+            driver: AgentDriverKind::Agy,
+            kind: NoticeKind::TurnDone,
+            exit_code: None,
+            summary: Some("pending update".to_owned()),
+        }
+    }
+
     #[tokio::test]
     async fn close_tab_and_restore_failure_notify_watching_orchestrators() {
         let (mgr, base) = make_test_manager("close-notify", MuxConfigDto::default());
@@ -9908,26 +9955,44 @@ Do you want to proceed?\n\
             assert!(rec.watched_by_director);
         }
 
-        // 1. External close notifies Sub-director with `[closed externally]`.
+        // 1. External close suppresses self-close wakeup noise and prunes stale pending notices
+        //    for that tab without disturbing notices for other tabs.
+        {
+            let now = Instant::now();
+            let mut guard = lock_unpoisoned(&mgr.state);
+            let sub = guard.tabs.get_mut("tab_1").expect("sub");
+            sub.inbox
+                .enqueue(test_turn_done_notice("tab_2", 2, &ws.id, "stale"), now);
+            sub.inbox
+                .enqueue(test_turn_done_notice("tab_3", 3, &ws.id, "keep"), now);
+        }
         mgr.close_tab_inner("tab_2".to_owned(), TabCloseReason::ExternalClose)
             .await
             .expect("close tab_2");
         {
             let mut guard = lock_unpoisoned(&mgr.state);
-            let batch = guard
+            let (_, batch) = guard
                 .tabs
                 .get_mut("tab_1")
                 .expect("sub")
                 .inbox
                 .take_batch(Instant::now());
             assert_eq!(batch.len(), 1);
-            let notice = batch.first().expect("notice");
-            assert_eq!(notice.source_tab_id, "tab_2");
-            assert_eq!(notice.kind, NoticeKind::Exited);
-            assert_eq!(notice.summary.as_deref(), Some("[closed externally]"));
+            assert_eq!(
+                batch.first().map(|n| n.source_tab_id.as_str()),
+                Some("tab_3")
+            );
         }
 
-        // 2. WorkspaceClose by Sub-director skips self-bounce, while still notifying Director.
+        // 2. WorkspaceClose by Sub-director skips self-bounce (and prunes stale notice for that
+        //    tab in the Sub-director inbox), while still notifying Director.
+        {
+            let mut guard = lock_unpoisoned(&mgr.state);
+            guard.tabs.get_mut("tab_1").expect("sub").inbox.enqueue(
+                test_turn_done_notice("tab_3", 3, &ws.id, "stale-t3"),
+                Instant::now(),
+            );
+        }
         mgr.close_tab_inner(
             "tab_3".to_owned(),
             TabCloseReason::WorkspaceClose {
@@ -9939,7 +10004,7 @@ Do you want to proceed?\n\
         {
             let mut guard = lock_unpoisoned(&mgr.state);
             assert!(guard.tabs["tab_1"].inbox.is_empty());
-            let dir_batch = guard
+            let (_, dir_batch) = guard
                 .tabs
                 .get_mut("tab_0")
                 .expect("dir")
@@ -9979,7 +10044,7 @@ Do you want to proceed?\n\
                     .iter()
                     .any(|e| e.role == "system" && e.text.contains("failed to restore session"))
             );
-            let batch = sub.inbox.take_batch(Instant::now());
+            let (_, batch) = sub.inbox.take_batch(Instant::now());
             assert_eq!(batch.len(), 1);
             assert_eq!(batch.first().map(|n| n.kind), Some(NoticeKind::Error));
         }
@@ -11045,7 +11110,7 @@ fn test() {
         );
 
         // 5. Structured Director receives unified wakeup via `deliver_orchestrator_wakeup`!
-        let drained = {
+        let (event_seq, drained) = {
             let mut guard = lock_unpoisoned(&mgr.state);
             let dir = guard.tabs.get_mut("tab_0").expect("tab_0");
             assert!(
@@ -11061,13 +11126,14 @@ fn test() {
                     .checked_sub(Duration::from_mins(1))
                     .unwrap_or_else(Instant::now),
             );
-            let batch = dir
+            let (seq, batch) = dir
                 .inbox
                 .take_batch(Instant::now() + Duration::from_mins(1));
             assert_eq!(batch.len(), 1);
-            batch
+            (seq, batch)
         };
-        let prompt = format_wakeup_prompt(&drained);
+        let prompt = format_wakeup_prompt(event_seq, &drained);
+        assert!(prompt.starts_with(&format!("[hrn-event #{event_seq} | 1 update]")));
         assert!(prompt.contains("tab_1"));
         assert!(prompt.contains("Checking cargo"));
         hrn_agents::AgentSession::send_prompt(dir_mock.as_ref(), prompt, None)

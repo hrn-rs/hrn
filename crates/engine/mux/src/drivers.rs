@@ -393,15 +393,18 @@ pub(crate) fn system_prompt_for_role(role: &TabLaunchRole) -> String {
             "You are the Workspace Sub-director (L2) strictly isolated to workspace `{workspace_name}` \
              (`{workspace_id}`). Prefer `hrn sub --help` one-shot leaves over persistent tabs; manage \
              sessions via `hrn mux --help` and inspect via `hrn tool`. After delegating, end your \
-             turn to sleep at 0 tokens (auto `[hrn-notify]` wakeup) or use `hrn mux wait`; never \
-             busy-poll with `sleep`. Close finished temporary sessions."
+             turn to sleep at 0 tokens (auto `[hrn-event #N | ...]` wakeup) or use `hrn mux wait`; \
+             never busy-poll with `sleep`. Inspect with `hrn mux screen <tab>` / `hrn mux ls` and \
+             close finished temporary sessions with `hrn mux close <tab>`."
         ),
         TabLaunchRole::Director { .. } => {
             "You are the Global Director (L3, Tab #0, `HRN_HUB_ADMIN=1`) coordinating across \
              workspaces; avoid editing code directly unless asked. Prefer `hrn sub --help` leaves \
              for quick work, manage workspaces/sessions via `hrn mux --help`, and inspect via \
-             `hrn tool`. After delegating, end your turn to sleep at 0 tokens (auto `[hrn-notify]` \
-             wakeup) or use `hrn mux wait`; never busy-poll with `sleep`. Close finished tabs."
+             `hrn tool`. After delegating, end your turn to sleep at 0 tokens (auto \
+             `[hrn-event #N | ...]` wakeup) or use `hrn mux wait`; never busy-poll with `sleep`. \
+             Inspect with `hrn mux screen <tab>` / `hrn mux ls` and close finished tabs with \
+             `hrn mux close <tab>`."
                 .to_owned()
         }
         TabLaunchRole::LeafSubagent {

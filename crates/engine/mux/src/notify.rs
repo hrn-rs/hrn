@@ -1,9 +1,9 @@
 //! Delegated orchestrator wakeup inbox, coalescing/rate-limit policy, and `wait` evaluation.
 //!
 //! Keeps Directors (L3) and Workspace Sub-directors (L2) asleep at 0 API tokens between turns,
-//! waking them with a single compact `[hrn-notify]` digest only when a delegated L1 session
-//! finishes its turn, asks for input, or exits — bounded by debounce, human-typing quiet gap,
-//! and a rolling hourly delivery budget.
+//! waking them with a single compact `[hrn-event #N | K updates]` digest only when a delegated
+//! L1 session finishes its turn, asks for input, or exits — bounded by debounce, human-typing
+//! quiet gap, and a rolling hourly delivery budget.
 
 use crate::subagents::preview_text;
 use hrn_edge_ipc::{AgentDriverKind, TabDto, TabRole, TabStatus, WaitTabsMode};
@@ -23,7 +23,7 @@ pub(crate) const IDLE_SETTLE_GAP: Duration = Duration::from_millis(400);
 pub(crate) const RATE_WINDOW: Duration = Duration::from_hours(1);
 /// Default sleep window for `hrn mux wait` (kept safely under CLI Bash tool 10-minute timeouts).
 pub(crate) const DEFAULT_TAB_WAIT_TIMEOUT_SECS: u64 = 300;
-/// Maximum preview characters per session inside a `[hrn-notify]` digest.
+/// Maximum preview characters per session inside a `[hrn-event]` digest.
 const MAX_NOTICE_SUMMARY_CHARS: usize = 180;
 
 /// Per-observer watch registration attached to a delegated L1 session tab.
@@ -50,10 +50,10 @@ pub(crate) enum NoticeKind {
 }
 
 impl NoticeKind {
-    /// Short human-readable label included in `[hrn-notify]` digest lines.
+    /// Short machine-distinct label included in `[hrn-event]` digests.
     pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::TurnDone => "idle (turn finished)",
+            Self::TurnDone => "turn_done",
             Self::WaitingInput => "waiting_input",
             Self::Exited => "exited",
             Self::Error => "error",
@@ -99,6 +99,7 @@ pub(crate) struct OrchestratorInbox {
     dirty_since: Option<Instant>,
     last_delivered_at: Option<Instant>,
     sent_timestamps: VecDeque<Instant>,
+    event_seq: u64,
     rate_limit_warned: bool,
     last_human_input_at: Option<Instant>,
     became_idle_at: Option<Instant>,
@@ -124,6 +125,18 @@ impl OrchestratorInbox {
         self.pending.retain(|item| {
             !(item.source_tab_id == source_tab_id && item.kind == NoticeKind::TurnDone)
         });
+        if self.pending.is_empty() {
+            self.dirty_since = None;
+        }
+        self.pending.len() != before
+    }
+
+    /// Drop any queued-but-undelivered notice for `source_tab_id` (for example when a tab is
+    /// explicitly closed before a pending wakeup is delivered).
+    pub(crate) fn cancel_tab(&mut self, source_tab_id: &str) -> bool {
+        let before = self.pending.len();
+        self.pending
+            .retain(|item| item.source_tab_id != source_tab_id);
         if self.pending.is_empty() {
             self.dirty_since = None;
         }
@@ -202,12 +215,18 @@ impl OrchestratorInbox {
         }
     }
 
-    /// Drain all coalesced notices and record this delivery against the rolling hourly cap.
-    pub(crate) fn take_batch(&mut self, now: Instant) -> Vec<PendingOrchestratorNotice> {
+    /// Drain all coalesced notices, advance the monotonic wakeup event sequence, and record this
+    /// delivery against the rolling hourly cap when at least one notice was pending.
+    pub(crate) fn take_batch(&mut self, now: Instant) -> (u64, Vec<PendingOrchestratorNotice>) {
         self.dirty_since = None;
+        let batch = std::mem::take(&mut self.pending);
+        if batch.is_empty() {
+            return (self.event_seq, batch);
+        }
         self.last_delivered_at = Some(now);
         self.sent_timestamps.push_back(now);
-        std::mem::take(&mut self.pending)
+        self.event_seq = self.event_seq.saturating_add(1);
+        (self.event_seq, batch)
     }
 
     fn prune_rate_window(&mut self, now: Instant) {
@@ -310,30 +329,36 @@ pub(crate) const fn classify_transition_notice(
     }
 }
 
-/// Format a compact, low-token `[hrn-notify]` digest injected into an idle orchestrator.
-pub(crate) fn format_wakeup_prompt(notices: &[PendingOrchestratorNotice]) -> String {
+/// Format a compact, machine-distinct single-line `[hrn-event #N | K updates]` digest injected
+/// into an idle orchestrator. Omits repetitive footer guidance (kept in driver system prompts)
+/// and em-dashes so long transcripts do not mimic trailing notification templates before EOS.
+pub(crate) fn format_wakeup_prompt(
+    event_seq: u64,
+    notices: &[PendingOrchestratorNotice],
+) -> String {
     let noun = if notices.len() == 1 {
         "update"
     } else {
         "updates"
     };
-    let mut out = format!("[hrn-notify] {} delegated session {noun}:\n", notices.len());
-    for notice in notices {
-        let _ = write!(out, "- {} (#{}", notice.source_tab_id, notice.source_index);
+    let mut out = format!("[hrn-event #{event_seq} | {} {noun}]", notices.len());
+    for (idx, notice) in notices.iter().enumerate() {
+        out.push_str(if idx == 0 { " " } else { " ; " });
+        let _ = write!(out, "tab={} #{}", notice.source_tab_id, notice.source_index);
         if let Some(ws) = notice.workspace_id.as_deref() {
-            let _ = write!(out, ", {ws}");
+            let _ = write!(out, " ws={ws}");
         }
         let _ = write!(
             out,
-            ") \"{}\" [{}]: {}",
-            collapse_whitespace(&notice.title),
+            " driver={} title=\"{}\" state={}",
             notice.driver.as_str(),
+            collapse_whitespace(&notice.title),
             notice.kind.label()
         );
         if matches!(notice.kind, NoticeKind::Exited | NoticeKind::Error)
             && let Some(code) = notice.exit_code
         {
-            let _ = write!(out, " (code {code})");
+            let _ = write!(out, " code={code}");
         }
         if let Some(summary) = notice
             .summary
@@ -342,22 +367,17 @@ pub(crate) fn format_wakeup_prompt(notices: &[PendingOrchestratorNotice]) -> Str
             .filter(|s| !s.is_empty())
         {
             let clipped = preview_text(&summary, MAX_NOTICE_SUMMARY_CHARS);
-            let _ = write!(out, " — \"{clipped}\"");
+            let _ = write!(out, " msg=\"{clipped}\"");
         }
-        out.push('\n');
     }
-    out.push_str(
-        "Inspect with `hrn mux screen <tab>` / `hrn mux ls`, close finished temporary tabs with \
-         `hrn mux close <tab>`, or end your turn to return to 0-token sleep.",
-    );
     out
 }
 
 /// Build the one-time zero-token system notice emitted when an orchestrator hits its hourly cap.
 pub(crate) fn format_rate_limit_warning(max_per_hour: usize) -> String {
     format!(
-        "[hrn-notify] automatic wakeups paused after reaching hourly limit ({max_per_hour}/hr); \
-         raise with `hrn mux config --notify-max-per-hour <N>` or wait for the window to clear"
+        "[hrn-event rate-limit] auto wakeups paused at {max_per_hour}/hr; \
+         raise via `hrn mux config --notify-max-per-hour <N>` or wait for window reset"
     )
 }
 
@@ -631,7 +651,8 @@ mod tests {
         // After quiet gap + debounce -> Ready!
         let t_deliver_1 = t0 + Duration::from_secs(5);
         assert_eq!(inbox.readiness(t_deliver_1, 2), InboxReadiness::Ready);
-        let batch = inbox.take_batch(t_deliver_1);
+        let (seq_1, batch) = inbox.take_batch(t_deliver_1);
+        assert_eq!(seq_1, 1);
         assert_eq!(batch.len(), 2);
         assert_eq!(
             batch.first().map(|n| (n.source_tab_id.as_str(), n.kind)),
@@ -642,11 +663,12 @@ mod tests {
             Some("tab_3")
         );
 
-        // Second delivery after min-gap consumes remaining hourly budget (2/2).
+        // Second delivery after min-gap consumes remaining hourly budget (2/2) and bumps seq.
         let t_deliver_2 = t_deliver_1 + NOTIFY_MIN_GAP + NOTIFY_DEBOUNCE;
         inbox.enqueue(sample_notice("tab_4", NoticeKind::TurnDone), t_deliver_1);
         assert_eq!(inbox.readiness(t_deliver_2, 2), InboxReadiness::Ready);
-        let _ = inbox.take_batch(t_deliver_2);
+        let (seq_2, _) = inbox.take_batch(t_deliver_2);
+        assert_eq!(seq_2, 2);
 
         // Third delivery inside 1-hour window is rate-limited; warning fires once.
         let t_blocked = t_deliver_2 + Duration::from_secs(10);
@@ -686,7 +708,8 @@ mod tests {
         assert!(!inbox.cancel_turn_done("tab_3"));
         assert!(!inbox.cancel_turn_done("tab_4"));
 
-        let batch = inbox.take_batch(t0 + Duration::from_secs(5));
+        let (seq, batch) = inbox.take_batch(t0 + Duration::from_secs(5));
+        assert_eq!(seq, 1);
         assert_eq!(batch.len(), 2);
         assert!(batch.iter().all(|n| n.source_tab_id != "tab_2"));
 
@@ -695,14 +718,60 @@ mod tests {
         assert!(inbox.cancel_turn_done("tab_5"));
         assert!(inbox.is_empty());
         assert_eq!(inbox.readiness(t0, 10), InboxReadiness::Empty);
+
+        // cancel_tab removes any pending notice kind for that tab.
+        inbox.enqueue(sample_notice("tab_6", NoticeKind::Error), t0);
+        inbox.enqueue(sample_notice("tab_7", NoticeKind::Exited), t0);
+        assert!(inbox.cancel_tab("tab_6"));
+        assert!(!inbox.cancel_tab("tab_6"));
+        assert!(inbox.cancel_tab("tab_7"));
+        assert!(inbox.is_empty());
+        assert_eq!(inbox.readiness(t0, 10), InboxReadiness::Empty);
+        // Empty take_batch must not advance event_seq.
+        let (empty_seq, empty_batch) = inbox.take_batch(t0);
+        assert_eq!(empty_seq, 1);
+        assert_eq!(empty_batch, []);
     }
 
     #[test]
     fn wakeup_prompt_formats_compact_single_line_summaries() {
-        let msg = format_wakeup_prompt(&[sample_notice("tab_2", NoticeKind::TurnDone)]);
-        assert!(msg.starts_with("[hrn-notify] 1 delegated session update:\n"));
-        assert!(msg.contains("tab_2 (#2, ws_1) \"worker\" [claude]: idle (turn finished)"));
-        assert!(msg.contains("All tests passed. Ready."));
+        let msg = format_wakeup_prompt(1, &[sample_notice("tab_2", NoticeKind::TurnDone)]);
+        assert_eq!(
+            msg,
+            "[hrn-event #1 | 1 update] tab=tab_2 #2 ws=ws_1 driver=claude title=\"worker\" state=turn_done msg=\"All tests passed. Ready.\""
+        );
+        assert!(!msg.contains('\n'));
+        assert!(!msg.contains('—'));
+        assert!(!msg.contains("[hrn-notify]"));
+        assert!(!msg.contains("0-token sleep"));
+
+        let multi = format_wakeup_prompt(
+            7,
+            &[
+                sample_notice("tab_2", NoticeKind::Exited),
+                PendingOrchestratorNotice {
+                    source_tab_id: "tab_3".to_owned(),
+                    source_index: 3,
+                    workspace_id: None,
+                    title: "builder".to_owned(),
+                    driver: AgentDriverKind::Codex,
+                    kind: NoticeKind::Error,
+                    exit_code: Some(1),
+                    summary: None,
+                },
+            ],
+        );
+        assert_eq!(
+            multi,
+            "[hrn-event #7 | 2 updates] tab=tab_2 #2 ws=ws_1 driver=claude title=\"worker\" state=exited code=0 msg=\"All tests passed. Ready.\" ; tab=tab_3 #3 driver=codex title=\"builder\" state=error code=1"
+        );
+        assert!(!multi.contains('\n'));
+        assert!(!multi.contains('—'));
+        assert!(!multi.contains("[hrn-notify]"));
+
+        let warn = format_rate_limit_warning(12);
+        assert!(warn.starts_with("[hrn-event rate-limit]"));
+        assert!(!warn.contains("[hrn-notify]"));
     }
 
     #[test]
