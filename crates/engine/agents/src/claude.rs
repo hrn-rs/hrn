@@ -47,9 +47,9 @@ const STDERR_LINE_CHARS: usize = 512;
 /// Launch configuration for spawning a long-lived `claude` `stream-json` structured tab session.
 #[derive(Clone, Debug)]
 pub struct ClaudeStreamJsonLaunchConfig {
-    /// Executable path (`claude.exe` or `cmd.exe` when wrapping a `.cmd` shim on Windows).
+    /// Executable path (`claude.exe` or direct `.cmd` shim path; Rust `std` escapes shim args).
     pub claude_exe: PathBuf,
-    /// Optional leading arguments before Claude CLI flags (e.g. `["/C", "claude.cmd"]`).
+    /// Optional leading arguments before Claude CLI flags.
     pub leading_args: Vec<String>,
     /// Working directory for the tab.
     pub cwd: PathBuf,

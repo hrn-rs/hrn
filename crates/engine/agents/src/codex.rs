@@ -55,9 +55,10 @@ const REQUIRED_SERVER_METHODS: &[&str] = &[
 /// Launch configuration for spawning a `codex app-server --stdio` structured tab session.
 #[derive(Clone, Debug)]
 pub struct CodexAppServerLaunchConfig {
-    /// Resolved `codex` binary path (direct native `codex.exe` or npm shim fallback).
+    /// Resolved `codex` binary path (direct native `codex.exe` or npm `.cmd` shim path; Rust
+    /// `std` escapes shim args).
     pub codex_exe: PathBuf,
-    /// Optional extra leading arguments before `-c` flags (e.g. for `.cmd`/shim wrappers).
+    /// Optional extra leading arguments before `-c` flags.
     pub leading_args: Vec<String>,
     /// Tab working directory.
     pub cwd: PathBuf,

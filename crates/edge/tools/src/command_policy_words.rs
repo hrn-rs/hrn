@@ -285,25 +285,221 @@ pub fn normalize_segment_words(bare: &str) -> String {
     join_normalized_words(&words)
 }
 
+/// Maximum number of `env -S` / `--split-string` expansions per segment.
+const MAX_ENV_SPLIT_EXPANSIONS: usize = 8;
+
+/// Detailed result of stripping wrapper commands (`sudo`, `env`, `command`, `builtin`, `nohup`,
+/// `nice`, `time`, and `exec`) from a shell segment.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnwrappedCommand {
+    /// Fully normalized inner command line (empty if the wrapper carried no inner command).
+    pub command: String,
+    /// Environment variable names encountered inside wrapper invocations (including `env FOO=1`,
+    /// `env -- FOO=1`, and `env -S "FOO=1 ..."`).
+    pub env_vars: Vec<String>,
+    /// Set when `env -S` / `--split-string` uses dynamic expansion (`$`, `${`, `` ` ``, `\c`) or
+    /// exceeds [`MAX_ENV_SPLIT_EXPANSIONS`].
+    pub force_prompt: bool,
+}
+
 /// Strip flag-bearing wrapper commands (`sudo`, `env`, `command`, `builtin`, `nohup`, `nice`,
 /// `time`, and `exec`) from `bare` and return the fully normalized inner command, or `None` when
 /// no wrapper is present.
 #[must_use]
 pub fn unwrap_segment_command(bare: &str) -> Option<String> {
-    let words = shell_words(bare);
-    let mut idx = skip_command_wrappers(&words);
-    while words
-        .get(idx)
-        .is_some_and(|w| strip_bin_prefix(w) == "exec")
-    {
-        idx = skip_flag_args(&words, idx + 1, &["-a"], false);
-        idx += skip_command_wrappers(words.get(idx..).unwrap_or_default());
+    unwrap_segment_detailed(bare)
+        .filter(|u| !u.command.is_empty())
+        .map(|u| u.command)
+}
+
+/// Detailed version of [`unwrap_segment_command`] that also captures `KEY=VAL` environment
+/// variable names (including inside `env`, after `env --`, and inside `env -S`) and marks dynamic
+/// `env -S` / `--split-string` expansions with `force_prompt`.
+#[must_use]
+pub fn unwrap_segment_detailed(bare: &str) -> Option<UnwrappedCommand> {
+    let mut words = shell_words(bare);
+    let mut idx = 0usize;
+    let mut saw_wrapper = false;
+    let mut env_vars = Vec::new();
+    let mut force_prompt = false;
+    let mut split_expansions = 0usize;
+
+    while let Some(raw) = words.get(idx).map(String::as_str) {
+        match strip_bin_prefix(raw) {
+            "builtin" | "nohup" => {
+                saw_wrapper = true;
+                idx += 1;
+                if words.get(idx).map(String::as_str) == Some("--") {
+                    idx += 1;
+                }
+            }
+            "command" | "time" => {
+                saw_wrapper = true;
+                idx = skip_flag_args(&words, idx + 1, &[], false);
+            }
+            "nice" => {
+                saw_wrapper = true;
+                idx = skip_flag_args(&words, idx + 1, &["-n"], false);
+            }
+            "exec" => {
+                saw_wrapper = true;
+                idx = skip_flag_args(&words, idx + 1, &["-a"], false);
+            }
+            "sudo" => {
+                saw_wrapper = true;
+                idx = skip_wrapper_flags_collecting_env(
+                    &words,
+                    idx + 1,
+                    &["-u", "-g", "-C", "-h", "-p", "-T", "-r", "-t"],
+                    &mut env_vars,
+                );
+            }
+            "env" => {
+                saw_wrapper = true;
+                idx = parse_env_wrapper(
+                    &mut words,
+                    idx + 1,
+                    &mut env_vars,
+                    &mut force_prompt,
+                    &mut split_expansions,
+                );
+            }
+            _ => break,
+        }
     }
-    if idx == 0 || idx >= words.len() {
+
+    if !saw_wrapper {
         return None;
     }
-    let slice = words.get(idx..)?;
-    Some(join_normalized_words(slice))
+    let slice = words.get(idx..).unwrap_or_default();
+    if slice.is_empty() && !force_prompt && env_vars.is_empty() {
+        return None;
+    }
+    Some(UnwrappedCommand {
+        command: join_normalized_words(slice),
+        env_vars,
+        force_prompt,
+    })
+}
+
+fn push_env_var(env_vars: &mut Vec<String>, assignment: &str) {
+    if let Some((key, _)) = assignment.split_once('=')
+        && !env_vars.iter().any(|existing| existing == key)
+    {
+        env_vars.push(key.to_owned());
+    }
+}
+
+fn has_dynamic_env_split_syntax(payload: &str) -> bool {
+    payload.contains('$') || payload.contains('`') || payload.contains("\\c")
+}
+
+fn parse_env_wrapper(
+    words: &mut Vec<String>,
+    mut idx: usize,
+    env_vars: &mut Vec<String>,
+    force_prompt: &mut bool,
+    split_expansions: &mut usize,
+) -> usize {
+    let mut after_double_dash = false;
+    while let Some(tok) = words.get(idx).cloned() {
+        if !after_double_dash {
+            if tok == "--" {
+                idx += 1;
+                after_double_dash = true;
+                continue;
+            }
+            if matches!(
+                tok.as_str(),
+                "-i" | "--ignore-environment" | "-0" | "--null" | "-v" | "--debug"
+            ) {
+                idx += 1;
+                continue;
+            }
+            if matches!(tok.as_str(), "-u" | "--unset" | "-C" | "--chdir") {
+                idx = (idx + 2).min(words.len());
+                continue;
+            }
+            if tok.starts_with("--unset=")
+                || tok.starts_with("--chdir=")
+                || (tok.starts_with("-u") && tok.len() > 2)
+                || (tok.starts_with("-C") && tok.len() > 2)
+            {
+                idx += 1;
+                continue;
+            }
+            let split_payload = if matches!(tok.as_str(), "-S" | "--split-string") {
+                let payload = words.get(idx + 1).cloned();
+                idx = (idx + 2).min(words.len());
+                payload
+            } else if let Some(rest) = tok.strip_prefix("--split-string=") {
+                idx += 1;
+                Some(rest.to_owned())
+            } else if let Some(rest) = tok.strip_prefix("-S").filter(|s| !s.is_empty()) {
+                idx += 1;
+                Some(rest.to_owned())
+            } else {
+                None
+            };
+            if let Some(payload) = split_payload {
+                if has_dynamic_env_split_syntax(&payload) {
+                    *force_prompt = true;
+                }
+                if *split_expansions >= MAX_ENV_SPLIT_EXPANSIONS {
+                    *force_prompt = true;
+                    continue;
+                }
+                *split_expansions += 1;
+                let expanded = shell_words(&payload);
+                words.splice(idx..idx, expanded);
+                continue;
+            }
+            if tok.starts_with('-') && tok.len() > 1 {
+                idx += 1;
+                continue;
+            }
+        }
+        if is_env_word(&tok) {
+            push_env_var(env_vars, &tok);
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+    idx
+}
+
+fn skip_wrapper_flags_collecting_env(
+    words: &[String],
+    mut idx: usize,
+    value_flags: &[&str],
+    env_vars: &mut Vec<String>,
+) -> usize {
+    let mut after_double_dash = false;
+    while let Some(tok) = words.get(idx).map(String::as_str) {
+        if !after_double_dash {
+            if tok == "--" {
+                idx += 1;
+                after_double_dash = true;
+                continue;
+            }
+            if value_flags.contains(&tok) {
+                idx = (idx + 2).min(words.len());
+                continue;
+            }
+            if tok.starts_with('-') && tok.len() > 1 {
+                idx += 1;
+                continue;
+            }
+        }
+        if is_env_word(tok) {
+            push_env_var(env_vars, tok);
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+    idx
 }
 
 fn join_normalized_words(words: &[String]) -> String {
@@ -405,13 +601,27 @@ pub fn skip_command_wrappers(words: &[String]) -> usize {
 }
 
 fn skip_flag_args(words: &[String], mut idx: usize, value_flags: &[&str], skip_env: bool) -> usize {
+    let mut after_double_dash = false;
     while let Some(tok) = words.get(idx).map(String::as_str) {
-        if tok == "--" {
-            return idx + 1;
+        if !after_double_dash {
+            if tok == "--" {
+                idx += 1;
+                if skip_env {
+                    after_double_dash = true;
+                    continue;
+                }
+                return idx;
+            }
+            if value_flags.contains(&tok) {
+                idx = (idx + 2).min(words.len());
+                continue;
+            }
+            if tok.starts_with('-') && tok.len() > 1 {
+                idx += 1;
+                continue;
+            }
         }
-        if value_flags.contains(&tok) {
-            idx += 2;
-        } else if (tok.starts_with('-') && tok.len() > 1) || (skip_env && is_env_word(tok)) {
+        if skip_env && is_env_word(tok) {
             idx += 1;
         } else {
             break;

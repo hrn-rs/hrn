@@ -7,7 +7,8 @@ use crate::terminal_query::TerminalQueryScanner;
 use crate::{lock, resolve_program};
 use hrn_kernel::{HrnError, Result};
 use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,6 +30,9 @@ const FLUSH_GRACE: Duration = Duration::from_millis(80);
 const BRACKETED_PASTE_START: &[u8] = b"\x1b[200~";
 /// ANSI bracketed-paste end sequence.
 const BRACKETED_PASTE_END: &[u8] = b"\x1b[201~";
+/// `HRN_*` environment variables preserved across inherited PTY sanitization (mirrors
+/// `hrn_agents::env::PRESERVED_HRN_ENV_KEYS`, which `Layer::Edge` cannot depend on).
+const PRESERVED_HRN_ENV_KEYS: &[&str] = &["HRN_CONFIG", "HRN_PROFILE"];
 
 /// Configuration for spawning a direct-executable [`PtyPane`].
 #[derive(Clone, Debug)]
@@ -121,20 +125,7 @@ impl PtyPane {
             pixel_height: 0,
         };
 
-        let resolved = resolve_program(&config.program, &config.cwd);
-        let mut cmd = CommandBuilder::new(resolved);
-        cmd.args(&config.args);
-        cmd.cwd(&config.cwd);
-        let mut has_term = false;
-        for (k, v) in &config.env {
-            if k.eq_ignore_ascii_case("TERM") {
-                has_term = true;
-            }
-            cmd.env(k, v);
-        }
-        if !has_term {
-            cmd.env("TERM", "xterm-256color");
-        }
+        let cmd = build_pane_command(&config);
 
         let pair = native_pty_system()
             .openpty(size)
@@ -405,6 +396,49 @@ impl Drop for PtyPane {
         *lock(&self.writer) = None;
         *lock(&self.master) = None;
     }
+}
+
+fn is_stripped_hrn_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper.starts_with("HRN_") && !PRESERVED_HRN_ENV_KEYS.contains(&upper.as_str())
+}
+
+/// Remove inherited `HRN_*` environment variables (except [`PRESERVED_HRN_ENV_KEYS`]) from BOTH
+/// `portable-pty`'s `CommandBuilder` base environment (which includes Windows Registry entries)
+/// and `std::env::vars_os()`. Must run before applying explicit `config.env`.
+fn sanitize_inherited_hrn_env(cmd: &mut CommandBuilder) {
+    let mut to_remove: BTreeSet<OsString> = cmd
+        .iter_full_env_as_str()
+        .filter(|(k, _)| is_stripped_hrn_env_key(k))
+        .map(|(k, _)| OsString::from(k))
+        .collect();
+    for (k, _) in std::env::vars_os() {
+        if is_stripped_hrn_env_key(&k.to_string_lossy()) {
+            to_remove.insert(k);
+        }
+    }
+    for key in to_remove {
+        cmd.env_remove(key);
+    }
+}
+
+fn build_pane_command(config: &PtyPaneConfig) -> CommandBuilder {
+    let resolved = resolve_program(&config.program, &config.cwd);
+    let mut cmd = CommandBuilder::new(resolved);
+    cmd.args(&config.args);
+    cmd.cwd(&config.cwd);
+    sanitize_inherited_hrn_env(&mut cmd);
+    let mut has_term = false;
+    for (k, v) in &config.env {
+        if k.eq_ignore_ascii_case("TERM") {
+            has_term = true;
+        }
+        cmd.env(k, v);
+    }
+    if !has_term {
+        cmd.env("TERM", "xterm-256color");
+    }
+    cmd
 }
 
 fn pty_error(what: &str, err: impl std::fmt::Display) -> HrnError {
@@ -954,5 +988,51 @@ mod tests {
             vt100::MouseProtocolEncoding::Sgr
         );
         assert!(dst.screen().contents().contains("ALT_CONTENT"));
+    }
+
+    #[test]
+    fn sanitize_inherited_hrn_env_strips_privileged_and_keeps_config_profile() {
+        let mut cmd = CommandBuilder::new("echo");
+        cmd.env("HRN_HUB_ADMIN", "1");
+        cmd.env("HRN_MUX_ADMIN_TOKEN", "admin-secret");
+        cmd.env("hrn_ws_token", "ws-secret");
+        cmd.env("HRN_HOOK_TOKEN", "hook-secret");
+        cmd.env("HRN_TAB_ID", "parent-tab");
+        cmd.env("HRN_CONFIG", "/etc/hrn/config.toml");
+        cmd.env("HRN_PROFILE", "work");
+        cmd.env("UNRELATED_VAR", "keep");
+
+        sanitize_inherited_hrn_env(&mut cmd);
+
+        let get = |name: &str| {
+            cmd.iter_full_env_as_str()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.to_owned())
+        };
+        assert_eq!(get("HRN_HUB_ADMIN"), None);
+        assert_eq!(get("HRN_MUX_ADMIN_TOKEN"), None);
+        assert_eq!(get("hrn_ws_token"), None);
+        assert_eq!(get("HRN_HOOK_TOKEN"), None);
+        assert_eq!(get("HRN_TAB_ID"), None);
+        assert_eq!(get("HRN_CONFIG").as_deref(), Some("/etc/hrn/config.toml"));
+        assert_eq!(get("HRN_PROFILE").as_deref(), Some("work"));
+        assert_eq!(get("UNRELATED_VAR").as_deref(), Some("keep"));
+    }
+
+    #[test]
+    fn explicit_config_env_reinjects_allowed_child_hrn_tokens() {
+        let mut cfg = PtyPaneConfig::new("echo", std::env::temp_dir());
+        cfg.env
+            .insert("HRN_TAB_ID".to_owned(), "tab-child".to_owned());
+        cfg.env
+            .insert("HRN_HOOK_TOKEN".to_owned(), "child-hook-tok".to_owned());
+        let cmd = build_pane_command(&cfg);
+        let get = |name: &str| {
+            cmd.iter_full_env_as_str()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.to_owned())
+        };
+        assert_eq!(get("HRN_TAB_ID").as_deref(), Some("tab-child"));
+        assert_eq!(get("HRN_HOOK_TOKEN").as_deref(), Some("child-hook-tok"));
     }
 }

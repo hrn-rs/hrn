@@ -373,3 +373,80 @@ fn arg_quoting_wrappers_and_subshells_cannot_bypass_deny_or_prompt() {
         );
     }
 }
+
+#[test]
+fn env_wrapper_flags_split_string_and_inline_env_cannot_bypass_policy() {
+    let policy = CommandPolicy {
+        patterns: vec![
+            rule("env *", CommandApproval::Allow, &[]),
+            rule("rm -rf *", CommandApproval::Deny, &[]),
+            rule("git push*", CommandApproval::Prompt, &[]),
+        ],
+        allow_compound_commands: true,
+        allowed_env_vars: vec!["SAFE_FLAG".to_owned()],
+    };
+
+    // `-S`, `--split-string`, `-S...`, `--split-string=...`, `-i`, `-u`, `-C`, and `--` must all
+    // unwrap to the inner command so Deny rules still fire.
+    for denied in [
+        "env -S 'rm -rf /'",
+        "env --split-string 'rm -rf /'",
+        "env --split-string='rm -rf /'",
+        "env -S'rm -rf /'",
+        "env -i -u PATH -C /tmp rm -rf /",
+        "env -- LD_PRELOAD=/evil.so rm -rf /",
+        "env -S 'env -i -S \"rm -rf /\"'",
+    ] {
+        assert!(
+            matches!(evaluate(&policy, denied), CommandVerdict::Deny { .. }),
+            "expected Deny for `{denied}`"
+        );
+    }
+
+    // Disallowed inline env vars inside `env` (before `--`, after `--`, or inside `-S`) must
+    // trigger Prompt even when outer `allow "env *"` matches and inner `cargo test` is Default.
+    for prompted in [
+        "env LD_PRELOAD=/evil.so cargo test",
+        "env -- LD_PRELOAD=/evil.so cargo test",
+        "env -i -u PATH -C /repo LD_PRELOAD=/evil.so cargo test",
+        "env -S 'LD_PRELOAD=/evil.so cargo test'",
+        "env --split-string='BASH_ENV=/tmp/pwn cargo test'",
+        // Dynamic `-S` expansions (`$`, `${`, backticks, `\c`) must force Prompt.
+        "env -S 'cargo $ARGS'",
+        "env -S 'cargo ${ARGS}'",
+        "env -S 'cargo `id`'",
+        r"env -S 'cargo test\c'",
+    ] {
+        assert!(
+            matches!(evaluate(&policy, prompted), CommandVerdict::Prompt { .. }),
+            "expected Prompt for `{prompted}`"
+        );
+    }
+
+    // Exceeding the `-S` expansion cap (8) must force Prompt.
+    let repeated_splits = format!("env {} cargo test", ["-S SAFE_FLAG=1"; 9].join(" "));
+    assert!(
+        matches!(
+            evaluate(&policy, &repeated_splits),
+            CommandVerdict::Prompt { .. }
+        ),
+        "expected Prompt when env -S expansions exceed cap: `{repeated_splits}`"
+    );
+
+    // Explicitly allowlisted env var stays allowed.
+    assert_eq!(
+        evaluate(&policy, "env SAFE_FLAG=1 cargo test"),
+        CommandVerdict::Allow
+    );
+    assert_eq!(
+        evaluate(&policy, "env -- SAFE_FLAG=1 cargo test"),
+        CommandVerdict::Allow
+    );
+    assert!(
+        matches!(
+            evaluate(&policy, "env SAFE_FLAG=1 git push origin main"),
+            CommandVerdict::Prompt { .. }
+        ),
+        "inner Prompt rule must still fire with allowlisted env var"
+    );
+}

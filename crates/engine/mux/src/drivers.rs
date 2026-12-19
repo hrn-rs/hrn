@@ -2180,11 +2180,7 @@ mod tests {
         // and --ask-for-approval never for codex (not for leaf subagents).
         agy_ctx.auto_approve = true;
         let agy_on = build_agy_args_with_statusline(hrn_exe, &agy_ctx, false, false).expect("on");
-        assert!(
-            agy_on
-                .iter()
-                .any(|a| a == "--dangerously-skip-permissions")
-        );
+        assert!(agy_on.iter().any(|a| a == "--dangerously-skip-permissions"));
         let agy_leaf =
             build_agy_args_with_statusline(hrn_exe, &agy_ctx, true, false).expect("leaf");
         assert!(

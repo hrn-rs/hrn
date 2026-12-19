@@ -4682,9 +4682,9 @@ impl MuxManager {
                 .ok_or_else(|| HrnError::NotFound(format!("unknown tab `{tab_id}`")))?;
             match &tab.backing {
                 TabBacking::Structured { runtime, .. } => Ok(Arc::clone(runtime)),
-                TabBacking::Pty { pane, .. } if tab.dto.driver == AgentDriverKind::Agy => Err(Some(
-                    (Arc::clone(pane), tab.pending_pty_approval_id.clone()),
-                )),
+                TabBacking::Pty { pane, .. } if tab.dto.driver == AgentDriverKind::Agy => Err(
+                    Some((Arc::clone(pane), tab.pending_pty_approval_id.clone())),
+                ),
                 TabBacking::Pty { .. } | TabBacking::ExternalAcp { .. } => Err(None),
             }
         };
@@ -8144,7 +8144,9 @@ fn detect_agy_permission_prompt(screen: &str) -> Option<String> {
     let ctx_start = header_idx.saturating_sub(2);
     let mut summary_parts = Vec::new();
     for line in bottom.get(ctx_start..header_idx).unwrap_or_default() {
-        let trimmed = line.trim().trim_matches(|c| matches!(c, '│' | '┃' | '─' | '━'));
+        let trimmed = line
+            .trim()
+            .trim_matches(|c| matches!(c, '│' | '┃' | '─' | '━'));
         let trimmed = trimmed.trim();
         if !trimmed.is_empty() && !is_box_rule(trimmed) {
             summary_parts.push(trimmed);
@@ -8265,11 +8267,7 @@ fn transition_agy_pty_to_waiting_input(
     true
 }
 
-fn clear_agy_pty_waiting_input(
-    mgr: &MuxManager,
-    tab_id: &str,
-    next_status: TabStatus,
-) -> bool {
+fn clear_agy_pty_waiting_input(mgr: &MuxManager, tab_id: &str, next_status: TabStatus) -> bool {
     let (notify_enabled, _) = mgr.orchestrator_notify_config();
     let updated = {
         let mut guard = lock_unpoisoned(&mgr.state);

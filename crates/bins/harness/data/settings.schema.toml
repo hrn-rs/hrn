@@ -759,6 +759,7 @@ key = "shell.shell_path"
 type = "string"
 tab = "shell"
 default = ""
+operator_no_loosen = true
 description = "Explicit POSIX shell executable path override for the `bash` tool (overridden by `HRN_SHELL`)."
 
 [[settings]]
@@ -879,6 +880,7 @@ key = "hooks.discover_claude_settings"
 type = "bool"
 tab = "hooks"
 default = false
+operator_no_loosen = true
 description = "Discover Claude Code hook entries from ~/.claude/settings.json."
 
 [[settings]]

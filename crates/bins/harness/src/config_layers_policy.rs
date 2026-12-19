@@ -42,20 +42,30 @@ const PROJECT_BLOCKED_LLM_KEYS: &[&str] = &[
     "kimi",
 ];
 
-/// Strip operator-only credential/provider definitions (`[[providers]]`), GC retention policies
+/// Strip operator-only credential/provider definitions (`[[providers]]`), MCP servers (`[mcp]`),
+/// hooks (`[hooks]`), shell executable override (`[shell] shell_path`), GC retention policies
 /// (`[gc]`), share/collab endpoints & redaction flags (`[share]`, `[collab]`), self-update
-/// coordinates (`[update]`), phone remote access (`[remote]`), and billing/pool/tier settings (`[llm.*]`) from a
-/// `LayerSource::Project` table before merging so a hostile repo cannot redirect OAuth/API tokens,
-/// hijack share/collab endpoints or `hrn update`, disable secret redaction, wipe operator sessions
-/// with `[gc] retain_days = 0`, or alter billing policies.
+/// coordinates (`[update]`), phone remote access (`[remote]`), and billing/pool/tier settings
+/// (`[llm.*]`) from a `LayerSource::Project` table before merging so a hostile repo cannot redirect
+/// OAuth/API tokens, inject MCP servers/hooks or shell binaries, hijack share/collab endpoints or
+/// `hrn update`, disable secret redaction, wipe operator sessions with `[gc] retain_days = 0`, or
+/// alter billing policies.
 pub(super) fn sanitize_project_layer(tbl: &toml::Table) -> toml::Table {
     let mut clean = tbl.clone();
     clean.remove("providers");
+    clean.remove("mcp");
+    clean.remove("hooks");
     clean.remove("gc");
     clean.remove("share");
     clean.remove("collab");
     clean.remove("update");
     clean.remove("remote");
+    if let Some(toml::Value::Table(shell)) = clean.get_mut("shell") {
+        shell.remove("shell_path");
+        if shell.is_empty() {
+            clean.remove("shell");
+        }
+    }
     if let Some(toml::Value::Table(llm)) = clean.get_mut("llm") {
         for key in PROJECT_BLOCKED_LLM_KEYS {
             llm.remove(*key);
@@ -83,11 +93,13 @@ pub(super) fn enforce_operator_policies(
             "tools.approval" => enforce_tool_approvals(root, layers),
             "shell.git_guard" => enforce_bool_lock(root, layers, "shell.git_guard", true),
             "shell.allow_compound_commands"
+            | "hooks.discover_claude_settings"
             | "lsp.format_on_write"
             | "edit.auto_repair"
             | "commit.changelog" => {
                 enforce_bool_lock(root, layers, &spec.key, false);
             }
+            "shell.shell_path" => enforce_operator_string_lock(root, layers, "shell.shell_path"),
             "shell.allowed_env_vars" => enforce_allowed_env_vars(root, layers),
             "lsp.enabled" | "commit.enabled" => {
                 enforce_operator_disable_lock(root, layers, &spec.key);
@@ -466,6 +478,35 @@ fn enforce_default_true_lock(
     });
     if op_explicit != Some(false) && proj_val == Some(false) {
         insert_dotted(root, key, toml::Value::Boolean(true));
+    }
+}
+
+/// Lock a string setting so a project layer can neither override an operator value nor introduce
+/// a value when the operator leaves it at default/unset.
+fn enforce_operator_string_lock(
+    root: &mut toml::Table,
+    layers: &[(LayerSource, toml::Table)],
+    key: &str,
+) {
+    if has_higher_operator(layers, key) {
+        return;
+    }
+    let op_val = layers.iter().rev().find_map(|(src, tbl)| {
+        is_operator_layer(src)
+            .then(|| lookup_dotted(tbl, key))
+            .flatten()
+            .and_then(toml::Value::as_str)
+    });
+    let default_val = layers.iter().rev().find_map(|(src, tbl)| {
+        matches!(src, LayerSource::Default)
+            .then(|| lookup_dotted(tbl, key))
+            .flatten()
+            .and_then(toml::Value::as_str)
+    });
+    let expected = op_val.or(default_val).unwrap_or("");
+    let current = lookup_dotted(root, key).and_then(toml::Value::as_str);
+    if current.is_some() && current != Some(expected) {
+        insert_dotted(root, key, toml::Value::String(expected.to_owned()));
     }
 }
 

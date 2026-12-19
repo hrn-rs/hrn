@@ -52,7 +52,7 @@ const STDERR_LINE_CHARS: usize = 512;
 /// Launch configuration for spawning an opt-in `agy acp --stdio` structured tab session.
 #[derive(Clone, Debug)]
 pub struct AgyAcpLaunchConfig {
-    /// Executable path (`agy.exe` or `cmd.exe` when wrapping a `.cmd` shim on Windows).
+    /// Executable path (`agy.exe` or direct `.cmd` shim path; Rust `std` escapes shim args).
     pub agy_exe: PathBuf,
     /// Optional leading arguments before `["acp", "--stdio"]`.
     pub leading_args: Vec<String>,

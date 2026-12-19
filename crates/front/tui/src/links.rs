@@ -11,7 +11,7 @@ use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Widget};
 use std::collections::HashSet;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const HINT_CHARS: &str = "asdfghjklqwertyuiopzxcvbnm1234567890";
 
@@ -103,7 +103,7 @@ fn extract_osc8(text: &str, out: &mut Vec<(String, Option<String>)>) {
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != url)
             .map(str::to_owned);
-        if is_supported_url(url) {
+        if is_extractable_url(url) {
             out.push((url.to_owned(), label));
         }
         rest = tail;
@@ -125,7 +125,7 @@ fn extract_markdown_links(text: &str, out: &mut Vec<(String, Option<String>)>) {
             continue;
         };
         let url = after_p.get(..close_p).unwrap_or_default().trim();
-        if !label.contains('\n') && !url.contains(char::is_whitespace) && is_supported_url(url) {
+        if !label.contains('\n') && !url.contains(char::is_whitespace) && is_extractable_url(url) {
             let lbl =
                 (!label.trim().is_empty() && label.trim() != url).then(|| label.trim().to_owned());
             out.push((url.to_owned(), lbl));
@@ -143,7 +143,7 @@ fn extract_bare_urls(text: &str, out: &mut Vec<(String, Option<String>)>) {
                     .get(pos..)
                     .unwrap_or_default()
                     .trim_end_matches(['.', ',', ';', ':', ')', ']', '>', '"', '\'', '`', '!']);
-                if candidate.len() > scheme.len() && is_supported_url(candidate) {
+                if candidate.len() > scheme.len() && is_extractable_url(candidate) {
                     out.push((candidate.to_owned(), None));
                 }
             }
@@ -151,7 +151,7 @@ fn extract_bare_urls(text: &str, out: &mut Vec<(String, Option<String>)>) {
     }
 }
 
-fn is_supported_url(url: &str) -> bool {
+fn is_extractable_url(url: &str) -> bool {
     !url.is_empty()
         && !url.chars().any(char::is_control)
         && (url.starts_with("https://")
@@ -161,17 +161,70 @@ fn is_supported_url(url: &str) -> bool {
             || url.starts_with("mailto:"))
 }
 
+/// Validate a URL before handing it to the OS handler: case-insensitive `http://` or `https://`
+/// only, rejecting control characters, whitespace, quotes, backslashes, and angle brackets.
+fn validate_open_url(url: &str) -> Result<(), String> {
+    let scheme_ok = url
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        || url
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"));
+    let unsafe_char = url
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '<' | '>'));
+    if !scheme_ok || unsafe_char {
+        return Err(format!(
+            "refusing to open non-http(s) or unsafe URL `{url}`"
+        ));
+    }
+    Ok(())
+}
+
+/// Build the platform browser launcher command without invoking a shell.
+fn launcher_command(url: &str) -> Command {
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("rundll32.exe");
+        c.args(["url.dll,FileProtocolHandler", url]);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
+
 /// Open `url` using the platform's default handler.
 pub(crate) fn open_url(url: &str) -> Result<(), String> {
-    if !is_supported_url(url) {
-        return Err(format!("unsupported URL `{url}`"));
-    }
+    validate_open_url(url)?;
     #[cfg(windows)]
-    let res = Command::new("cmd").args(["/C", "start", "", url]).spawn();
-    #[cfg(target_os = "macos")]
-    let res = Command::new("open").arg(url).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let res = Command::new("xdg-open").arg(url).spawn();
+    let res = {
+        use std::os::windows::process::CommandExt;
+        // Win32 `CREATE_BREAKAWAY_FROM_JOB` (mirrors `hrn_edge_proc::CREATE_BREAKAWAY_FROM_JOB`).
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        let open = |flags: u32| {
+            let mut cmd = launcher_command(url);
+            cmd.creation_flags(flags).spawn()
+        };
+        // The browser must outlive hrn, which runs inside a kill-on-close job; a parent job that
+        // forbids breakaway makes the flagged spawn fail, then the browser stays in the job.
+        open(CREATE_BREAKAWAY_FROM_JOB).or_else(|_| open(0))
+    };
+    #[cfg(not(windows))]
+    let res = launcher_command(url).spawn();
     res.map(drop)
         .map_err(|e| format!("cannot open `{url}`: {e}"))
 }
@@ -305,5 +358,74 @@ mod tests {
         assert_eq!(links[1].hint, 's');
         assert_eq!(links[1].label.as_deref(), Some("Docs"));
         assert_eq!(links[2].hint, 'd');
+    }
+
+    #[test]
+    fn validate_open_url_rejects_non_http_and_injection_chars() {
+        assert!(validate_open_url("https://example.com/a?x=1&y=2").is_ok());
+        assert!(validate_open_url("http://127.0.0.1:8080/path").is_ok());
+        assert!(validate_open_url("HTTPS://Example.COM/Mixed").is_ok());
+        assert!(validate_open_url("HTTP://example.com").is_ok());
+        for bad in [
+            "",
+            "file:///etc/passwd",
+            "local://1.log",
+            "mailto:user@example.com",
+            "javascript:alert(1)",
+            "https://example.com/a b",
+            "https://example.com/\tbad",
+            "https://example.com/\nwhoami",
+            "https://example.com/\x00",
+            "https://example.com/\"&calc",
+            "https://example.com/'foo",
+            r"https://example.com/a\b",
+            "https://example.com/<tag>",
+        ] {
+            assert!(validate_open_url(bad).is_err(), "must reject `{bad}`");
+        }
+    }
+
+    #[test]
+    fn launcher_command_never_invokes_cmd_shell() {
+        let url = "https://example.com/docs?a=1&b=2";
+        let cmd = launcher_command(url);
+        let prog = cmd.get_program().to_string_lossy().to_ascii_lowercase();
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!matches!(
+            prog.as_str(),
+            "cmd" | "cmd.exe" | "sh" | "bash" | "powershell" | "powershell.exe"
+        ));
+        #[cfg(windows)]
+        assert_eq!(
+            (prog.as_str(), args.as_slice()),
+            (
+                "rundll32.exe",
+                &["url.dll,FileProtocolHandler".to_owned(), url.to_owned()][..]
+            )
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            (prog.as_str(), args.as_slice()),
+            ("open", &[url.to_owned()][..])
+        );
+        #[cfg(all(unix, not(target_os = "macos")))]
+        assert_eq!(
+            (prog.as_str(), args.as_slice()),
+            ("xdg-open", &[url.to_owned()][..])
+        );
+    }
+
+    #[test]
+    fn open_url_rejects_file_and_local_schemes_before_spawn() {
+        for bad in ["file:///etc/passwd", "local://1.log", "mailto:a@b.com"] {
+            let err = open_url(bad).expect_err("scheme must be rejected before spawn");
+            assert!(
+                err.contains("refusing to open"),
+                "unexpected error for `{bad}`: {err}"
+            );
+        }
     }
 }

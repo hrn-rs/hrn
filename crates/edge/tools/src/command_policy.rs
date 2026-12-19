@@ -7,11 +7,11 @@ use hrn_kernel::serde::{Deserialize, Serialize};
 mod parse;
 
 pub use parse::{
-    CommandSegment, SegmentSep, collapse_whitespace, extract_subshell_commands,
+    CommandSegment, SegmentSep, UnwrappedCommand, collapse_whitespace, extract_subshell_commands,
     has_unquoted_output_redirection, has_unquoted_subshell, is_excluded_compound_builtin,
     normalize_command_word, normalize_segment_words, pattern_matches, peel_env_prefixes,
     shell_words, shell_words_quoted, skip_command_wrappers, split_segments, strip_bin_prefix,
-    unwrap_segment_command,
+    unwrap_segment_command, unwrap_segment_detailed,
 };
 
 /// Action taken when a `[shell] patterns` rule matches a shell segment.
@@ -224,13 +224,47 @@ fn eval_segment(
     if matches!(verdict, CommandVerdict::Deny { .. }) {
         return verdict;
     }
-    // Check unwrapped inner command (e.g. `env rm -rf /`, `command git 'push'`, `sudo 'rm' -rf /`)
-    // so an outer `allow "env *"` / `allow "command *"` can NEVER bypass an inner Deny or Prompt.
-    if let Some(unwrapped) = unwrap_segment_command(bare) {
-        let inner = eval_direct_segment(policy, &unwrapped, &[], &unwrapped);
-        verdict = tighten_verdict(verdict, inner);
+    // Check unwrapped inner command (e.g. `env rm -rf /`, `env -S ...`, `command git 'push'`,
+    // `sudo 'rm' -rf /`) so an outer `allow "env *"` / `allow "command *"` can NEVER bypass an
+    // inner Deny, Prompt, dynamic `-S` expansion, or disallowed inline `KEY=VAL` env var.
+    if let Some(unwrapped) = unwrap_segment_detailed(bare) {
+        if unwrapped.force_prompt {
+            verdict = tighten_verdict(
+                verdict,
+                CommandVerdict::Prompt {
+                    reason: "env wrapper uses dynamic split-string expansion".to_owned(),
+                },
+            );
+        }
+        let (inner_env, inner_bare) = peel_env_prefixes(&unwrapped.command);
+        let mut all_env = env_vars.to_vec();
+        for key in unwrapped.env_vars.into_iter().chain(inner_env) {
+            if !all_env.contains(&key) {
+                all_env.push(key);
+            }
+        }
+        let inner = eval_direct_segment(policy, &unwrapped.command, &all_env, &inner_bare);
+        verdict = tighten_verdict(verdict, inner.clone());
         if matches!(verdict, CommandVerdict::Deny { .. }) {
             return verdict;
+        }
+        if matches!(verdict, CommandVerdict::Allow)
+            && matches!(inner, CommandVerdict::Default)
+            && !all_env.is_empty()
+        {
+            for key in &all_env {
+                if !policy.allowed_env_vars.iter().any(|v| v == key) {
+                    verdict = tighten_verdict(
+                        verdict,
+                        CommandVerdict::Prompt {
+                            reason: format!(
+                                "environment variable `{key}` is not in allowed_env_vars"
+                            ),
+                        },
+                    );
+                    break;
+                }
+            }
         }
     }
     if depth < MAX_SUBSHELL_DEPTH {

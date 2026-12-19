@@ -492,30 +492,21 @@ pub(crate) const fn structured_protocol_for_driver(
     }
 }
 
-fn wrap_windows_cmd_shim(path: &Path) -> (PathBuf, Vec<String>) {
-    let clean = strip_windows_extended_prefix(path);
-    #[cfg(windows)]
-    if clean
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
-    {
-        return (
-            PathBuf::from("cmd.exe"),
-            vec!["/C".to_owned(), clean.to_string_lossy().into_owned()],
-        );
-    }
-    (clean, Vec::new())
+/// Strip the Windows extended-length path prefix (`\\?\`) without wrapping `.cmd`/`.bat` shims
+/// in `cmd.exe /C` (Rust `std >= 1.77.2` safely escapes `.cmd`/`.bat` arguments itself; manual
+/// `cmd.exe /C` bypasses `BatBadBut` CVE-2024-24576 protection).
+fn normalize_windows_exe(path: &Path) -> (PathBuf, Vec<String>) {
+    (strip_windows_extended_prefix(path), Vec::new())
 }
 
 /// Resolve native `codex.exe` first, falling back to the npm shim on `PATH` when the vendored
 /// directory layout changes between upstream releases.
 pub(crate) fn resolve_codex_for_app_server() -> Result<(PathBuf, Vec<String>)> {
     if let Ok(native) = resolve_native_codex_binary() {
-        return Ok(wrap_windows_cmd_shim(Path::new(&native)));
+        return Ok(normalize_windows_exe(Path::new(&native)));
     }
     if let Some(shim) = resolve_on_path("codex") {
-        return Ok(wrap_windows_cmd_shim(&shim));
+        return Ok(normalize_windows_exe(&shim));
     }
     Err(HrnError::Config(
         "could not locate `codex` binary on PATH or npm vendor directory".to_owned(),
@@ -523,12 +514,12 @@ pub(crate) fn resolve_codex_for_app_server() -> Result<(PathBuf, Vec<String>)> {
 }
 
 fn resolve_claude_for_stream_json() -> (PathBuf, Vec<String>) {
-    wrap_windows_cmd_shim(Path::new(&resolve_claude_binary()))
+    normalize_windows_exe(Path::new(&resolve_claude_binary()))
 }
 
 fn resolve_agy_for_acp() -> Result<(PathBuf, Vec<String>)> {
     let raw = resolve_agy_binary()?;
-    Ok(wrap_windows_cmd_shim(Path::new(&raw)))
+    Ok(normalize_windows_exe(Path::new(&raw)))
 }
 
 pub(crate) fn strip_windows_extended_prefix(path: &Path) -> PathBuf {
@@ -570,5 +561,64 @@ pub(crate) fn format_event_for_virtual_pane(event: &TabEvent) -> Option<String> 
             Some(format!("\n\x1b[33m[diag] {message}\x1b[0m\n"))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_windows_exe_never_wraps_cmd_or_bat_in_cmd_exe() {
+        for raw in [
+            r"C:\npm\codex.cmd",
+            r"C:\npm\CLAUDE.CMD",
+            r"C:\tools\agy.bat",
+            r"\\?\C:\npm\claude.cmd",
+        ] {
+            let (exe, leading) = normalize_windows_exe(Path::new(raw));
+            assert_ne!(
+                exe.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_ascii_lowercase),
+                Some("cmd.exe".to_owned()),
+                "must never wrap `{raw}` in cmd.exe"
+            );
+            assert!(
+                leading.is_empty(),
+                "must not prepend /C wrapper args for `{raw}`: {leading:?}"
+            );
+        }
+        #[cfg(windows)]
+        {
+            let (exe, _) = normalize_windows_exe(Path::new(r"\\?\C:\npm\claude.cmd"));
+            assert_eq!(exe, PathBuf::from(r"C:\npm\claude.cmd"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cmd_shim_spawn_does_not_execute_injected_metacharacters() {
+        let dir = std::env::temp_dir().join(format!("hrn-cmd-shim-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let shim = dir.join("echo_arg.cmd");
+        let marker = dir.join("injected.txt");
+        std::fs::write(&shim, "@echo off\r\necho %1\r\n").expect("write shim");
+
+        let (exe, leading) = normalize_windows_exe(&shim);
+        let payload = format!("safe & echo INJECTED > \"{}\"", marker.display());
+        let output = std::process::Command::new(exe)
+            .args(leading)
+            .arg(payload)
+            .output()
+            .expect("spawn shim");
+        assert!(
+            !marker.exists(),
+            "metacharacter injection executed! stdout={:?} stderr={:?}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

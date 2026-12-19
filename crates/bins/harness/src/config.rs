@@ -493,11 +493,7 @@ impl Config {
     }
 
     /// Lower a parsed [`ConfigFile`], merge `catalogs` (highest priority first) under it and validate.
-    fn lower_file(
-        file: ConfigFile,
-        home: Option<&Path>,
-        catalogs: Vec<Catalog>,
-    ) -> Result<Self> {
+    fn lower_file(file: ConfigFile, home: Option<&Path>, catalogs: Vec<Catalog>) -> Result<Self> {
         Self::lower_file_with_options(file, home, catalogs, true)
     }
 
@@ -511,8 +507,7 @@ impl Config {
             None => ThinkingLevel::default(),
             Some(raw) => parse_thinking(raw, "thinking")?,
         };
-        let (llm, oauth_logins) =
-            Self::lower_llm(&mut file, home, catalogs, require_default_role)?;
+        let (llm, oauth_logins) = Self::lower_llm(&mut file, home, catalogs, require_default_role)?;
         let (approval_mode, approval_policy) = lower_tools_approval(
             &file.tools.approval_mode,
             file.tools.restricted_folders,
