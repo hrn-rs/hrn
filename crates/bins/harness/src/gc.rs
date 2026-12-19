@@ -79,6 +79,18 @@ pub(crate) fn wal_path_for(db_path: &Path) -> PathBuf {
     PathBuf::from(raw)
 }
 
+/// Outcome of `tab_events.sqlite` inspection or pruning during `hrn gc`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum TabEventsGcStatus {
+    /// Scanned (and pruned if applied) without needing a WAL checkpoint.
+    #[default]
+    Checked,
+    /// Applied pruning and ran `PRAGMA wal_checkpoint(TRUNCATE)`.
+    Checkpointed,
+    /// Skipped because `tab_events.sqlite` exists and no live daemon reported active tabs.
+    SkippedOffline,
+}
+
 /// Summary of one `hrn gc` dry-run or apply execution.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct GcReport {
@@ -108,8 +120,8 @@ pub(crate) struct GcReport {
     pub(crate) stale_lock_bytes: u64,
     /// Whether `wal_checkpoint(TRUNCATE)` + `VACUUM` ran.
     pub(crate) vacuumed: bool,
-    /// Whether `tab_events.sqlite` ran `PRAGMA wal_checkpoint(TRUNCATE)`.
-    pub(crate) tab_events_checkpointed: bool,
+    /// Status of `tab_events.sqlite` GC and WAL checkpointing.
+    pub(crate) tab_events_status: TabEventsGcStatus,
 }
 
 impl GcReport {
@@ -372,15 +384,39 @@ fn estimate_session_bytes(store: &dyn SessionStore, session_id: &str) -> u64 {
     bytes
 }
 
+/// Query the running local daemon (if any) for currently live tab IDs (both PTY and structured).
+/// Returns `None` when no daemon is reachable so callers never prune structured tabs blindly.
+pub(crate) fn list_live_tab_ids(data_dir: &Path) -> Option<HashSet<String>> {
+    let run_file = data_dir.join("run.json");
+    if !run_file.is_file() {
+        return None;
+    }
+    let client = hrn_edge_ipc::IpcClient::from_run_file(&run_file).ok()?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?;
+    let tabs = rt
+        .block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(3), client.list_tabs()).await
+        })
+        .ok()?
+        .ok()?;
+    Some(tabs.into_iter().map(|t| t.id).collect())
+}
+
 /// Run storage garbage collection against `store` and `data_dir`.
 ///
 /// When `apply == false`, performs ZERO database or filesystem writes.
+/// When `active_tabs` is `None`, `tab_events.sqlite` is left untouched so live structured tabs
+/// without `pty_transcript_cursors` entries are never deleted blindly.
 pub(crate) fn run_gc(
     store: &dyn SessionStore,
     data_dir: &Path,
     db_path: Option<&Path>,
     cfg: &GcConfig,
     now_ms: i64,
+    active_tabs: Option<&HashSet<String>>,
     apply: bool,
 ) -> Result<GcReport> {
     let locks = scan_locks(data_dir)?;
@@ -419,7 +455,25 @@ pub(crate) fn run_gc(
         .iter()
         .fold(0u64, |acc, (_, sz)| acc.saturating_add(*sz));
 
-    let tab_events_gc = hrn_mux::gc_tab_events(data_dir, apply)?;
+    let (tab_events_gc, tab_events_status) = match active_tabs {
+        Some(active) => {
+            let gc = hrn_mux::gc_tab_events(data_dir, active, apply)?;
+            let status = if gc.checkpointed {
+                TabEventsGcStatus::Checkpointed
+            } else {
+                TabEventsGcStatus::Checked
+            };
+            (gc, status)
+        }
+        None => (
+            hrn_mux::TabEventsGcReport::default(),
+            if data_dir.join("tab_events.sqlite").is_file() {
+                TabEventsGcStatus::SkippedOffline
+            } else {
+                TabEventsGcStatus::Checked
+            },
+        ),
+    };
 
     let mut report = GcReport {
         applied: apply,
@@ -435,7 +489,7 @@ pub(crate) fn run_gc(
         orphan_artifact_bytes,
         stale_lock_bytes,
         vacuumed: false,
-        tab_events_checkpointed: tab_events_gc.checkpointed,
+        tab_events_status,
     };
 
     if !apply {
@@ -499,13 +553,17 @@ pub(crate) fn format_report(report: &GcReport) -> String {
         "  stale locks ({verb}): {} ({} bytes; {} active skipped)",
         report.stale_locks, report.stale_lock_bytes, report.active_locks_skipped
     );
-    let _ = writeln!(
-        text,
-        "  orphan tab_events ({verb}): {} tabs / {} rows ({} bytes)",
-        report.orphan_tab_events_tabs,
-        report.orphan_tab_events_rows,
-        report.orphan_tab_events_bytes
-    );
+    if report.tab_events_status == TabEventsGcStatus::SkippedOffline {
+        let _ = writeln!(text, "  orphan tab_events: skipped (daemon offline)");
+    } else {
+        let _ = writeln!(
+            text,
+            "  orphan tab_events ({verb}): {} tabs / {} rows ({} bytes)",
+            report.orphan_tab_events_tabs,
+            report.orphan_tab_events_rows,
+            report.orphan_tab_events_bytes
+        );
+    }
     let _ = writeln!(
         text,
         "  total {}: {} bytes",
@@ -526,7 +584,7 @@ pub(crate) fn format_report(report: &GcReport) -> String {
                 "skipped (below threshold)"
             }
         );
-        if report.tab_events_checkpointed {
+        if report.tab_events_status == TabEventsGcStatus::Checkpointed {
             let _ = writeln!(text, "  tab_events wal_checkpoint(TRUNCATE): ran");
         }
     } else if !report.eligible_sessions.is_empty()
@@ -548,7 +606,16 @@ pub(crate) fn run_cli(cfg: &GcConfig, data_dir: &Path, db_path: &Path, apply: bo
     } else {
         SqliteStore::open(db_path)?
     };
-    let report = run_gc(&store, data_dir, Some(db_path), cfg, now_ms(), apply)?;
+    let active_tabs = list_live_tab_ids(data_dir);
+    let report = run_gc(
+        &store,
+        data_dir,
+        Some(db_path),
+        cfg,
+        now_ms(),
+        active_tabs.as_ref(),
+        apply,
+    )?;
     out(&format_report(&report));
     Ok(())
 }

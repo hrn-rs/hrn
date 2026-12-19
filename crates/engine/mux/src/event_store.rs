@@ -606,7 +606,7 @@ fn compact_tab_conn(conn: &Connection, tab_id: &str, keep_latest: usize) -> Resu
 /// Summary of orphan `tab_events.sqlite` inspection or pruning performed by `hrn gc`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TabEventsGcReport {
-    /// Distinct orphan `tab_id`s without a row in `pty_transcript_cursors`.
+    /// Distinct orphan `tab_id`s that are neither in `active_tabs` nor in `pty_transcript_cursors`.
     pub orphan_tabs: usize,
     /// Total orphan rows in `tab_events`.
     pub orphan_rows: usize,
@@ -617,12 +617,17 @@ pub struct TabEventsGcReport {
 }
 
 /// Inspect (when `apply == false`, strictly read-only) or prune orphan `tab_events` rows whose
-/// `tab_id` no longer has a cursor in `pty_transcript_cursors`, then run
+/// `tab_id` is neither in `active_tabs` (preserving live structured tabs that have no PTY
+/// transcript cursor) nor present in `pty_transcript_cursors`, then run
 /// `PRAGMA wal_checkpoint(TRUNCATE)` when `apply == true`.
 ///
 /// # Errors
 /// Returns `HrnError::Store` if `tab_events.sqlite` cannot be opened or updated.
-pub fn gc_tab_events(data_dir: &Path, apply: bool) -> Result<TabEventsGcReport> {
+pub fn gc_tab_events<S: std::hash::BuildHasher>(
+    data_dir: &Path,
+    active_tabs: &HashSet<String, S>,
+    apply: bool,
+) -> Result<TabEventsGcReport> {
     let path = data_dir.join(TAB_EVENTS_FILENAME);
     if !path.is_file() {
         return Ok(TabEventsGcReport::default());
@@ -636,35 +641,17 @@ pub fn gc_tab_events(data_dir: &Path, apply: bool) -> Result<TabEventsGcReport> 
         .map_err(|e| HrnError::Store(format!("open `{}`: {e}", path.display())))?;
     let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
 
-    let has_table = |name: &str| -> bool {
-        conn.query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
-            params![name],
-            |_| Ok(()),
-        )
-        .optional()
-        .ok()
-        .flatten()
-        .is_some()
-    };
-    if !has_table("tab_events") || !has_table("pty_transcript_cursors") {
+    if !sqlite_has_table(&conn, "tab_events") {
         return Ok(TabEventsGcReport::default());
     }
 
-    let (orphan_tabs, orphan_rows, orphan_bytes): (i64, i64, i64) = conn
-        .query_row(
-            "SELECT COUNT(DISTINCT tab_id), COUNT(*), COALESCE(SUM(LENGTH(payload_json)), 0)
-             FROM tab_events
-             WHERE tab_id NOT IN (SELECT tab_id FROM pty_transcript_cursors)",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .map_err(|e| HrnError::Store(format!("scan orphan tab_events: {e}")))?;
+    let live_tabs = collect_live_tabs_for_gc(&conn, active_tabs)?;
+    let (orphan_ids, orphan_rows, orphan_bytes) = scan_orphan_tab_events(&conn, &live_tabs)?;
 
     let mut report = TabEventsGcReport {
-        orphan_tabs: usize::try_from(orphan_tabs.max(0)).unwrap_or(0),
-        orphan_rows: usize::try_from(orphan_rows.max(0)).unwrap_or(0),
-        orphan_bytes: u64::try_from(orphan_bytes.max(0)).unwrap_or(0),
+        orphan_tabs: orphan_ids.len(),
+        orphan_rows,
+        orphan_bytes,
         checkpointed: false,
     };
 
@@ -672,31 +659,111 @@ pub fn gc_tab_events(data_dir: &Path, apply: bool) -> Result<TabEventsGcReport> 
         return Ok(report);
     }
 
-    if report.orphan_rows > 0 {
-        let tx = conn
-            .unchecked_transaction()
-            .map_err(|e| HrnError::Store(format!("begin tab_events gc tx: {e}")))?;
-        tx.execute(
-            "DELETE FROM tab_events
-             WHERE tab_id NOT IN (SELECT tab_id FROM pty_transcript_cursors)",
-            [],
-        )
-        .map_err(|e| HrnError::Store(format!("delete orphan tab_events: {e}")))?;
-        if has_table("pty_transcript_seen") {
-            let _ = tx.execute(
-                "DELETE FROM pty_transcript_seen
-                 WHERE tab_id NOT IN (SELECT tab_id FROM pty_transcript_cursors)",
-                [],
-            );
-        }
-        tx.commit()
-            .map_err(|e| HrnError::Store(format!("commit tab_events gc tx: {e}")))?;
+    if !orphan_ids.is_empty() {
+        delete_orphan_tab_events(&conn, &orphan_ids)?;
     }
 
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
         .map_err(|e| HrnError::Store(format!("checkpoint tab_events WAL: {e}")))?;
     report.checkpointed = true;
     Ok(report)
+}
+
+fn sqlite_has_table(conn: &Connection, name: &str) -> bool {
+    conn.query_row(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+        params![name],
+        |_| Ok(()),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+fn collect_live_tabs_for_gc<S: std::hash::BuildHasher>(
+    conn: &Connection,
+    active_tabs: &HashSet<String, S>,
+) -> Result<HashSet<String>> {
+    let mut live_tabs: HashSet<String> = active_tabs.iter().cloned().collect();
+    if sqlite_has_table(conn, "pty_transcript_cursors") {
+        let mut stmt = conn
+            .prepare("SELECT tab_id FROM pty_transcript_cursors")
+            .map_err(|e| HrnError::Store(format!("list pty_transcript_cursors: {e}")))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| HrnError::Store(format!("query pty_transcript_cursors: {e}")))?;
+        for id in rows.flatten() {
+            live_tabs.insert(id);
+        }
+    }
+    Ok(live_tabs)
+}
+
+fn scan_orphan_tab_events(
+    conn: &Connection,
+    live_tabs: &HashSet<String>,
+) -> Result<(Vec<String>, usize, u64)> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT tab_id, COUNT(*), COALESCE(SUM(LENGTH(payload_json)), 0)
+             FROM tab_events
+             GROUP BY tab_id",
+        )
+        .map_err(|e| HrnError::Store(format!("scan orphan tab_events: {e}")))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(|e| HrnError::Store(format!("query orphan tab_events: {e}")))?;
+    let mut ids = Vec::new();
+    let mut total_rows = 0usize;
+    let mut total_bytes = 0u64;
+    for item in rows {
+        let (tab_id, count, bytes) =
+            item.map_err(|e| HrnError::Store(format!("decode orphan tab_events row: {e}")))?;
+        if !live_tabs.contains(&tab_id) {
+            ids.push(tab_id);
+            total_rows = total_rows.saturating_add(usize::try_from(count.max(0)).unwrap_or(0));
+            total_bytes = total_bytes.saturating_add(u64::try_from(bytes.max(0)).unwrap_or(0));
+        }
+    }
+    Ok((ids, total_rows, total_bytes))
+}
+
+fn delete_orphan_tab_events(conn: &Connection, orphan_ids: &[String]) -> Result<()> {
+    let has_seen = sqlite_has_table(conn, "pty_transcript_seen");
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| HrnError::Store(format!("begin tab_events gc tx: {e}")))?;
+    {
+        let mut del_events = tx
+            .prepare("DELETE FROM tab_events WHERE tab_id = ?1")
+            .map_err(|e| HrnError::Store(format!("prepare delete orphan tab_events: {e}")))?;
+        let mut del_seen = if has_seen {
+            Some(
+                tx.prepare("DELETE FROM pty_transcript_seen WHERE tab_id = ?1")
+                    .map_err(|e| HrnError::Store(format!("prepare delete orphan seen: {e}")))?,
+            )
+        } else {
+            None
+        };
+        for tab_id in orphan_ids {
+            del_events.execute(params![tab_id]).map_err(|e| {
+                HrnError::Store(format!("delete orphan tab_events `{tab_id}`: {e}"))
+            })?;
+            if let Some(stmt) = del_seen.as_mut() {
+                let _ = stmt.execute(params![tab_id]);
+            }
+        }
+    }
+    tx.commit()
+        .map_err(|e| HrnError::Store(format!("commit tab_events gc tx: {e}")))?;
+    Ok(())
 }
 
 /// Persisted resume point for a PTY tab's JSONL transcript tail.
@@ -1041,9 +1108,10 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
 
+        let empty_active = HashSet::new();
         // Missing file -> zero report without creating tab_events.sqlite.
         assert_eq!(
-            gc_tab_events(&dir, false).expect("dry-run missing"),
+            gc_tab_events(&dir, &empty_active, false).expect("dry-run missing"),
             TabEventsGcReport::default()
         );
         assert!(!dir.join(TAB_EVENTS_FILENAME).exists());
@@ -1093,7 +1161,7 @@ mod tests {
             .expect("append orphan");
         drop(store);
 
-        let dry = gc_tab_events(&dir, false).expect("dry-run");
+        let dry = gc_tab_events(&dir, &empty_active, false).expect("dry-run");
         assert_eq!(dry.orphan_tabs, 1);
         assert_eq!(dry.orphan_rows, 1);
         assert!(dry.orphan_bytes > 0);
@@ -1107,7 +1175,7 @@ mod tests {
         );
         drop(reopened);
 
-        let applied = gc_tab_events(&dir, true).expect("apply");
+        let applied = gc_tab_events(&dir, &empty_active, true).expect("apply");
         assert_eq!(applied.orphan_tabs, 1);
         assert_eq!(applied.orphan_rows, 1);
         assert!(applied.checkpointed);
@@ -1115,6 +1183,75 @@ mod tests {
         let reopened = TabEventStore::open(&dir).expect("reopen after apply");
         assert_eq!(reopened.last_seq("tab_orphan"), 0);
         assert_eq!(reopened.last_seq("tab_live"), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_tab_events_preserves_live_structured_tab_without_transcript_cursor() {
+        let dir = std::env::temp_dir().join(format!(
+            "hrn-tab-gc-structured-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let store = TabEventStore::open(&dir).expect("open");
+        // Live structured tab has events in tab_events but NO row in pty_transcript_cursors.
+        store
+            .append(
+                "tab_structured_live",
+                EventMeta::default(),
+                TabEvent::TurnDone {
+                    turn_id: "t-struct".to_owned(),
+                    model: Some("claude-sonnet".to_owned()),
+                    text: "live structured response".to_owned(),
+                    usage: None,
+                    context_window: None,
+                    context_used: None,
+                },
+            )
+            .expect("append structured");
+        assert!(
+            store
+                .load_transcript_cursor("tab_structured_live")
+                .is_none()
+        );
+
+        // Dead tab has neither cursor nor active entry.
+        store
+            .append(
+                "tab_dead",
+                EventMeta::default(),
+                TabEvent::TurnDone {
+                    turn_id: "t-dead".to_owned(),
+                    model: None,
+                    text: "dead payload".to_owned(),
+                    usage: None,
+                    context_window: None,
+                    context_used: None,
+                },
+            )
+            .expect("append dead");
+        drop(store);
+
+        let active: HashSet<String> = ["tab_structured_live".to_owned()].into();
+        let dry = gc_tab_events(&dir, &active, false).expect("dry-run");
+        assert_eq!(dry.orphan_tabs, 1);
+        assert_eq!(dry.orphan_rows, 1);
+        assert!(!dry.checkpointed);
+
+        let applied = gc_tab_events(&dir, &active, true).expect("apply");
+        assert_eq!(applied.orphan_tabs, 1);
+        assert_eq!(applied.orphan_rows, 1);
+        assert!(applied.checkpointed);
+
+        let reopened = TabEventStore::open(&dir).expect("reopen");
+        assert_eq!(
+            reopened.last_seq("tab_structured_live"),
+            1,
+            "live structured tab events must not be deleted without pty_transcript_cursors"
+        );
+        assert_eq!(reopened.last_seq("tab_dead"), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

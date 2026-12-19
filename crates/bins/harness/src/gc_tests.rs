@@ -130,8 +130,16 @@ fn gc_dry_run_no_writes() {
     };
 
     let ro_store = SqliteStore::open_read_only(&db_path).expect("open ro");
-    let report =
-        run_gc(&ro_store, &data_dir, Some(&db_path), &cfg, NOW_MS, false).expect("dry-run gc");
+    let report = run_gc(
+        &ro_store,
+        &data_dir,
+        Some(&db_path),
+        &cfg,
+        NOW_MS,
+        None,
+        false,
+    )
+    .expect("dry-run gc");
     drop(ro_store);
 
     assert!(!report.applied);
@@ -166,7 +174,7 @@ fn gc_retains_newest_per_cwd() {
         retain_newest_global: 1,
         vacuum_reclaim_bytes: 1,
     };
-    let report = run_gc(&store, &data_dir, None, &cfg, NOW_MS, true).expect("apply gc");
+    let report = run_gc(&store, &data_dir, None, &cfg, NOW_MS, None, true).expect("apply gc");
     assert!(report.applied);
     assert!(report.vacuumed);
 
@@ -212,7 +220,7 @@ fn gc_keeps_pinned() {
         retain_newest_global: 0,
         vacuum_reclaim_bytes: 10_000_000,
     };
-    let report = run_gc(&store, &data_dir, None, &cfg, NOW_MS, true).expect("apply gc");
+    let report = run_gc(&store, &data_dir, None, &cfg, NOW_MS, None, true).expect("apply gc");
     assert_eq!(report.eligible_sessions, vec!["unpinned_old"]);
     assert_eq!(report.active_locks_skipped, 1);
     assert!(store.get_session("pinned_old").expect("get").is_some());
@@ -248,7 +256,7 @@ fn gc_removes_orphan_artifacts() {
     .expect("write lock");
 
     let cfg = GcConfig::default();
-    let report = run_gc(&store, &data_dir, None, &cfg, NOW_MS, true).expect("apply gc");
+    let report = run_gc(&store, &data_dir, None, &cfg, NOW_MS, None, true).expect("apply gc");
     assert_eq!(report.orphan_artifacts, 2);
     assert_eq!(report.stale_locks, 1);
 
@@ -405,6 +413,7 @@ fn gc_dry_run_with_wal_without_shm_writes_nothing() {
         Some(&db_path),
         &cfg,
         NOW_MS,
+        None,
         false,
     )
     .expect("dry-run gc");
@@ -445,6 +454,7 @@ fn gc_dry_run_with_wal_without_shm_writes_nothing() {
         Some(&db_path),
         &keep_all_cfg,
         NOW_MS,
+        None,
         true,
     )
     .expect("apply gc vacuum on custom db wal");
@@ -489,7 +499,7 @@ fn gc_protects_root_with_pinned_or_locked_child() {
         retain_newest_global: 0,
         vacuum_reclaim_bytes: 10_000_000,
     };
-    let report = run_gc(&store, &data_dir, None, &cfg, NOW_MS, true).expect("apply gc");
+    let report = run_gc(&store, &data_dir, None, &cfg, NOW_MS, None, true).expect("apply gc");
     assert_eq!(report.eligible_sessions, vec!["root_deletable"]);
     assert!(store.get_session("root_pin_child").expect("get").is_some());
     assert!(store.get_session("child_pinned").expect("get").is_some());
