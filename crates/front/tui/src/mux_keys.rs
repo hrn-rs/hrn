@@ -189,10 +189,13 @@ pub(crate) fn encode_key_for_pty(key: KeyEvent) -> Vec<u8> {
 }
 
 /// Encode pasted text wrapped in ANSI bracketed-paste delimiters (`\x1b[200~`..`\x1b[201~`).
+///
+/// Raw ESC (`0x1b`) bytes inside `text` are dropped so embedded `\x1b[201~` sequences cannot
+/// close bracketed paste early.
 pub(crate) fn encode_bracketed_paste(text: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len() + 12);
     out.extend_from_slice(b"\x1b[200~");
-    out.extend_from_slice(text.as_bytes());
+    out.extend(text.bytes().filter(|&b| b != 0x1b));
     out.extend_from_slice(b"\x1b[201~");
     out
 }
@@ -497,6 +500,14 @@ mod tests {
             b"\r"
         );
         assert_eq!(
+            encode_key_for_pty(key(KeyCode::Enter, KeyModifiers::SHIFT)),
+            b"\r"
+        );
+        assert_eq!(
+            encode_key_for_pty(key(KeyCode::Enter, KeyModifiers::ALT)),
+            b"\x1b\r"
+        );
+        assert_eq!(
             encode_key_for_pty(key(KeyCode::Char('c'), KeyModifiers::CONTROL)),
             vec![0x03]
         );
@@ -519,6 +530,10 @@ mod tests {
         assert_eq!(
             encode_bracketed_paste("hi\nthere"),
             b"\x1b[200~hi\nthere\x1b[201~"
+        );
+        assert_eq!(
+            encode_bracketed_paste("hi\x1b[201~there\x1b[200~!"),
+            b"\x1b[200~hi[201~there[200~!\x1b[201~"
         );
     }
 

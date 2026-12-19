@@ -240,16 +240,14 @@ impl PtyPane {
 
     /// Write `text` wrapped in ANSI bracketed paste delimiters (`\x1b[200~` ... `\x1b[201~`).
     ///
+    /// Raw ESC (`0x1b`) bytes inside `text` are stripped so embedded `\x1b[201~` (or nested
+    /// sequences) cannot terminate bracketed paste early or inject terminal control sequences.
+    ///
     /// # Errors
     ///
     /// Returns an error if the PTY writer is closed or writing fails.
     pub fn write_bracketed_paste(&self, text: &str) -> Result<()> {
-        let mut payload = Vec::with_capacity(
-            BRACKETED_PASTE_START.len() + text.len() + BRACKETED_PASTE_END.len(),
-        );
-        payload.extend_from_slice(BRACKETED_PASTE_START);
-        payload.extend_from_slice(text.as_bytes());
-        payload.extend_from_slice(BRACKETED_PASTE_END);
+        let payload = encode_bracketed_paste_bytes(text);
         self.write_input(&payload)
     }
 
@@ -754,6 +752,15 @@ pub(crate) fn read_loop(
     }
 }
 
+fn encode_bracketed_paste_bytes(text: &str) -> Vec<u8> {
+    let mut payload =
+        Vec::with_capacity(BRACKETED_PASTE_START.len() + text.len() + BRACKETED_PASTE_END.len());
+    payload.extend_from_slice(BRACKETED_PASTE_START);
+    payload.extend(text.bytes().filter(|&b| b != 0x1b));
+    payload.extend_from_slice(BRACKETED_PASTE_END);
+    payload
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -894,6 +901,22 @@ mod tests {
         assert!(
             shared_job.is_active(),
             "killing one pane must not terminate a shared ProcessJob"
+        );
+    }
+
+    #[test]
+    fn bracketed_paste_strips_embedded_escape_and_end_markers() {
+        assert_eq!(
+            encode_bracketed_paste_bytes("hi\nthere"),
+            b"\x1b[200~hi\nthere\x1b[201~"
+        );
+        assert_eq!(
+            encode_bracketed_paste_bytes("a\x1b[201~b\x1b[200~c"),
+            b"\x1b[200~a[201~b[200~c\x1b[201~"
+        );
+        assert_eq!(
+            encode_bracketed_paste_bytes("x\x1b[\x1b[201~201~привет"),
+            "\x1b[200~x[[201~201~привет\x1b[201~".as_bytes()
         );
     }
 

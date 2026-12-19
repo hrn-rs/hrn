@@ -5,8 +5,8 @@
 use crate::config_store::{detect_available_drivers, normalize_mux_config};
 use crate::drivers::{
     CleanupGuard, PASTE_ENTER_DELAY, TabLaunchContext, TabLaunchRole, build_launch_spec,
-    build_structured_tab_env, graceful_exit_pane, spawn_claude_trust_watcher,
-    submit_prompt_to_pane, system_prompt_for_role,
+    build_structured_tab_env, graceful_exit_pane, paste_enter_delay_for,
+    spawn_claude_trust_watcher, submit_prompt_to_pane, system_prompt_for_role,
 };
 use crate::event_store::{DEFAULT_REPLAY_LIMIT, EventMeta, TabEventStore, apply_artifact_spills};
 use crate::hooks::{parse_hook_event, read_last_assistant_from_transcript};
@@ -6081,15 +6081,17 @@ impl MuxBackend for MuxBackendHandle {
                     .map_err(|e| HrnError::Config(format!("invalid base64 input: {e}")))?;
                 pty.write_input(&bytes)?;
             }
+            let mut enter_delay = PASTE_ENTER_DELAY;
             if let Some(text) = req.text {
                 if req.bracketed_paste {
+                    enter_delay = paste_enter_delay_for(&text);
                     pty.write_bracketed_paste(&text)?;
                 } else {
                     pty.write_input(text.as_bytes())?;
                 }
             }
             if req.submit_enter {
-                tokio::time::sleep(PASTE_ENTER_DELAY).await;
+                tokio::time::sleep(enter_delay).await;
                 pty.write_input(b"\r")?;
             }
             Ok(())

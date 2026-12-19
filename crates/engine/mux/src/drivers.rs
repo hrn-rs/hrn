@@ -16,9 +16,42 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-/// Mandatory delay between bracketed-paste end (`\x1b[201~`) and `\r` submission so interactive
+/// Base delay between bracketed-paste end (`\x1b[201~`) and `\r` submission so interactive
 /// TUI input editors commit pasted text before evaluating Enter.
 pub(crate) const PASTE_ENTER_DELAY: Duration = Duration::from_millis(200);
+/// Upper bound on adaptive bracketed-paste submit delay for long/multiline prompts.
+const PASTE_ENTER_MAX_DELAY: Duration = Duration::from_millis(1200);
+
+fn count_line_breaks(text: &str) -> u64 {
+    let bytes = text.as_bytes();
+    let mut count = 0u64;
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        match b {
+            b'\r' => {
+                count = count.saturating_add(1);
+                if bytes.get(i + 1) == Some(&b'\n') {
+                    i += 1;
+                }
+            }
+            b'\n' => count = count.saturating_add(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    count
+}
+
+/// Compute the adaptive delay between bracketed-paste end (`\x1b[201~`) and `\r` submission so
+/// `claude`/`agy`/`codex` TUIs finish closing paste mode before evaluating Enter.
+pub(crate) fn paste_enter_delay_for(text: &str) -> Duration {
+    let line_bonus_ms = count_line_breaks(text).saturating_mul(20);
+    let size_bonus_ms = u64::try_from(text.len() / 64).unwrap_or(u64::MAX);
+    PASTE_ENTER_DELAY
+        .saturating_add(Duration::from_millis(line_bonus_ms))
+        .saturating_add(Duration::from_millis(size_bonus_ms))
+        .min(PASTE_ENTER_MAX_DELAY)
+}
 const CLAUDE_TRUST_SETTLE_DELAY: Duration = Duration::from_millis(350);
 const CLAUDE_TRUST_ARROW_DELAY: Duration = Duration::from_millis(250);
 const CLAUDE_TRUST_CONFIRM_DELAY: Duration = Duration::from_millis(150);
@@ -1348,7 +1381,7 @@ pub(crate) async fn submit_prompt_to_pane(
         return Ok(());
     }
     pane.write_bracketed_paste(prompt)?;
-    tokio::time::sleep(PASTE_ENTER_DELAY).await;
+    tokio::time::sleep(paste_enter_delay_for(prompt)).await;
     pane.write_input(b"\r")
 }
 
@@ -2348,5 +2381,25 @@ mod tests {
         assert_eq!(strip_deleted_suffix(gone.clone()), gone);
         assert_eq!(strip_deleted_suffix(live.clone()), live);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paste_enter_delay_scales_with_lines_and_size_and_caps() {
+        assert_eq!(paste_enter_delay_for(""), PASTE_ENTER_DELAY);
+        assert_eq!(paste_enter_delay_for("hello"), PASTE_ENTER_DELAY);
+        // CRLF counts as one line break, not two.
+        assert_eq!(
+            paste_enter_delay_for("a\r\nb\r\nc"),
+            PASTE_ENTER_DELAY + Duration::from_millis(40)
+        );
+        let multiline = (0..10)
+            .map(|i| format!("line-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let delay = paste_enter_delay_for(&multiline);
+        assert!(delay > PASTE_ENTER_DELAY);
+        assert!(delay < PASTE_ENTER_MAX_DELAY);
+        let huge = "x".repeat(64 * 1024);
+        assert_eq!(paste_enter_delay_for(&huge), PASTE_ENTER_MAX_DELAY);
     }
 }
