@@ -182,6 +182,10 @@ async fn handle_req(state: Arc<ControlState>, req: Request<Incoming>) -> Respons
                 Err(err) => err_to_response(PROFILE, &err),
             }
         }
-        _ => json_error(PROFILE, StatusCode::NOT_FOUND, "unknown relay control route"),
+        _ => json_error(
+            PROFILE,
+            StatusCode::NOT_FOUND,
+            "unknown relay control route",
+        ),
     }
 }

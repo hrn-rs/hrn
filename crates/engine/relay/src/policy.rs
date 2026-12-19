@@ -78,7 +78,10 @@ impl PolicyGuard {
     /// Collect filesystem paths of workspaces OUTSIDE this source's allowlist so [`crate::dlp::DlpRedactor`]
     /// can scrub any accidental cross-workspace path references.
     #[must_use]
-    pub fn disallowed_workspace_paths(&self, workspaces: &[hrn_edge_ipc::WorkspaceDto]) -> Vec<String> {
+    pub fn disallowed_workspace_paths(
+        &self,
+        workspaces: &[hrn_edge_ipc::WorkspaceDto],
+    ) -> Vec<String> {
         workspaces
             .iter()
             .filter(|ws| !self.is_workspace_allowed(&ws.id))
@@ -156,7 +159,8 @@ impl PolicyGuard {
         let requested = req.max_tool_calls.unwrap_or(allowed_tools);
         req.max_tool_calls = Some(requested.min(allowed_tools));
         if req.provider_override.is_none() {
-            req.provider_override.clone_from(&self.source.provider_override);
+            req.provider_override
+                .clone_from(&self.source.provider_override);
         }
     }
 }

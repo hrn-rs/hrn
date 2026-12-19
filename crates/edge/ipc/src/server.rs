@@ -221,9 +221,7 @@ async fn handle_request(state: Arc<ServerState>, req: Request<Incoming>) -> Resp
             None => mux_disabled_response(),
         };
     }
-    if method == Method::POST
-        && matches!(segs.as_slice(), ["v1", "tabs", _, "side-query"])
-    {
+    if method == Method::POST && matches!(segs.as_slice(), ["v1", "tabs", _, "side-query"]) {
         return match &state.mux {
             Some(mux) => {
                 handle_tab_side_query_request(mux, &state.token, segs.as_slice(), req).await

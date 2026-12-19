@@ -530,12 +530,10 @@ impl MuxBackend for MockMuxBackend {
         req: hrn_edge_ipc::SideQueryRequest,
         caller_is_relay: bool,
     ) -> BoxFuture<Result<hrn_edge_ipc::SideQueryResponse>> {
-        let belongs = self
-            .tabs
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|t| t.id == tab_id && t.workspace_id.as_deref() == Some(workspace_id.as_str()));
+        let belongs =
+            self.tabs.lock().unwrap().iter().any(|t| {
+                t.id == tab_id && t.workspace_id.as_deref() == Some(workspace_id.as_str())
+            });
         if !belongs {
             return Box::pin(async move {
                 Err(HrnError::Auth(format!(
@@ -1554,17 +1552,37 @@ async fn side_query_route_enforces_admin_and_ws_scope_readonly_and_no_tab_mutati
     for (path, tok, label) in [
         ("/v1/tabs/tab_2/side-query", Some("ws-tok-1"), "other ws"),
         ("/v1/tabs/tab_0/side-query", Some("ws-tok-1"), "director"),
-        ("/v1/tabs/tab_999/side-query", Some("ws-tok-1"), "unknown tab no oracle"),
-        ("/v1/tabs/tab_1/side-query", Some("tab-tok-1"), "L1 tab token"),
-        ("/v1/tabs/tab_1/side-query", Some("hook-tok-1"), "hook token"),
-        ("/v1/ws/ws_1/tabs/tab_2/side-query", Some("ws-tok-1"), "ws scoped cross-ws"),
+        (
+            "/v1/tabs/tab_999/side-query",
+            Some("ws-tok-1"),
+            "unknown tab no oracle",
+        ),
+        (
+            "/v1/tabs/tab_1/side-query",
+            Some("tab-tok-1"),
+            "L1 tab token",
+        ),
+        (
+            "/v1/tabs/tab_1/side-query",
+            Some("hook-tok-1"),
+            "hook token",
+        ),
+        (
+            "/v1/ws/ws_1/tabs/tab_2/side-query",
+            Some("ws-tok-1"),
+            "ws scoped cross-ws",
+        ),
     ] {
         let (status, _) = raw_post_side_query(handle.addr(), path, tok, &[], body).await;
-        assert!(status.contains(" 403"), "{label} ({path}): expected 403, got {status}");
+        assert!(
+            status.contains(" 403"),
+            "{label} ({path}): expected 403, got {status}"
+        );
     }
 
     // 5. Missing bearer token -> 401; Origin header -> 403; read_only=false -> 403.
-    let (no_auth, _) = raw_post_side_query(handle.addr(), "/v1/tabs/tab_1/side-query", None, &[], body).await;
+    let (no_auth, _) =
+        raw_post_side_query(handle.addr(), "/v1/tabs/tab_1/side-query", None, &[], body).await;
     assert!(no_auth.contains(" 401"), "missing auth: {no_auth}");
 
     let (origin_rej, _) = raw_post_side_query(

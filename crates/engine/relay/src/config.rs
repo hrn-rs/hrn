@@ -328,8 +328,8 @@ impl RelayFileConfig {
 
     /// Parse and validate a `relay.toml` document from text.
     pub fn parse_toml(raw: &str) -> Result<Self> {
-        let cfg: Self = toml::from_str(raw)
-            .map_err(|e| HrnError::Config(format!("parse relay.toml: {e}")))?;
+        let cfg: Self =
+            toml::from_str(raw).map_err(|e| HrnError::Config(format!("parse relay.toml: {e}")))?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -340,7 +340,9 @@ impl RelayFileConfig {
         for src in &self.sources {
             let id = src.id.trim();
             if id.is_empty() {
-                return Err(HrnError::Config("relay source `id` must not be empty".to_owned()));
+                return Err(HrnError::Config(
+                    "relay source `id` must not be empty".to_owned(),
+                ));
             }
             if !seen.insert(id.to_owned()) {
                 return Err(HrnError::Config(format!(
@@ -360,10 +362,16 @@ impl RelayFileConfig {
                 }
             }
         }
-        if let Some(listen) = self.control.listen.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let addr: std::net::SocketAddr = listen.parse().map_err(|e| {
-                HrnError::Config(format!("invalid control.listen `{listen}`: {e}"))
-            })?;
+        if let Some(listen) = self
+            .control
+            .listen
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let addr: std::net::SocketAddr = listen
+                .parse()
+                .map_err(|e| HrnError::Config(format!("invalid control.listen `{listen}`: {e}")))?;
             if !addr.ip().is_loopback() {
                 return Err(HrnError::Auth(format!(
                     "refusing to bind relay control server to non-loopback `{addr}`"
@@ -378,9 +386,7 @@ impl RelayFileConfig {
             }
             grep_regex::RegexMatcherBuilder::new()
                 .build(pattern.trim())
-                .map_err(|e| {
-                    HrnError::Config(format!("invalid dlp regex for `{label}`: {e}"))
-                })?;
+                .map_err(|e| HrnError::Config(format!("invalid dlp regex for `{label}`: {e}")))?;
         }
         Ok(())
     }

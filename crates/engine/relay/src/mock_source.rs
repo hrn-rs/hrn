@@ -153,10 +153,14 @@ impl ChatSource for LoopbackMockSource {
         let tid = thread_id.to_owned();
         let ctx = {
             let st = lock_unpoisoned(&self.state);
-            let mut base = st.threads.get(&tid).cloned().unwrap_or_else(|| ThreadContext {
-                thread_id: tid.clone(),
-                ..ThreadContext::default()
-            });
+            let mut base = st
+                .threads
+                .get(&tid)
+                .cloned()
+                .unwrap_or_else(|| ThreadContext {
+                    thread_id: tid.clone(),
+                    ..ThreadContext::default()
+                });
             if base.messages.len() > limit {
                 let start = base.messages.len().saturating_sub(limit);
                 base.messages = base.messages.split_off(start);

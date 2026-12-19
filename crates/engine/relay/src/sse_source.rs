@@ -125,7 +125,9 @@ impl SseTrackerSource {
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("JSON-RPC error");
-            return Err(HrnError::Io(format!("JSON-RPC {method} error ({code}): {msg}")));
+            return Err(HrnError::Io(format!(
+                "JSON-RPC {method} error ({code}): {msg}"
+            )));
         }
         Ok(val.get("result").cloned().unwrap_or(Value::Null))
     }
@@ -180,11 +182,8 @@ impl ChatSource for SseTrackerSource {
                                 if let Some(r) = sse.retry_ms {
                                     server_retry_ms = Some(r);
                                 }
-                                if let Some(id) = sse
-                                    .id
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
+                                if let Some(id) =
+                                    sse.id.as_deref().map(str::trim).filter(|s| !s.is_empty())
                                 {
                                     cursor = Some(id.to_owned());
                                 }
@@ -208,7 +207,8 @@ impl ChatSource for SseTrackerSource {
                     if task_cancel.is_cancelled() || tx.is_closed() {
                         break;
                     }
-                    let delay = compute_reconnect_backoff(attempt, base_ms, max_ms, server_retry_ms);
+                    let delay =
+                        compute_reconnect_backoff(attempt, base_ms, max_ms, server_retry_ms);
                     attempt = attempt.saturating_add(1);
                     tokio::select! {
                         () = task_cancel.cancelled() => break,
@@ -241,7 +241,10 @@ impl ChatSource for SseTrackerSource {
                     token,
                 };
                 helper
-                    .post_json_rpc("tracker.fetch_thread", json!({ "thread_id": tid, "limit": limit }))
+                    .post_json_rpc(
+                        "tracker.fetch_thread",
+                        json!({ "thread_id": tid, "limit": limit }),
+                    )
                     .await?
             } else {
                 let resp = http
@@ -290,15 +293,10 @@ impl ChatSource for SseTrackerSource {
                 return Ok(decode_claim_outcome(&val, &eid));
             }
             let body = Bytes::from(serde_json::to_vec(&payload)?);
-            let resp = http
-                .post_raw(&url, &headers, body, HTTP_OP_TIMEOUT)
-                .await?;
+            let resp = http.post_raw(&url, &headers, body, HTTP_OP_TIMEOUT).await?;
             if resp.status == StatusCode::CONFLICT {
                 let val: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
-                let owner = val
-                    .get("owner")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
+                let owner = val.get("owner").and_then(Value::as_str).map(str::to_owned);
                 return Ok(ClaimOutcome::AlreadyClaimed { owner });
             }
             if !resp.status.is_success() {
@@ -337,9 +335,7 @@ impl ChatSource for SseTrackerSource {
                 helper.post_json_rpc("tracker.post_reply", payload).await?
             } else {
                 let body = Bytes::from(serde_json::to_vec(&payload)?);
-                let resp = http
-                    .post_raw(&url, &headers, body, HTTP_OP_TIMEOUT)
-                    .await?;
+                let resp = http.post_raw(&url, &headers, body, HTTP_OP_TIMEOUT).await?;
                 if !resp.status.is_success() {
                     return Err(resp.status_error());
                 }
@@ -394,11 +390,13 @@ pub fn parse_sse_chat_event(source_id: &str, sse: &SseEvent) -> Option<IncomingC
             .then_some(canonical);
     }
 
-    let event_id = str_any(&val, &["event_id", "id"])
-        .or_else(|| sse.id.clone())?;
-    let thread_id = str_any(&val, &["thread_id", "issue_id", "ticket_id", "conversation_id"])?;
-    let message_id = str_any(&val, &["message_id", "comment_id", "id"])
-        .unwrap_or_else(|| event_id.clone());
+    let event_id = str_any(&val, &["event_id", "id"]).or_else(|| sse.id.clone())?;
+    let thread_id = str_any(
+        &val,
+        &["thread_id", "issue_id", "ticket_id", "conversation_id"],
+    )?;
+    let message_id =
+        str_any(&val, &["message_id", "comment_id", "id"]).unwrap_or_else(|| event_id.clone());
     let parent_message_id = str_any(&val, &["parent_message_id", "reply_to", "in_reply_to"]);
     let author_id = str_any(&val, &["author_id", "author", "user_id", "sender"])
         .unwrap_or_else(|| "unknown".to_owned());
@@ -476,7 +474,10 @@ fn decode_thread_context(thread_id: &str, val: &Value) -> ThreadContext {
                         .unwrap_or_else(|| "unknown".to_owned()),
                     author_name: str_any(item, &["author_name", "sender_name"]),
                     body: str_any(item, &["body", "text", "content"]).unwrap_or_default(),
-                    timestamp_ms: item.get("timestamp_ms").and_then(Value::as_u64).unwrap_or(0),
+                    timestamp_ms: item
+                        .get("timestamp_ms")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
                 })
                 .collect()
         })
@@ -490,7 +491,10 @@ fn decode_thread_context(thread_id: &str, val: &Value) -> ThreadContext {
 }
 
 fn decode_claim_outcome(val: &Value, event_id: &str) -> ClaimOutcome {
-    let status = val.get("status").and_then(Value::as_str).unwrap_or("claimed");
+    let status = val
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("claimed");
     if status.eq_ignore_ascii_case("already_claimed")
         || val.get("claimed").and_then(Value::as_bool) == Some(false)
     {

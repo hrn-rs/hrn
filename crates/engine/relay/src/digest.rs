@@ -59,7 +59,12 @@ impl DigestBuilder {
             .or_else(|| thread.and_then(|t| t.title.as_deref()))
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|t| format!("Thread title: {}\n", neutralize(&clip_chars(t, 200), &nonce)))
+            .map(|t| {
+                format!(
+                    "Thread title: {}\n",
+                    neutralize(&clip_chars(t, 200), &nonce)
+                )
+            })
             .unwrap_or_default();
 
         let prompt = format!(
@@ -88,7 +93,12 @@ impl DigestBuilder {
         }
         let mut out = String::new();
         let _ = writeln!(out, "Thread `{}`", neutralize(&ctx.thread_id, nonce));
-        if let Some(title) = ctx.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(title) = ctx
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let _ = writeln!(out, "Title: {}", neutralize(&clip_chars(title, 200), nonce));
         }
         if !ctx.labels.is_empty() {

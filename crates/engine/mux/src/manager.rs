@@ -25,9 +25,7 @@ use crate::session_store::{
     record_matches_workspace, resolve_session_id, save_persisted_state, upsert_subdirector_history,
     validate_resume_id,
 };
-use crate::side_query::{
-    MAX_CONCURRENT_SIDE_QUERIES, TabSideSnapshot, execute_side_query,
-};
+use crate::side_query::{MAX_CONCURRENT_SIDE_QUERIES, TabSideSnapshot, execute_side_query};
 use crate::structured::{
     PromptClaim, StructuredSpawnSpec, StructuredTabRuntime, default_transport_for_driver,
     format_event_for_virtual_pane, spawn_structured_session, structured_protocol_for_driver,
@@ -51,11 +49,10 @@ use hrn_edge_ipc::{
     PruneTabsResponse, PtyInputRequest, RestartTabFailure, RestartTabRequest, RestartTabsRequest,
     RestartTabsResponse, SavedWorkspaceDto, SendPromptRequest, SendPromptResponse,
     SideQueryRequest, SideQueryResponse, StructuredProtocol, SubBatchRequest, SubResultDto,
-    SubSpawnRequest, SubWaitRequest,
-    SubagentPaneDto, SubagentStatus, SubagentTier, SwitchTransportRequest, TabApproveRequest,
-    TabAskAnswerRequest, TabAttention, TabDto, TabEvent, TabEventEnvelope, TabEventsAttachment,
-    TabRole, TabSessionActionRequest, TabStatus, TabTransport, WaitTabsRequest, WaitTabsResponse,
-    WorkspaceDto, generate_token,
+    SubSpawnRequest, SubWaitRequest, SubagentPaneDto, SubagentStatus, SubagentTier,
+    SwitchTransportRequest, TabApproveRequest, TabAskAnswerRequest, TabAttention, TabDto, TabEvent,
+    TabEventEnvelope, TabEventsAttachment, TabRole, TabSessionActionRequest, TabStatus,
+    TabTransport, WaitTabsRequest, WaitTabsResponse, WorkspaceDto, generate_token,
 };
 use hrn_edge_proc::{ProcessJob, PtyPane, VirtualPane, remove_worktree};
 use hrn_edge_rt::lock_unpoisoned;

@@ -7,7 +7,9 @@ use hrn_chat_relay::{
     DaemonConnectionConfig, DaemonSideQueryBackend, RelayControlServer, RelayDraft, RelayEngine,
     RelayFileConfig, RelayStatusReport, RelayStore, SideQueryBackend,
 };
-use hrn_edge_ipc::{IpcClient, SideQueryRequest, SideQueryResponse, TabDto, WorkspaceDto, generate_token};
+use hrn_edge_ipc::{
+    IpcClient, SideQueryRequest, SideQueryResponse, TabDto, WorkspaceDto, generate_token,
+};
 use hrn_kernel::{BoxFuture, CancelFlag, HrnError, Result};
 use std::io::Read as _;
 use std::net::SocketAddr;
@@ -58,12 +60,11 @@ pub(crate) async fn run(
     let store = Arc::new(RelayStore::open(db_path)?);
 
     let require_daemon = matches!(command, RelayCommand::Run { .. });
-    let backend: Arc<dyn SideQueryBackend> =
-        match connect_daemon(&cfg.daemon, default_run_file) {
-            Ok(b) => b,
-            Err(err) if require_daemon => return Err(err),
-            Err(_) => Arc::new(OfflineBackend),
-        };
+    let backend: Arc<dyn SideQueryBackend> = match connect_daemon(&cfg.daemon, default_run_file) {
+        Ok(b) => b,
+        Err(err) if require_daemon => return Err(err),
+        Err(_) => Arc::new(OfflineBackend),
+    };
 
     let engine = Arc::new(RelayEngine::from_config(&cfg, store, backend)?);
 
@@ -213,11 +214,8 @@ fn connect_daemon(
             .ok_or_else(|| {
                 HrnError::Config("`[daemon] url` requires `[daemon] token_env`".to_owned())
             })?;
-        let token = std::env::var(token_env).map_err(|_| {
-            HrnError::Auth(format!(
-                "daemon token env `{token_env}` is not set"
-            ))
-        })?;
+        let token = std::env::var(token_env)
+            .map_err(|_| HrnError::Auth(format!("daemon token env `{token_env}` is not set")))?;
         let client = IpcClient::new(addr, token.trim().to_owned(), None)?;
         return Ok(Arc::new(DaemonSideQueryBackend::new(
             client,
@@ -255,9 +253,8 @@ async fn maybe_start_control_server(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(var) => std::env::var(var).map_err(|_| {
-            HrnError::Auth(format!("relay control token env `{var}` is not set"))
-        })?,
+        Some(var) => std::env::var(var)
+            .map_err(|_| HrnError::Auth(format!("relay control token env `{var}` is not set")))?,
         None => generate_token()?,
     };
     let handle = RelayControlServer::bind(addr, token.trim().to_owned(), engine).await?;

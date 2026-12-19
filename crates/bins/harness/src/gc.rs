@@ -502,7 +502,9 @@ pub(crate) fn format_report(report: &GcReport) -> String {
     let _ = writeln!(
         text,
         "  orphan tab_events ({verb}): {} tabs / {} rows ({} bytes)",
-        report.orphan_tab_events_tabs, report.orphan_tab_events_rows, report.orphan_tab_events_bytes
+        report.orphan_tab_events_tabs,
+        report.orphan_tab_events_rows,
+        report.orphan_tab_events_bytes
     );
     let _ = writeln!(
         text,

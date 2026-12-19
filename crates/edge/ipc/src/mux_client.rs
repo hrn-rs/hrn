@@ -9,9 +9,8 @@ use crate::mux_protocol::{
     PruneTabsResponse, PtyInputRequest, PtyResizeRequest, PtyWsControl, RenameTabRequest,
     RenameWorkspaceRequest, RestartTabRequest, RestartTabsRequest, RestartTabsResponse,
     SendPromptRequest, SendPromptResponse, SideQueryRequest, SideQueryResponse, SubBatchRequest,
-    SubResultDto, SubSpawnRequest,
-    SubWaitRequest, SubagentPaneDto, TabDto, TabEventEnvelope, WaitTabsRequest, WaitTabsResponse,
-    WorkspaceDto,
+    SubResultDto, SubSpawnRequest, SubWaitRequest, SubagentPaneDto, TabDto, TabEventEnvelope,
+    WaitTabsRequest, WaitTabsResponse, WorkspaceDto,
 };
 use crate::mux_protocol::{TabArtifact, is_valid_artifact_id};
 use crate::protocol::OkResponse;

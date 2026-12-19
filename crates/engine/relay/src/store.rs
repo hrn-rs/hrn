@@ -625,12 +625,7 @@ impl RelayStore {
     }
 
     /// Atomically reject a `pending` draft. Returns `Ok(true)` if transitioned.
-    pub fn reject_draft(
-        &self,
-        id: &str,
-        reason: Option<&str>,
-        now_ms: u64,
-    ) -> Result<bool> {
+    pub fn reject_draft(&self, id: &str, reason: Option<&str>, now_ms: u64) -> Result<bool> {
         let conn = lock_unpoisoned(&self.conn);
         let updated = conn
             .execute(
@@ -670,12 +665,7 @@ impl RelayStore {
     }
 
     /// Increment the reply count and log a reply timestamp for `(source_id, thread_id)`.
-    pub fn record_thread_reply(
-        &self,
-        source_id: &str,
-        thread_id: &str,
-        now_ms: u64,
-    ) -> Result<()> {
+    pub fn record_thread_reply(&self, source_id: &str, thread_id: &str, now_ms: u64) -> Result<()> {
         let mut conn = lock_unpoisoned(&self.conn);
         let ts = u64_to_i64(now_ms);
         let tx = conn

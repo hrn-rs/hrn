@@ -84,7 +84,10 @@ impl Router {
                 tab: tab.clone(),
                 level: RouteLevel::ThreadBinding,
                 matched_skill: event.skill_hint.clone().or(binding.skill),
-                reason: format!("persisted thread binding `{}` -> `{}`", event.thread_id, tab.id),
+                reason: format!(
+                    "persisted thread binding `{}` -> `{}`",
+                    event.thread_id, tab.id
+                ),
             }));
         }
 
@@ -110,13 +113,8 @@ impl Router {
         let corpus = build_match_corpus(event, thread);
         let all_labels = collect_labels(event, thread);
         let matched_rule = match_skill_rule(&source.skill_routes, &corpus, &all_labels, &guard);
-        let matched_workspace = resolve_preferred_workspace(
-            event,
-            matched_rule,
-            &corpus,
-            workspaces,
-            &guard,
-        );
+        let matched_workspace =
+            resolve_preferred_workspace(event, matched_rule, &corpus, workspaces, &guard);
         let matched_skill = event
             .skill_hint
             .clone()
@@ -167,7 +165,8 @@ impl Router {
                 tab: director.clone(),
                 level: RouteLevel::DirectorFallback,
                 matched_skill,
-                reason: "L3 Global Director `#0` fallback (allow_director_fallback=true)".to_owned(),
+                reason: "L3 Global Director `#0` fallback (allow_director_fallback=true)"
+                    .to_owned(),
             }));
         }
 
@@ -223,10 +222,11 @@ fn match_skill_rule<'a>(
         {
             continue;
         }
-        let label_hit = rule
-            .labels
-            .iter()
-            .any(|want| labels.iter().any(|l| l == &want.trim().to_ascii_lowercase()));
+        let label_hit = rule.labels.iter().any(|want| {
+            labels
+                .iter()
+                .any(|l| l == &want.trim().to_ascii_lowercase())
+        });
         let keyword_hit = rule.keywords.iter().any(|kw| {
             let k = kw.trim().to_ascii_lowercase();
             !k.is_empty() && corpus.contains(&k)
@@ -393,7 +393,9 @@ fn select_subdirector<'a>(
     if let Some(ws) = preferred_ws
         && let Some(sd) = allowed_tabs
             .iter()
-            .filter(|t| t.effective_role() == TabRole::Subdirector && t.workspace_id.as_deref() == Some(ws))
+            .filter(|t| {
+                t.effective_role() == TabRole::Subdirector && t.workspace_id.as_deref() == Some(ws)
+            })
             .min_by_key(|t| t.index)
     {
         return Some(sd);
@@ -402,7 +404,9 @@ fn select_subdirector<'a>(
         let ws = ws.trim();
         if let Some(sd) = allowed_tabs
             .iter()
-            .filter(|t| t.effective_role() == TabRole::Subdirector && t.workspace_id.as_deref() == Some(ws))
+            .filter(|t| {
+                t.effective_role() == TabRole::Subdirector && t.workspace_id.as_deref() == Some(ws)
+            })
             .min_by_key(|t| t.index)
         {
             return Some(sd);

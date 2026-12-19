@@ -115,10 +115,7 @@ pub(crate) fn promptstats_command(
     promptstats::command(&input, cwd, fixture)
 }
 
-pub(crate) async fn relay_command(
-    relay_config: Option<PathBuf>,
-    command: RelayCommand,
-) -> Result {
+pub(crate) async fn relay_command(relay_config: Option<PathBuf>, command: RelayCommand) -> Result {
     let cfg_path = match relay_config {
         Some(p) => p,
         None => active_agent_dir()?.join("relay.toml"),

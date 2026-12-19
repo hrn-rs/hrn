@@ -298,12 +298,8 @@ impl IpcClient {
         } else {
             (self.open_http1_sender().await?, false)
         };
-        let req = self.build_request_with_headers(
-            method.clone(),
-            path,
-            bytes.clone(),
-            extra_headers,
-        )?;
+        let req =
+            self.build_request_with_headers(method.clone(), path, bytes.clone(), extra_headers)?;
         let resp = match tokio::time::timeout(timeout, sender.send_request(req)).await {
             Ok(Ok(r)) => r,
             Ok(Err(err)) if reused && (err.is_closed() || err.is_canceled()) => {

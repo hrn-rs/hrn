@@ -345,9 +345,14 @@ impl RelayEngine {
         let live_tabs = self.backend.list_tabs().await?;
         let workspaces = self.backend.list_workspaces().await.unwrap_or_default();
         let thread = source.fetch_thread(&event.thread_id, 12).await.ok();
-        let Some(decision) =
-            self.router
-                .route(cfg, &event, thread.as_ref(), &live_tabs, &workspaces, &self.store)?
+        let Some(decision) = self.router.route(
+            cfg,
+            &event,
+            thread.as_ref(),
+            &live_tabs,
+            &workspaces,
+            &self.store,
+        )?
         else {
             self.record_status(
                 &cfg.id,
@@ -390,7 +395,11 @@ impl RelayEngine {
         };
         guard.enforce_side_query_request(&mut sq_req);
 
-        let sq_resp = match self.backend.side_query(decision.tab.id.clone(), sq_req).await {
+        let sq_resp = match self
+            .backend
+            .side_query(decision.tab.id.clone(), sq_req)
+            .await
+        {
             Ok(resp) => resp,
             Err(err) => {
                 self.record_status(
@@ -434,7 +443,14 @@ impl RelayEngine {
         match guard.check_incoming_event(event, &stats, recent_global, now_ms) {
             PolicyDecision::Allow => Ok(None),
             PolicyDecision::Ignore(reason) => {
-                self.record_status(&cfg.id, &event.event_id, "ignored", None, None, Some(&reason));
+                self.record_status(
+                    &cfg.id,
+                    &event.event_id,
+                    "ignored",
+                    None,
+                    None,
+                    Some(&reason),
+                );
                 Ok(Some(EventOutcome::Ignored { reason }))
             }
             PolicyDecision::RateLimited(reason) => {
@@ -525,7 +541,10 @@ impl RelayEngine {
             thread_id: event.thread_id.clone(),
             tab_id: decision.tab.id.clone(),
             workspace_id: decision.tab.workspace_id.clone(),
-            skill: sq_resp.skill_used.clone().or_else(|| decision.matched_skill.clone()),
+            skill: sq_resp
+                .skill_used
+                .clone()
+                .or_else(|| decision.matched_skill.clone()),
             updated_at_ms: now_unix_ms(),
         });
 
@@ -545,18 +564,16 @@ impl RelayEngine {
                     redacted,
                 })
             }
-            DeliveryMode::Assisted => {
-                self.store_assisted_draft(
-                    cfg,
-                    event,
-                    decision,
-                    sq_resp.provider,
-                    sq_resp.skill_used,
-                    digest_dlp.text,
-                    answer_dlp.text,
-                    redacted,
-                )
-            }
+            DeliveryMode::Assisted => self.store_assisted_draft(
+                cfg,
+                event,
+                decision,
+                sq_resp.provider,
+                sq_resp.skill_used,
+                digest_dlp.text,
+                answer_dlp.text,
+                redacted,
+            ),
             DeliveryMode::AutoReply => {
                 self.publish_auto_reply(
                     source,
@@ -690,7 +707,10 @@ impl RelayEngine {
         };
 
         let Some(reg) = self.sources.get(&draft.source_id) else {
-            let msg = format!("unknown source `{}` for draft `{draft_id}`", draft.source_id);
+            let msg = format!(
+                "unknown source `{}` for draft `{draft_id}`",
+                draft.source_id
+            );
             let _ = self.store.mark_draft_failed(draft_id, &msg, now_unix_ms());
             return Err(HrnError::Config(msg));
         };
@@ -795,7 +815,9 @@ impl RelayEngine {
     pub fn edit_draft(&self, draft_id: &str, new_answer: &str) -> Result<RelayDraft> {
         let trimmed = new_answer.trim();
         if trimmed.is_empty() {
-            return Err(HrnError::Config("draft answer must not be empty".to_owned()));
+            return Err(HrnError::Config(
+                "draft answer must not be empty".to_owned(),
+            ));
         }
         let existing = self
             .store
